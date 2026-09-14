@@ -1,0 +1,16 @@
+[versions]
+smali = "3.0.10"
+gson = "2.14.0"
+annotation = "1.9.1"
+appcompat = "1.7.1"
+
+[libraries]
+smali-dexlib2 = { module = "com.android.tools.smali:smali-dexlib2", version.ref = "smali" }
+smali-baksmali = { module = "com.android.tools.smali:smali-baksmali", version.ref = "smali" }
+smali-util = { module = "com.android.tools.smali:smali-util", version.ref = "smali" }
+annotation = { module = "androidx.annotation:annotation", version.ref = "annotation" }
+appcompat = { group = "androidx.appcompat", name = "appcompat", version.ref = "appcompat" }
+gson = { module = "com.google.code.gson:gson", version.ref = "gson" }
+
+[plugins]
+android-library = { id = "com.android.library" }

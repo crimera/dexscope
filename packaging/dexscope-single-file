@@ -1,0 +1,95 @@
+#!/bin/sh
+set -eu
+
+version=__DEXSCOPE_VERSION__
+cache_key=__DEXSCOPE_CACHE_KEY__
+
+fail() {
+    printf 'dexscope: %s\n' "$1" >&2
+    exit 1
+}
+
+if [ -n "${JAVA_HOME:-}" ]; then
+    java_bin=$JAVA_HOME/bin/java
+    [ -x "$java_bin" ] || fail "JAVA_HOME does not point to a Java installation: $JAVA_HOME"
+elif command -v java >/dev/null 2>&1; then
+    java_bin=$(command -v java)
+else
+    fail "Java 17 or newer is required; set JAVA_HOME or install java on PATH"
+fi
+
+java_version=$("$java_bin" -version 2>&1 | awk -F '"' '/version/ { print $2; exit }')
+case "$java_version" in
+    1.*)
+        java_major=${java_version#1.}
+        java_major=${java_major%%.*}
+        ;;
+    ''|*[!0-9.]* )
+        fail "could not determine Java version from $java_bin"
+        ;;
+    *)
+        java_major=${java_version%%.*}
+        ;;
+esac
+case "$java_major" in
+    ''|*[!0-9]*) fail "could not determine Java major version from '$java_version'" ;;
+esac
+[ "$java_major" -ge 17 ] || fail "Java 17 or newer is required (found $java_version)"
+
+# --version/-V is intentionally launcher-local. Do not create or update the
+# extracted-JAR cache for a read-only version probe.
+for argument in "$@"; do
+    case "$argument" in
+        --version|-V)
+            printf 'dexscope %s\n' "$version"
+            exit 0
+            ;;
+    esac
+done
+
+self=$0
+while
+    app_home=${self%"${self##*/}"}
+    [ -h "$self" ]
+do
+    link=$(ls -ld "$self")
+    link=${link#*' -> '}
+    case "$link" in
+        /*) self=$link ;;
+        *) self=$app_home$link ;;
+    esac
+done
+self_dir=${self%/*}
+[ "$self_dir" != "$self" ] || self_dir=.
+self=$(CDPATH= cd -P "$self_dir" >/dev/null && printf '%s/%s\n' "$PWD" "${self##*/}")
+
+home=${HOME:-${USERPROFILE:-.}}
+cache_root=${DEXSCOPE_CACHE_HOME:-${XDG_CACHE_HOME:-$home/.cache}/dexscope}
+cache_dir=$cache_root/launchers
+jar_path=$cache_dir/dexscope-$version-$cache_key.jar
+umask 077
+mkdir -p "$cache_dir" || fail "cannot create launcher cache at $cache_dir"
+chmod 700 "$cache_root" "$cache_dir" 2>/dev/null || true
+
+if [ ! -s "$jar_path" ]; then
+    payload_line=$(awk '/^__DEXSCOPE_JAR_PAYLOAD__$/ { print NR + 1; exit }' "$self")
+    [ -n "$payload_line" ] || fail "embedded application payload marker is missing"
+    temporary_jar=$jar_path.$$
+    tail -n +"$payload_line" "$self" > "$temporary_jar" || {
+        rm -f "$temporary_jar"
+        fail "could not extract the embedded application"
+    }
+    [ -s "$temporary_jar" ] || {
+        rm -f "$temporary_jar"
+        fail "embedded application payload is empty"
+    }
+    chmod 600 "$temporary_jar"
+    mv -f "$temporary_jar" "$jar_path"
+fi
+
+# Default JVM options for fast analysis of large multi-DEX APKs
+java_opts=${DEXSCOPE_JAVA_OPTS:-${JAVA_OPTS:-"-Xmx4g -XX:+UseG1GC"}}
+# shellcheck disable=SC2086
+exec "$java_bin" $java_opts -jar "$jar_path" "$@"
+
+__DEXSCOPE_JAR_PAYLOAD__

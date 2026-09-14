@@ -1,0 +1,9 @@
+build/
+.gradle/
+.kotlin/
+__pycache__/
+*.pyc
+*.log
+*.sock
+*.pid
+target/

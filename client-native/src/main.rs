@@ -1,0 +1,1371 @@
+use std::collections::{HashMap, HashSet};
+use std::env;
+use std::fs;
+use std::io::{Read, Write};
+use std::net::Shutdown;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{exit, Command, Stdio};
+use std::time::{Duration, Instant};
+
+const VERSION: &str = "0.1.0";
+const DEFAULT_FALLBACK_SOCKET: &str = "/tmp/dexscope.sock";
+const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 120;
+const DEFAULT_STARTUP_TIMEOUT_SECS: u64 = 25;
+
+fn print_usage() {
+    println!(
+        r#"Usage: dexscope [--json] COMMAND [OPTIONS]
+
+Commands:
+  search-classes APK [--prefix PREFIX] [--query TEXT] [--super CLASS]
+                 [--implements INTERFACE] [--limit N] [--table]
+  search-classes [--apk APK ...] [--prefix PREFIX] [--query TEXT] [--super CLASS]
+                 [--implements INTERFACE] [--limit N] [--table]
+  inspect-class APK CLASS [--methods|--fields] [--filter TEXT] [--limit N]
+  inspect-class [--apk APK ...] CLASS [--methods|--fields] [--filter TEXT] [--limit N] [--table]
+  manifest APK [--activities|--services|--receivers|--schemes|--package|--xml] [--table]
+           [--action ACTION] [--scheme SCHEME] [--query TEXT]
+  manifest [--apk APK ...] [--activities|--services|--receivers|--schemes|--package|--xml]
+           [--action ACTION] [--scheme SCHEME] [--query TEXT]
+  inspect-method APK METHOD [--around-offset N] [--limit N] [--table]
+  inspect-method [--apk APK ...] METHOD [--around-offset N] [--limit N]
+                 [-p|--pattern TEXT] [-C|--context N] [--filter TEXT]
+  inspect-method APK METHOD --mode register_provider|sound [--at-index N]
+                 [--at-offset HEX] [--exclude-registers vN,vM] [--simulate-alloc K] [--liveness]
+  diff APK1 APK2 METHOD
+  anchors APK (--string TEXT|--method METHOD|--int VALUE|--type CLASS) [--limit N] [--cursor N] [--table]
+  anchors [--apk APK ...] (--string TEXT|--method METHOD|--int VALUE|--type CLASS) [--limit N] [--cursor N]
+  xref APK TARGET [--direction in|out] [--kind method|field|type|all|string]
+       [--opcode OPCODE[,OPCODE...]] [--package PREFIX] [--offset N] [--limit N]
+  xref [--apk APK ...] TARGET [--direction in|out] [--kind method|field|type|all|string]
+       [--opcode OPCODE[,OPCODE...]] [--package PREFIX] [--offset N] [--limit N]
+  check-stability TARGET APK [APK ...] [--kind string|type|method|integer]
+  dry-run APK [APK ...] [--class CLASS] [--name NAME] [--return TYPE]
+           [--param TYPE ...] [--string TEXT ...] [--access FLAG ...]
+           [--opcode OPCODE ...] [--call METHOD ...] [--field FIELD ...]
+           [--filter KEY=VALUE,... ...] [--fingerprint JSON|FILE] [--limit N] [--table]
+  registers APK METHOD [--param INDEX] [--value OVERRIDE]
+           [--mode register_provider|sound] [--at-index N] [--at-offset HEX]
+           [--exclude-registers vN,vM] [--simulate-alloc K] [--liveness]
+  data-class APK CLASS [--table]
+  res APK QUERY [QUERY ...] [--table]
+  jadx APK CLASS [--limit N] [--line-start N] [--around-line N] [--around-method METHOD] [--table]
+  verify-method APK METHOD [--table]
+  verify-class APK CLASS [--table]
+  verify-diff APK1 APK2 [--table]
+  test-patch --patch FILE --apk APK
+  index stats|list|verify|gc|prewarm
+  daemon status|start|stop|restart|trim|logs [--tail N]
+  ping
+  server [--socket PATH] [--idle-timeout MINUTES] [--persistent]"#
+    );
+}
+
+fn print_server_usage() {
+    println!("Usage: dexscope server [--socket PATH] [--idle-timeout MINUTES] [--max-cached-apks N] [--max-index-bytes BYTES] [--persistent]");
+}
+
+fn canonicalize_class_descriptor(raw: &str) -> String {
+    let mut value = raw.trim();
+    if let Some(stripped) = value.strip_suffix(".class") {
+        value = stripped;
+    }
+    if value.starts_with('[') {
+        return format!("[{}", canonicalize_class_descriptor(&value[1..]));
+    }
+    let primitives = [
+        ("V", "V"), ("Z", "Z"), ("B", "B"), ("S", "S"), ("C", "C"), ("I", "I"),
+        ("J", "J"), ("F", "F"), ("D", "D"), ("void", "V"), ("boolean", "Z"),
+        ("byte", "B"), ("short", "S"), ("char", "C"), ("int", "I"), ("long", "J"),
+        ("float", "F"), ("double", "D"),
+    ];
+    for (name, prim) in primitives {
+        if value == name {
+            return prim.to_string();
+        }
+    }
+    let mut body = value;
+    if body.starts_with('L') {
+        body = &body[1..];
+    }
+    if let Some(stripped) = body.strip_suffix(';') {
+        body = stripped;
+    }
+    let body = body.replace('\\', "/").replace('.', "/");
+    let trimmed_body = body.trim_matches('/');
+    format!("L{};", trimmed_body)
+}
+
+fn canonicalize_class_selector(raw: &str) -> String {
+    let value = raw.trim();
+    if value.ends_with('/') || value.ends_with('.') || value.ends_with("/*") {
+        let body = value
+            .trim_end_matches('*')
+            .trim_start_matches('L')
+            .replace('.', "/");
+        let trimmed = body.trim_matches('/');
+        return format!("L{}/", trimmed);
+    }
+    canonicalize_class_descriptor(value)
+}
+
+fn canonicalize_method_signature(raw: &str) -> String {
+    let value = raw.trim();
+    if let Some(sep) = value.find("->") {
+        let defining = &value[..sep];
+        let rest = &value[sep + 2..];
+        if defining.is_empty() {
+            return value.to_string();
+        } else {
+            return format!("{}->{}", canonicalize_class_descriptor(defining), rest);
+        }
+    }
+    if let Some(paren) = value.find('(') {
+        let prefix = &value[..paren];
+        if let Some(dot) = prefix.rfind('.') {
+            return format!(
+                "{}->{}{}",
+                canonicalize_class_descriptor(&prefix[..dot]),
+                &prefix[dot + 1..],
+                &value[paren..]
+            );
+        }
+    }
+    value.to_string()
+}
+
+fn canonicalize_target(raw: &str, kind: Option<&str>) -> String {
+    match kind {
+        Some("string") => raw.trim().to_string(),
+        Some("type") => canonicalize_class_descriptor(raw),
+        Some("method") | Some("field") => canonicalize_method_signature(raw),
+        _ => {
+            if raw.contains("->") {
+                canonicalize_method_signature(raw)
+            } else if raw.contains('.') && !raw.contains(' ') {
+                canonicalize_class_descriptor(raw)
+            } else {
+                raw.trim().to_string()
+            }
+        }
+    }
+}
+
+fn canonicalize_package_prefix(raw: &str) -> String {
+    raw.trim()
+        .trim_start_matches('L')
+        .trim_end_matches(';')
+        .trim_matches('/')
+        .replace('.', "/")
+}
+
+fn normalize_apk_path(value: &str) -> Result<String, String> {
+    let val = value.trim();
+    if val.is_empty() || val == "." || val == ".." {
+        return Err("APK path must be a non-empty path other than '.' or '..'".to_string());
+    }
+    let path = Path::new(val);
+    let abs_path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        env::current_dir()
+            .map_err(|e| format!("cannot determine working directory: {}", e))?
+            .join(path)
+    };
+    normalize_components(&abs_path)
+}
+
+fn normalize_components(path: &Path) -> Result<String, String> {
+    let mut components = Vec::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::ParentDir => {
+                components.pop();
+            }
+            std::path::Component::Normal(part) => {
+                components.push(part);
+            }
+            _ => {}
+        }
+    }
+    let mut res = PathBuf::from("/");
+    for c in components {
+        res.push(c);
+    }
+    Ok(res.to_string_lossy().to_string())
+}
+
+fn socket_paths() -> Vec<PathBuf> {
+    if let Ok(configured) = env::var("DEXSCOPE_SOCKET") {
+        let trimmed = configured.trim();
+        if !trimmed.is_empty() {
+            return vec![PathBuf::from(trimmed)];
+        }
+    }
+    let user = env::var("USER").unwrap_or_else(|_| "default".to_string());
+    vec![
+        PathBuf::from(format!("/tmp/dexscope-{}.sock", user)),
+        PathBuf::from(DEFAULT_FALLBACK_SOCKET),
+    ]
+}
+
+struct OptionBag {
+    positionals: Vec<String>,
+    values: HashMap<String, String>,
+    repeated_values: HashMap<String, Vec<String>>,
+    flags: HashSet<String>,
+}
+
+impl OptionBag {
+    fn value(&self, name: &str) -> Option<&str> {
+        self.values.get(name).map(|s| s.as_str())
+    }
+
+    fn all_values(&self, name: &str) -> Vec<String> {
+        self.repeated_values.get(name).cloned().unwrap_or_default()
+    }
+
+    fn flag(&self, name: &str) -> bool {
+        self.flags.contains(name)
+    }
+}
+
+fn parse_options(
+    tokens: &[String],
+    value_options: &[&str],
+    flag_options: &[&str],
+) -> Result<OptionBag, String> {
+    let mut positionals = Vec::new();
+    let mut values = HashMap::new();
+    let mut repeated_values: HashMap<String, Vec<String>> = HashMap::new();
+    let mut flags = HashSet::new();
+
+    let val_set: HashSet<&str> = value_options.iter().copied().collect();
+    let flag_set: HashSet<&str> = flag_options.iter().copied().collect();
+
+    let mut i = 0;
+    let mut positional_only = false;
+    while i < tokens.len() {
+        let token = &tokens[i];
+        if positional_only {
+            positionals.push(token.clone());
+            i += 1;
+            continue;
+        }
+        if token == "--" {
+            positional_only = true;
+            i += 1;
+            continue;
+        }
+        if !token.starts_with('-') {
+            positionals.push(token.clone());
+            i += 1;
+            continue;
+        }
+
+        let (name, inline_val) = if let Some(eq) = token.find('=') {
+            (&token[..eq], Some(&token[eq + 1..]))
+        } else {
+            (token.as_str(), None)
+        };
+
+        if !val_set.contains(name) && !flag_set.contains(name) {
+            return Err(format!("unknown option '{}'", name));
+        }
+
+        if flag_set.contains(name) {
+            if inline_val.is_some() {
+                return Err(format!("option '{}' does not take a value", name));
+            }
+            flags.insert(name.to_string());
+            i += 1;
+        } else {
+            let val = if let Some(iv) = inline_val {
+                iv.to_string()
+            } else if i + 1 < tokens.len() {
+                let next = &tokens[i + 1];
+                if next.starts_with('-') && !is_signed_number(next) {
+                    return Err(format!("option '{}' requires a value", name));
+                }
+                i += 1;
+                next.clone()
+            } else {
+                return Err(format!("option '{}' requires a value", name));
+            };
+
+            values.insert(name.to_string(), val.clone());
+            repeated_values
+                .entry(name.to_string())
+                .or_default()
+                .push(val);
+            i += 1;
+        }
+    }
+
+    Ok(OptionBag {
+        positionals,
+        values,
+        repeated_values,
+        flags,
+    })
+}
+
+fn is_signed_number(s: &str) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    let (_prefix, rest) = if s.starts_with('+') || s.starts_with('-') {
+        (&s[..1], &s[1..])
+    } else {
+        return false;
+    };
+    if rest.starts_with("0x") || rest.starts_with("0X") {
+        i64::from_str_radix(&rest[2..], 16).is_ok()
+    } else {
+        rest.parse::<i64>().is_ok()
+    }
+}
+
+fn collect_apk_options(opts: &OptionBag) -> Result<Vec<String>, String> {
+    let singular = opts.all_values("--apk");
+    let plural = opts.all_values("--apks");
+    if !singular.is_empty() && !plural.is_empty() {
+        return Err("provide APKs with --apk or --apks, not both".to_string());
+    }
+    let mut res = singular;
+    res.extend(plural);
+    Ok(res)
+}
+
+fn has_analysis_options(opts: &OptionBag) -> bool {
+    ["--mode", "--at-index", "--at-offset", "--exclude-registers", "--simulate-alloc"]
+        .iter()
+        .any(|o| !opts.all_values(o).is_empty())
+        || opts.flag("--liveness")
+}
+
+fn parse_non_negative_int(val: &str, option: &str) -> Result<i64, String> {
+    match val.parse::<i64>() {
+        Ok(n) if n >= 0 => Ok(n),
+        _ => Err(format!("{} must be non-negative", option)),
+    }
+}
+
+fn parse_hex_code_unit_offset(val: &str, option: &str) -> Result<i64, String> {
+    let digits = val.strip_prefix("0x").or_else(|| val.strip_prefix("0X")).unwrap_or(val);
+    if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!("{} must be a hexadecimal code-unit offset", option));
+    }
+    i64::from_str_radix(digits, 16)
+        .map_err(|_| format!("{} must be a hexadecimal code-unit offset", option))
+}
+
+fn parse_physical_register(val: &str, option: &str) -> Result<i64, String> {
+    match val.strip_prefix('v') {
+        Some(num) if !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) => num
+            .parse::<i64>()
+            .map_err(|_| format!("{} register '{}' is out of range", option, val)),
+        _ => Err(format!("{} values must be physical registers in vN form", option)),
+    }
+}
+
+fn opt_int(val: Option<i64>) -> serde_json::Value {
+    val.map(serde_json::Value::from).unwrap_or(serde_json::Value::Null)
+}
+
+fn build_register_analysis_args(
+    opts: &OptionBag,
+    method: &str,
+) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    let mut args = serde_json::Map::new();
+    args.insert("method".to_string(), serde_json::json!(method));
+    if !has_analysis_options(opts) {
+        return Ok(args);
+    }
+    let mode = opts.value("--mode").unwrap_or("sound");
+    if mode != "register_provider" && mode != "sound" {
+        return Err("--mode must be register_provider or sound".to_string());
+    }
+    let at_index = match opts.value("--at-index") {
+        Some(v) => Some(parse_non_negative_int(v, "--at-index")?),
+        None => None,
+    };
+    let at_offset = match opts.value("--at-offset") {
+        Some(v) => Some(parse_hex_code_unit_offset(v, "--at-offset")?),
+        None => None,
+    };
+    let mut excluded_raw = Vec::new();
+    for entry in opts.all_values("--exclude-registers") {
+        for part in entry.split(',') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                excluded_raw.push(trimmed.to_string());
+            }
+        }
+    }
+    let mut excluded = Vec::new();
+    for reg in &excluded_raw {
+        excluded.push(parse_physical_register(reg, "--exclude-registers")?);
+    }
+    let simulate_alloc = match opts.value("--simulate-alloc") {
+        Some(v) => match v.parse::<i64>() {
+            Ok(n) if n > 0 => Some(n),
+            _ => return Err("--simulate-alloc must be at least 1".to_string()),
+        },
+        None => None,
+    };
+    if simulate_alloc.is_some() && mode != "register_provider" {
+        return Err("--simulate-alloc requires --mode register_provider".to_string());
+    }
+    args.insert("mode".to_string(), serde_json::json!(mode));
+    args.insert("at_index".to_string(), opt_int(at_index));
+    args.insert("at_offset_code_units".to_string(), opt_int(at_offset));
+    args.insert(
+        "exclude_registers".to_string(),
+        serde_json::Value::Array(excluded.into_iter().map(serde_json::Value::from).collect()),
+    );
+    args.insert(
+        "exclude_registers_raw".to_string(),
+        serde_json::Value::Array(excluded_raw.into_iter().map(serde_json::Value::String).collect()),
+    );
+    args.insert("simulate_alloc".to_string(), opt_int(simulate_alloc));
+    args.insert("liveness".to_string(), serde_json::Value::Bool(opts.flag("--liveness")));
+    Ok(args)
+}
+
+fn resolve_apks(opts: &OptionBag, expected_pos_when_no_apk: usize) -> Result<(Vec<String>, Vec<String>), String> {
+    let apk_opts = collect_apk_options(opts)?;
+    if apk_opts.is_empty() {
+        if opts.positionals.len() < expected_pos_when_no_apk {
+            return Err("requires APK".to_string());
+        }
+        let apk = normalize_apk_path(&opts.positionals[0])?;
+        let remaining = opts.positionals[1..].to_vec();
+        Ok((vec![apk], remaining))
+    } else {
+        let mut normalized = Vec::new();
+        for a in apk_opts {
+            normalized.push(normalize_apk_path(&a)?);
+        }
+        Ok((normalized, opts.positionals.clone()))
+    }
+}
+
+fn make_request(
+    cmd: &str,
+    apks: Vec<String>,
+    args: serde_json::Map<String, serde_json::Value>,
+    json_output: bool,
+) -> serde_json::Value {
+    let mut req = serde_json::Map::new();
+    req.insert("id".to_string(), serde_json::Value::String("1".to_string()));
+    req.insert("cmd".to_string(), serde_json::Value::String(cmd.to_string()));
+    req.insert(
+        "format".to_string(),
+        serde_json::Value::String(if json_output { "json" } else { "compact" }.to_string()),
+    );
+
+    let mut final_args = args;
+    if apks.len() == 1 {
+        req.insert("apk".to_string(), serde_json::Value::String(apks[0].clone()));
+    } else if apks.len() > 1 {
+        final_args.insert(
+            "apks".to_string(),
+            serde_json::Value::Array(apks.into_iter().map(serde_json::Value::String).collect()),
+        );
+    }
+    req.insert("args".to_string(), serde_json::Value::Object(final_args));
+    serde_json::Value::Object(req)
+}
+
+fn read_socket(path: &Path, request: &serde_json::Value, timeout: Duration) -> Result<String, String> {
+    let payload = serde_json::to_string(request).map_err(|e| e.to_string())? + "\n";
+    let mut stream = UnixStream::connect(path).map_err(|e| e.to_string())?;
+    stream.set_read_timeout(Some(timeout)).ok();
+    stream
+        .write_all(payload.as_bytes())
+        .map_err(|e| e.to_string())?;
+    stream.shutdown(Shutdown::Write).ok();
+
+    let mut res = Vec::new();
+    stream.read_to_end(&mut res).map_err(|e| e.to_string())?;
+    let text = String::from_utf8(res).map_err(|e| format!("non-UTF8 daemon output: {}", e))?;
+    if text.trim().is_empty() {
+        return Err("daemon returned empty response".to_string());
+    }
+    Ok(text)
+}
+
+fn socket_is_live(path: &Path) -> bool {
+    UnixStream::connect(path).is_ok()
+}
+
+fn get_server_command() -> Option<Command> {
+    if let Ok(bin) = env::var("DEXSCOPE_SERVER_BIN") {
+        let p = PathBuf::from(bin.trim());
+        if p.is_file() {
+            return Some(Command::new(p));
+        }
+    }
+    let home = env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    let server_bin = PathBuf::from(&home).join(".local/bin/dexscope-server");
+    if server_bin.is_file() {
+        return Some(Command::new(server_bin));
+    }
+    let launcher_dir = PathBuf::from(&home).join(".cache/dexscope/launchers");
+    if launcher_dir.is_dir() {
+        if let Ok(entries) = fs::read_dir(&launcher_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().map_or(false, |ext| ext == "jar") {
+                    let java_bin = env::var("JAVA_HOME")
+                        .map(|h| PathBuf::from(h).join("bin/java"))
+                        .unwrap_or_else(|_| PathBuf::from("java"));
+                    let mut cmd = Command::new(java_bin);
+                    cmd.arg("-jar").arg(p);
+                    return Some(cmd);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn spawn_daemon() -> Result<(), String> {
+    let mut cmd = get_server_command()
+        .ok_or_else(|| "cannot locate dexscope-server executable or cached jar to auto-start daemon".to_string())?;
+    let sock = socket_paths()[0].clone();
+    cmd.arg("server")
+        .arg("--socket")
+        .arg(&sock)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe extern "C" {
+            fn setsid() -> i32;
+        }
+        unsafe {
+            cmd.pre_exec(|| {
+                setsid();
+                Ok(())
+            });
+        }
+    }
+
+    cmd.spawn()
+        .map_err(|e| format!("failed to spawn daemon: {}", e))?;
+
+    let timeout_secs = env::var("DEXSCOPE_STARTUP_TIMEOUT")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(DEFAULT_STARTUP_TIMEOUT_SECS);
+
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    while Instant::now() < deadline {
+        if socket_is_live(&sock) {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Err("daemon did not open socket within startup timeout".to_string())
+}
+
+struct ClientResponse {
+    ok: bool,
+    body: String,
+    error_detail: Option<String>,
+}
+
+fn decode_response(raw: &str) -> ClientResponse {
+    let first_break = raw.find('\n');
+    let (first_line, body) = match first_break {
+        Some(idx) => (raw[..idx].trim_end_matches('\r'), &raw[idx + 1..]),
+        None => (raw.trim_end_matches('\r'), ""),
+    };
+
+    if first_line.starts_with("OK ") || first_line.starts_with("ERR ") {
+        let parts: Vec<&str> = first_line.split_whitespace().collect();
+        if parts.len() >= 2 {
+            if let Ok(code) = parts[1].parse::<i32>() {
+                if code >= 400 {
+                    let diag = if parts.len() > 2 {
+                        parts[2..].join(" ")
+                    } else if !body.trim().is_empty() {
+                        body.trim().to_string()
+                    } else {
+                        format!("error status {}", code)
+                    };
+                    return ClientResponse {
+                        ok: false,
+                        body: body.to_string(),
+                        error_detail: Some(diag),
+                    };
+                }
+                return ClientResponse {
+                    ok: true,
+                    body: body.to_string(),
+                    error_detail: None,
+                };
+            }
+        }
+    }
+
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw.trim()) {
+        if let Some(ok) = val.get("ok").and_then(|v| v.as_bool()) {
+            if !ok {
+                let diag = val
+                    .get("error")
+                    .and_then(|e| e.get("message"))
+                    .and_then(|m| m.as_str())
+                    .unwrap_or("daemon returned an error")
+                    .to_string();
+                return ClientResponse {
+                    ok: false,
+                    body: raw.trim().to_string(),
+                    error_detail: Some(diag),
+                };
+            }
+        }
+    }
+
+    ClientResponse {
+        ok: true,
+        body: raw.trim_end().to_string(),
+        error_detail: None,
+    }
+}
+
+fn execute_request(req: serde_json::Value, timeout: Duration) -> Result<ClientResponse, String> {
+    for sp in socket_paths() {
+        if let Ok(raw) = read_socket(&sp, &req, timeout) {
+            return Ok(decode_response(&raw));
+        }
+    }
+    // Try auto-spawning
+    spawn_daemon()?;
+    for sp in socket_paths() {
+        if let Ok(raw) = read_socket(&sp, &req, timeout) {
+            return Ok(decode_response(&raw));
+        }
+    }
+    Err("daemon socket is unavailable".to_string())
+}
+
+fn run_server_passthrough(args: &[String]) {
+    let mut cmd = get_server_command().unwrap_or_else(|| {
+        eprintln!("dexscope: cannot find dexscope server launcher (expected ~/.local/bin/dexscope-server or cached jar)");
+        exit(1);
+    });
+    cmd.arg("server").args(args);
+    let status = cmd.status().unwrap_or_else(|e| {
+        eprintln!("dexscope: failed to run server: {}", e);
+        exit(1);
+    });
+    exit(status.code().unwrap_or(1));
+}
+
+fn run_daemon_command(tokens: &[String], json: bool) -> Result<(), String> {
+    if tokens.is_empty() {
+        return Err("daemon requires one of: status, start, stop, restart, trim, logs".to_string());
+    }
+    let action = tokens[0].to_lowercase().replace('_', "-");
+    let opts = parse_options(&tokens[1..], &["--tail"], &[])?;
+
+    if action == "logs" {
+        let home = env::var("HOME").unwrap_or_else(|_| ".".to_string());
+        let log_path = PathBuf::from(home).join(".dexscope/daemon.log");
+        let tail_count = opts
+            .value("--tail")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(200);
+        if log_path.is_file() {
+            let content = fs::read_to_string(&log_path).map_err(|e| e.to_string())?;
+            let lines: Vec<&str> = content.lines().collect();
+            let start = lines.len().saturating_sub(tail_count);
+            let slice = &lines[start..];
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({ "log": slice.join("\n") })
+                );
+            } else {
+                for l in slice {
+                    println!("{}", l);
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    let timeout = Duration::from_millis(1000);
+    match action.as_str() {
+        "status" => {
+            let req = make_request("ping", vec![], serde_json::Map::new(), json);
+            let live = socket_paths().iter().any(|p| socket_is_live(p));
+            if !live {
+                if json {
+                    println!(r#"{{"status":"stopped"}}"#);
+                } else {
+                    println!("STOPPED");
+                }
+                return Ok(());
+            }
+            match execute_request(req, timeout) {
+                Ok(resp) if resp.ok => {
+                    if json {
+                        println!("{}", resp.body);
+                    } else {
+                        println!("RUNNING");
+                    }
+                }
+                _ => {
+                    if json {
+                        println!(r#"{{"status":"stopped"}}"#);
+                    } else {
+                        println!("STOPPED");
+                    }
+                }
+            }
+        }
+        "stop" => {
+            let req = make_request("shutdown", vec![], serde_json::Map::new(), json);
+            match execute_request(req, timeout) {
+                Ok(_) => {
+                    if json {
+                        println!(r#"{{"status":"stopped"}}"#);
+                    } else {
+                        println!("STOPPED");
+                    }
+                }
+                Err(_) => {
+                    if json {
+                        println!(r#"{{"status":"stopped"}}"#);
+                    } else {
+                        println!("STOPPED");
+                    }
+                }
+            }
+        }
+        "start" => {
+            let live = socket_paths().iter().any(|p| socket_is_live(p));
+            if !live {
+                spawn_daemon()?;
+            }
+            if json {
+                println!(r#"{{"status":"running"}}"#);
+            } else {
+                println!("RUNNING");
+            }
+        }
+        "restart" => {
+            let req = make_request("shutdown", vec![], serde_json::Map::new(), json);
+            let _ = execute_request(req, timeout);
+            std::thread::sleep(Duration::from_millis(200));
+            spawn_daemon()?;
+            if json {
+                println!(r#"{{"status":"running"}}"#);
+            } else {
+                println!("RUNNING");
+            }
+        }
+        "trim" | "clear-cache" => {
+            let req = make_request("trim_cache", vec![], serde_json::Map::new(), json);
+            let resp = execute_request(req, timeout)?;
+            if resp.ok {
+                if json {
+                    println!(r#"{{"status":"cache_cleared"}}"#);
+                } else {
+                    println!("CACHE_CLEARED");
+                }
+            } else {
+                return Err(resp.error_detail.unwrap_or(resp.body));
+            }
+        }
+        _ => return Err(format!("unknown daemon action '{}'", action)),
+    }
+    Ok(())
+}
+
+fn main() {
+    let raw_args: Vec<String> = env::args().skip(1).collect();
+    if raw_args.is_empty() {
+        print_usage();
+        exit(0);
+    }
+
+    if raw_args[0] == "server" {
+        let tokens = &raw_args[1..];
+        if tokens.iter().any(|t| t == "--help" || t == "-h") {
+            print_server_usage();
+            exit(0);
+        }
+        run_server_passthrough(tokens);
+        return;
+    }
+
+    let mut json_output = false;
+    let mut filtered_args = Vec::new();
+    for arg in raw_args {
+        if arg == "--json" {
+            json_output = true;
+        } else if arg == "--version" || arg == "-V" {
+            println!("dexscope {}", VERSION);
+            exit(0);
+        } else if arg == "--help" || arg == "-h" {
+            print_usage();
+            exit(0);
+        } else {
+            filtered_args.push(arg);
+        }
+    }
+
+    if filtered_args.is_empty() {
+        print_usage();
+        exit(0);
+    }
+
+    let command = filtered_args[0].to_lowercase().replace('_', "-");
+    let tokens = &filtered_args[1..];
+
+    if command == "daemon" {
+        if let Err(e) = run_daemon_command(tokens, json_output) {
+            eprintln!("dexscope: {}", e);
+            exit(1);
+        }
+        return;
+    }
+
+    let req_res = build_request(&command, tokens, json_output);
+    let req = match req_res {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("dexscope: {}", e);
+            exit(2);
+        }
+    };
+
+    let timeout_secs = if command == "index" && tokens.first().map(|s| s.as_str()) == Some("prewarm") {
+        600
+    } else {
+        env::var("DEXSCOPE_REQUEST_TIMEOUT")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(DEFAULT_REQUEST_TIMEOUT_SECS)
+    };
+
+    match execute_request(req, Duration::from_secs(timeout_secs)) {
+        Ok(resp) => {
+            if resp.ok {
+                print!("{}", resp.body);
+                if !resp.body.ends_with('\n') {
+                    println!();
+                }
+                if matches!(command.as_str(), "verify-method" | "verify-class" | "verify-diff") && is_verification_failed(&resp.body, json_output) {
+                    exit(1);
+                }
+                exit(0);
+            } else {
+                if json_output {
+                    println!("{}", resp.body);
+                } else {
+                    eprintln!("dexscope: {}", resp.error_detail.unwrap_or(resp.body));
+                }
+                exit(1);
+            }
+        }
+        Err(e) => {
+            eprintln!("dexscope: {}", e);
+            exit(1);
+        }
+    }
+}
+
+fn is_verification_failed(body: &str, json: bool) -> bool {
+    if json {
+        if let Ok(root) = serde_json::from_str::<serde_json::Value>(body) {
+            let status = root.get("status").and_then(|s| s.as_str());
+            let invalid_count = root.get("invalid_methods").and_then(|c| c.as_i64())
+                .or_else(|| root.get("invalid_methods_count").and_then(|c| c.as_i64()))
+                .unwrap_or(0);
+            return status == Some("INVALID") || invalid_count > 0;
+        }
+    }
+    body.starts_with("FAILED:") || body.contains(": INVALID") || body.lines().next().map(|l| l.contains("INVALID")).unwrap_or(false)
+}
+
+fn build_request(command: &str, tokens: &[String], json: bool) -> Result<serde_json::Value, String> {
+    match command {
+        "ping" => {
+            if !tokens.is_empty() {
+                return Err("ping does not take arguments".to_string());
+            }
+            Ok(make_request("ping", vec![], serde_json::Map::new(), json))
+        }
+        "search-classes" => {
+            let opts = parse_options(
+                tokens,
+                &["--prefix", "--query", "--super", "--implements", "--limit", "--apk", "--apks"],
+                &["--table"],
+            )?;
+            let (apks, _) = resolve_apks(&opts, 1)?;
+            let mut args = serde_json::Map::new();
+            if let Some(p) = opts.value("--prefix") {
+                args.insert("package_filter".to_string(), serde_json::json!(canonicalize_package_prefix(p)));
+            }
+            if let Some(q) = opts.value("--query") {
+                args.insert("query".to_string(), serde_json::json!(q));
+            }
+            if let Some(s) = opts.value("--super") {
+                args.insert("superclass".to_string(), serde_json::json!(s));
+            }
+            if let Some(i) = opts.value("--implements") {
+                args.insert("implements_interface".to_string(), serde_json::json!(i));
+            }
+            if let Some(l) = opts.value("--limit") {
+                if let Ok(limit_num) = l.parse::<i64>() {
+                    args.insert("limit".to_string(), serde_json::json!(limit_num));
+                }
+            }
+            if opts.flag("--table") {
+                args.insert("table".to_string(), serde_json::json!(true));
+            }
+            Ok(make_request("search_classes", apks, args, json))
+        }
+        "inspect-class" => {
+            let opts = parse_options(
+                tokens,
+                &["--filter", "--limit", "--apk", "--apks"],
+                &["--methods", "--fields", "--table"],
+            )?;
+            if opts.flag("--methods") && opts.flag("--fields") {
+                return Err("--methods and --fields are mutually exclusive".to_string());
+            }
+            let (apks, pos) = resolve_apks(&opts, 2)?;
+            let class_str = pos.last().ok_or_else(|| "inspect-class requires class".to_string())?;
+            let mut args = serde_json::Map::new();
+            args.insert("class".to_string(), serde_json::json!(canonicalize_class_descriptor(class_str)));
+            args.insert("include_fields".to_string(), serde_json::json!(!opts.flag("--methods")));
+            args.insert("include_methods".to_string(), serde_json::json!(!opts.flag("--fields")));
+            if let Some(f) = opts.value("--filter") {
+                args.insert("member_filter".to_string(), serde_json::json!(f));
+            }
+            if let Some(l) = opts.value("--limit") {
+                if let Ok(limit_num) = l.parse::<i64>() {
+                    args.insert("limit".to_string(), serde_json::json!(limit_num));
+                }
+            }
+            if opts.flag("--table") {
+                args.insert("table".to_string(), serde_json::json!(true));
+            }
+            Ok(make_request("inspect_class", apks, args, json))
+        }
+        "manifest" => {
+            let opts = parse_options(
+                tokens,
+                &["--action", "--scheme", "--query", "--apk", "--apks"],
+                &["--activities", "--services", "--receivers", "--schemes", "--package", "--xml", "--table"],
+            )?;
+            let (apks, _) = resolve_apks(&opts, 1)?;
+            let targets = ["activities", "services", "receivers", "schemes", "package", "xml"];
+            let active_targets: Vec<&str> = targets.iter().copied().filter(|t| opts.flag(&format!("--{}", t))).collect();
+            if active_targets.len() > 1 {
+                return Err("manifest target options are mutually exclusive".to_string());
+            }
+            let mut args = serde_json::Map::new();
+            if let Some(t) = active_targets.first() {
+                args.insert("type".to_string(), serde_json::json!(t));
+            }
+            if let Some(a) = opts.value("--action") {
+                args.insert("action".to_string(), serde_json::json!(a));
+            }
+            if let Some(s) = opts.value("--scheme") {
+                args.insert("scheme".to_string(), serde_json::json!(s));
+            }
+            if let Some(q) = opts.value("--query") {
+                args.insert("query".to_string(), serde_json::json!(q));
+            }
+            if opts.flag("--table") {
+                args.insert("table".to_string(), serde_json::json!(true));
+            }
+            Ok(make_request("manifest", apks, args, json))
+        }
+        "inspect-method" => {
+            let opts = parse_options(
+                tokens,
+                &["--around-offset", "--limit", "-p", "--pattern", "--filter", "-C", "--context", "--mode", "--at-index", "--at-offset", "--exclude-registers", "--simulate-alloc", "--apk", "--apks"],
+                &["--table", "--liveness"],
+            )?;
+            let (apks, pos) = resolve_apks(&opts, 2)?;
+            let method_str = pos.last().ok_or_else(|| "inspect-method requires method".to_string())?;
+            let method = canonicalize_method_signature(method_str);
+            if has_analysis_options(&opts) {
+                let args = build_register_analysis_args(&opts, &method)?;
+                return Ok(make_request("analyze_registers", apks, args, json));
+            }
+            let mut args = serde_json::Map::new();
+            args.insert("method".to_string(), serde_json::json!(method));
+            if let Some(o) = opts.value("--around-offset") {
+                if let Ok(offset_num) = o.parse::<i64>() {
+                    args.insert("around_offset".to_string(), serde_json::json!(offset_num));
+                }
+            }
+            if let Some(l) = opts.value("--limit") {
+                if let Ok(limit_num) = l.parse::<i64>() {
+                    args.insert("limit".to_string(), serde_json::json!(limit_num));
+                }
+            }
+            let pat = opts.value("-p").or_else(|| opts.value("--pattern")).or_else(|| opts.value("--filter"));
+            if let Some(p) = pat {
+                args.insert("pattern".to_string(), serde_json::json!(p));
+                let ctx = opts.value("-C").or_else(|| opts.value("--context")).and_then(|v| v.parse::<i64>().ok()).unwrap_or(5);
+                args.insert("context_lines".to_string(), serde_json::json!(ctx));
+            }
+            if opts.flag("--table") {
+                args.insert("table".to_string(), serde_json::json!(true));
+            }
+            Ok(make_request("inspect_method", apks, args, json))
+        }
+        "diff" => {
+            if tokens.len() < 3 {
+                return Err("diff requires APK1, APK2, and method signature".to_string());
+            }
+            let apk1 = normalize_apk_path(&tokens[0])?;
+            let apk2 = normalize_apk_path(&tokens[1])?;
+            let method = canonicalize_method_signature(&tokens[2]);
+            let mut args = serde_json::Map::new();
+            args.insert("source_apk".to_string(), serde_json::json!(apk1));
+            args.insert("target_apk".to_string(), serde_json::json!(apk2));
+            args.insert("source_method".to_string(), serde_json::json!(method));
+            args.insert("target_method".to_string(), serde_json::json!(method));
+            Ok(make_request("diff_methods", vec![], args, json))
+        }
+        "anchors" => {
+            let opts = parse_options(
+                tokens,
+                &["--string", "--method", "--int", "--type", "--limit", "--cursor", "--apk", "--apks"],
+                &["--table"],
+            )?;
+            let (apks, _) = resolve_apks(&opts, 1)?;
+            let kinds = [
+                ("string", opts.value("--string")),
+                ("method", opts.value("--method")),
+                ("integer", opts.value("--int")),
+                ("type", opts.value("--type")),
+            ];
+            let active_kinds: Vec<(&str, &str)> = kinds.iter().filter_map(|(k, v)| v.map(|val| (*k, val))).collect();
+            if active_kinds.len() != 1 {
+                return Err("anchors requires exactly one of --string, --method, --int, --type".to_string());
+            }
+            let (kind, val) = active_kinds[0];
+            let mut args = serde_json::Map::new();
+            args.insert("kind".to_string(), serde_json::json!(kind));
+            let anchor_val = if kind == "type" {
+                canonicalize_class_descriptor(val)
+            } else if kind == "method" {
+                canonicalize_method_signature(val)
+            } else {
+                val.to_string()
+            };
+            args.insert("anchor".to_string(), serde_json::json!(anchor_val));
+            if let Some(l) = opts.value("--limit") {
+                if let Ok(limit_num) = l.parse::<i64>() {
+                    args.insert("limit".to_string(), serde_json::json!(limit_num));
+                }
+            }
+            if let Some(c) = opts.value("--cursor") {
+                args.insert("cursor".to_string(), serde_json::json!(c));
+            }
+            if opts.flag("--table") {
+                args.insert("table".to_string(), serde_json::json!(true));
+            }
+            Ok(make_request("search_anchors", apks, args, json))
+        }
+        "xref" => {
+            let opts = parse_options(
+                tokens,
+                &["--direction", "--kind", "--opcode", "--package", "--offset", "--limit", "--apk", "--apks"],
+                &["--table"],
+            )?;
+            let (apks, pos) = resolve_apks(&opts, 2)?;
+            let target_str = pos.last().ok_or_else(|| "xref requires target".to_string())?;
+            let direction = match opts.value("--direction").unwrap_or("in") {
+                "in" | "incoming" => "incoming",
+                "out" | "outgoing" => "outgoing",
+                other => return Err(format!("invalid direction '{}', must be in or out", other)),
+            };
+            let kind = opts.value("--kind");
+            let mut args = serde_json::Map::new();
+            args.insert("target".to_string(), serde_json::json!(canonicalize_target(target_str, kind)));
+            args.insert("direction".to_string(), serde_json::json!(direction));
+            if let Some(k) = kind {
+                args.insert("kind".to_string(), serde_json::json!(k));
+            }
+            if let Some(p) = opts.value("--package") {
+                args.insert("package_filter".to_string(), serde_json::json!(canonicalize_package_prefix(p)));
+            }
+            if let Some(op) = opts.value("--opcode") {
+                let opcodes: Vec<String> = op.split(',').map(|s| s.trim().to_string()).collect();
+                args.insert("opcode_filter".to_string(), serde_json::json!(opcodes));
+            }
+            if let Some(o) = opts.value("--offset") {
+                if let Ok(offset_num) = o.parse::<i64>() {
+                    args.insert("offset".to_string(), serde_json::json!(offset_num));
+                }
+            }
+            if let Some(l) = opts.value("--limit") {
+                if let Ok(limit_num) = l.parse::<i64>() {
+                    args.insert("limit".to_string(), serde_json::json!(limit_num));
+                }
+            }
+            if opts.flag("--table") {
+                args.insert("table".to_string(), serde_json::json!(true));
+            }
+            Ok(make_request("find_references", apks, args, json))
+        }
+        "check-stability" => {
+            let opts = parse_options(tokens, &["--kind"], &[])?;
+            if opts.positionals.len() < 2 {
+                return Err("check-stability requires TARGET and at least one APK".to_string());
+            }
+            let target = &opts.positionals[0];
+            let raw_apks = &opts.positionals[1..];
+            let mut apks = Vec::new();
+            for a in raw_apks {
+                apks.push(normalize_apk_path(a)?);
+            }
+            let kind = opts.value("--kind").unwrap_or("string");
+            let mut args = serde_json::Map::new();
+            args.insert("anchor".to_string(), serde_json::json!(target));
+            args.insert("kind".to_string(), serde_json::json!(kind));
+            args.insert("apks".to_string(), serde_json::json!(apks));
+            Ok(make_request("check_anchor_stability", vec![], args, json))
+        }
+        "dry-run" => {
+            let opts = parse_options(
+                tokens,
+                &[
+                    "--class", "--name", "--return", "--param", "--string", "--access",
+                    "--opcode", "--call", "--field", "--literal", "--filter", "--fingerprint",
+                    "--limit", "--apk", "--apks",
+                ],
+                &["--table"],
+            )?;
+            let apk_opts = collect_apk_options(&opts)?;
+            let apks = if apk_opts.is_empty() {
+                if opts.positionals.is_empty() {
+                    return Err("dry-run requires at least one APK".to_string());
+                }
+                opts.positionals
+                    .iter()
+                    .map(|a| normalize_apk_path(a))
+                    .collect::<Result<Vec<_>, _>>()?
+            } else {
+                apk_opts
+                    .iter()
+                    .map(|a| normalize_apk_path(a))
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            let mut args = serde_json::Map::new();
+            if let Some(c) = opts.value("--class") {
+                args.insert("defining_class".to_string(), serde_json::json!(canonicalize_class_selector(c)));
+            }
+            if let Some(n) = opts.value("--name") {
+                args.insert("name".to_string(), serde_json::json!(n));
+            }
+            if let Some(r) = opts.value("--return") {
+                args.insert("return_type".to_string(), serde_json::json!(canonicalize_class_descriptor(r)));
+            }
+            let params = opts.all_values("--param");
+            if !params.is_empty() {
+                let p_types: Vec<String> = params.iter().map(|p| canonicalize_class_descriptor(p)).collect();
+                args.insert("parameters".to_string(), serde_json::json!(p_types));
+            }
+            let strings = opts.all_values("--string");
+            if !strings.is_empty() {
+                args.insert("strings".to_string(), serde_json::json!(strings));
+            }
+            let access = opts.all_values("--access");
+            if !access.is_empty() {
+                args.insert("access_flags".to_string(), serde_json::json!(access));
+            }
+            if let Some(l) = opts.value("--limit") {
+                if let Ok(limit_num) = l.parse::<i64>() {
+                    args.insert("limit".to_string(), serde_json::json!(limit_num));
+                }
+            }
+            if opts.flag("--table") {
+                args.insert("table".to_string(), serde_json::json!(true));
+            }
+            args.insert("apks".to_string(), serde_json::json!(apks));
+            Ok(make_request("dry_run_fingerprint", vec![], args, json))
+        }
+        "registers" => {
+            let opts = parse_options(tokens, &["--param", "--value", "--mode", "--at-index", "--at-offset", "--exclude-registers", "--simulate-alloc", "--apk", "--apks"], &["--liveness"])?;
+            let (apks, pos) = resolve_apks(&opts, 2)?;
+            let method_str = pos.last().ok_or_else(|| "registers requires method".to_string())?;
+            let mut args = build_register_analysis_args(&opts, &canonicalize_method_signature(method_str))?;
+            if let Some(p) = opts.value("--param") {
+                if let Ok(num) = p.parse::<i64>() {
+                    args.insert("target_param_index".to_string(), serde_json::json!(num));
+                }
+            }
+            if let Some(v) = opts.value("--value") {
+                args.insert("override_value".to_string(), serde_json::json!(v));
+            }
+            Ok(make_request("analyze_registers", apks, args, json))
+        }
+        "data-class" => {
+            let opts = parse_options(tokens, &["--apk", "--apks"], &["--table"])?;
+            let (apks, pos) = resolve_apks(&opts, 2)?;
+            let class_str = pos.last().ok_or_else(|| "data-class requires class".to_string())?;
+            let mut args = serde_json::Map::new();
+            args.insert("class".to_string(), serde_json::json!(canonicalize_class_descriptor(class_str)));
+            if opts.flag("--table") {
+                args.insert("table".to_string(), serde_json::json!(true));
+            }
+            Ok(make_request("introspect_data_class", apks, args, json))
+        }
+        "res" => {
+            let opts = parse_options(tokens, &["--apk", "--apks"], &["--table"])?;
+            let (apks, queries) = resolve_apks(&opts, 2)?;
+            if queries.is_empty() {
+                return Err("res requires at least one query".to_string());
+            }
+            let mut args = serde_json::Map::new();
+            args.insert("queries".to_string(), serde_json::json!(queries));
+            if opts.flag("--table") {
+                args.insert("table".to_string(), serde_json::json!(true));
+            }
+            Ok(make_request("resolve_resource", apks, args, json))
+        }
+        "jadx" => {
+            let opts = parse_options(
+                tokens,
+                &["--limit", "--line-start", "--around-line", "--around-method", "--apk", "--apks"],
+                &["--table"],
+            )?;
+            let (apks, pos) = resolve_apks(&opts, 2)?;
+            let class_str = pos.last().ok_or_else(|| "jadx requires class".to_string())?;
+            let mut args = serde_json::Map::new();
+            args.insert("class".to_string(), serde_json::json!(canonicalize_class_descriptor(class_str)));
+            if let Some(l) = opts.value("--limit") {
+                if let Ok(num) = l.parse::<i64>() {
+                    args.insert("limit".to_string(), serde_json::json!(num));
+                }
+            }
+            if let Some(ls) = opts.value("--line-start") {
+                if let Ok(num) = ls.parse::<i64>() {
+                    args.insert("line_start".to_string(), serde_json::json!(num));
+                }
+            }
+            if let Some(al) = opts.value("--around-line") {
+                if let Ok(num) = al.parse::<i64>() {
+                    args.insert("around_line".to_string(), serde_json::json!(num));
+                }
+            }
+            if let Some(am) = opts.value("--around-method") {
+                args.insert("around_method".to_string(), serde_json::json!(am));
+            }
+            if opts.flag("--table") {
+                args.insert("table".to_string(), serde_json::json!(true));
+            }
+            Ok(make_request("jadx", apks, args, json))
+        }
+        "verify-method" => {
+            let opts = parse_options(tokens, &["--apk", "--apks"], &["--table"])?;
+            let (apks, pos) = resolve_apks(&opts, 2)?;
+            let method_str = pos.last().ok_or_else(|| "verify-method requires method".to_string())?;
+            let mut args = serde_json::Map::new();
+            args.insert("method".to_string(), serde_json::json!(canonicalize_method_signature(method_str)));
+            if opts.flag("--table") {
+                args.insert("table".to_string(), serde_json::json!(true));
+            }
+            Ok(make_request("verify_method", apks, args, json))
+        }
+        "verify-class" => {
+            let opts = parse_options(tokens, &["--apk", "--apks"], &["--table"])?;
+            let (apks, pos) = resolve_apks(&opts, 2)?;
+            let class_str = pos.last().ok_or_else(|| "verify-class requires class".to_string())?;
+            let mut args = serde_json::Map::new();
+            args.insert("class".to_string(), serde_json::json!(canonicalize_class_descriptor(class_str)));
+            if opts.flag("--table") {
+                args.insert("table".to_string(), serde_json::json!(true));
+            }
+            Ok(make_request("verify_class", apks, args, json))
+        }
+        "verify-diff" => {
+            let opts = parse_options(tokens, &[], &["--table"])?;
+            if opts.positionals.len() != 2 {
+                return Err("verify-diff requires source APK and target APK".to_string());
+            }
+            let source = normalize_apk_path(&opts.positionals[0])?;
+            let target = normalize_apk_path(&opts.positionals[1])?;
+            let mut args = serde_json::Map::new();
+            args.insert("source_apk".to_string(), serde_json::json!(source));
+            args.insert("target_apk".to_string(), serde_json::json!(target));
+            if opts.flag("--table") {
+                args.insert("table".to_string(), serde_json::json!(true));
+            }
+            Ok(make_request("verify_diff", vec![], args, json))
+        }
+        "test-patch" => {
+            let opts = parse_options(tokens, &["--patch", "--apk"], &[])?;
+            let patch = opts.value("--patch").ok_or_else(|| "test-patch requires --patch".to_string())?;
+            let apk = opts.value("--apk").ok_or_else(|| "test-patch requires --apk".to_string())?;
+            let norm_patch = normalize_apk_path(patch)?;
+            let norm_apk = normalize_apk_path(apk)?;
+            let mut args = serde_json::Map::new();
+            args.insert("patch".to_string(), serde_json::json!(norm_patch));
+            args.insert("apk".to_string(), serde_json::json!(norm_apk));
+            Ok(make_request("test_patch", vec![], args, json))
+        }
+        "index" => {
+            if tokens.is_empty() {
+                return Err("index requires stats, list, verify, gc, or prewarm".to_string());
+            }
+            let subcommand = tokens[0].to_lowercase().replace('_', "-");
+            let sub_tokens = &tokens[1..];
+            match subcommand.as_str() {
+                "stats" | "list" => {
+                    let cmd_name = format!("index_{}", subcommand);
+                    Ok(make_request(&cmd_name, vec![], serde_json::Map::new(), json))
+                }
+                "verify" => {
+                    let opts = parse_options(sub_tokens, &["--apk", "--scope"], &[])?;
+                    let mut args = serde_json::Map::new();
+                    if let Some(apk) = opts.value("--apk") {
+                        args.insert("apk".to_string(), serde_json::json!(normalize_apk_path(apk)?));
+                    }
+                    if let Some(scope) = opts.value("--scope") {
+                        args.insert("scope".to_string(), serde_json::json!(scope));
+                    }
+                    Ok(make_request("index_verify", vec![], args, json))
+                }
+                "gc" => {
+                    let opts = parse_options(sub_tokens, &[], &["--dry-run", "--legacy", "--stale-temp"])?;
+                    let mut args = serde_json::Map::new();
+                    args.insert("dry_run".to_string(), serde_json::json!(opts.flag("--dry-run")));
+                    args.insert("legacy".to_string(), serde_json::json!(opts.flag("--legacy")));
+                    args.insert("stale_temp".to_string(), serde_json::json!(opts.flag("--stale-temp")));
+                    Ok(make_request("index_gc", vec![], args, json))
+                }
+                "prewarm" => {
+                    let opts = parse_options(sub_tokens, &["--apk", "--scope"], &[])?;
+                    let apk = opts.value("--apk").ok_or_else(|| "index prewarm requires --apk".to_string())?;
+                    let scopes = opts.all_values("--scope");
+                    let mut args = serde_json::Map::new();
+                    args.insert("apk".to_string(), serde_json::json!(normalize_apk_path(apk)?));
+                    args.insert("scopes".to_string(), serde_json::json!(scopes));
+                    Ok(make_request("index_prewarm", vec![], args, json))
+                }
+                other => Err(format!("unknown index command '{}'", other)),
+            }
+        }
+        other => Err(format!("unsupported command '{}'", other)),
+    }
+}

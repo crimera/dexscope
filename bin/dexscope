@@ -1,0 +1,31 @@
+#!/usr/bin/env sh
+set -eu
+
+# Development/source-tree convenience wrapper. The installed command is the
+# generated distribution launcher and the client auto-starts from its current
+# JVM classpath.
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+project_dir=$(CDPATH= cd -- "$script_dir/.." && pwd)
+
+if [ "${1:-}" != "server" ] && [ -x "$project_dir/client-native/target/release/client-native" ]; then
+    exec "$project_dir/client-native/target/release/client-native" "$@"
+fi
+
+if [ -n "${DEXSCOPE_JAR:-}" ]; then
+    jar_path=$DEXSCOPE_JAR
+else
+    jar_path=''
+    for candidate in "$project_dir"/build/libs/dexscope-*.jar; do
+        if [ -f "$candidate" ]; then
+            jar_path=$candidate
+            break
+        fi
+    done
+fi
+
+if [ -z "$jar_path" ] || [ ! -f "$jar_path" ]; then
+    printf '%s\n' 'dexscope: no built dexscope fat JAR found; install the dexscope distribution first' >&2
+    exit 1
+fi
+
+exec java -jar "$jar_path" "$@"
