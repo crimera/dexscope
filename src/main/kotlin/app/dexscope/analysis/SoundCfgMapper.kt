@@ -233,7 +233,7 @@ object SoundCfgMapper {
     )
 
     private fun semanticUseDef(instruction: Instruction): SemanticUseDef {
-        val registers = operandRegisters(instruction)
+        val registers = registersOf(instruction)
         val definitionWidth = when {
             instruction.opcode.setsWideRegister() -> 2
             instruction.opcode.setsRegister() -> 1
@@ -269,7 +269,7 @@ object SoundCfgMapper {
         )
     }
 
-    private fun operandRegisters(instruction: Instruction): List<Int> = when {
+    internal fun registersOf(instruction: Instruction): List<Int> = when {
         instruction is RegisterRangeInstruction -> (
             instruction.startRegister until (instruction.startRegister + instruction.getRegisterCount())
             ).toList()
@@ -321,7 +321,7 @@ object SoundCfgMapper {
     }
 
     fun wideValueStarts(instruction: Instruction): List<Int> =
-        wideSourceStarts(instruction, operandRegisters(instruction))
+        wideSourceStarts(instruction, registersOf(instruction))
 
     private fun wideSourceStarts(
         instruction: Instruction,
@@ -374,7 +374,7 @@ object SoundCfgMapper {
         instruction: Instruction,
         registers: List<Int>,
     ): List<Int> {
-        val name = instruction.opcode.name
+        val name = instruction.opcode.toString()
         val reference = (instruction as? ReferenceInstruction)?.reference
         val parameterTypes = if (name == "INVOKE_POLYMORPHIC" || name == "INVOKE_POLYMORPHIC_RANGE") {
             ((instruction as? DualReferenceInstruction)?.reference2 as? MethodProtoReference)

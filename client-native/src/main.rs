@@ -31,7 +31,7 @@ Commands:
            [--action ACTION] [--scheme SCHEME] [--query TEXT]
   inspect-method APK METHOD [--around-offset OFFSET] [--limit N] [--all] [--out FILE] [--table]
   inspect-method [--apk APK ...] METHOD [--around-offset OFFSET] [--limit N] [--all] [--out FILE]
-                 [-p|--pattern TEXT] [-C|--context N] [--filter TEXT]
+                 [-p|--pattern TEXT] [-C|--context N] [--filter TEXT] [--enum-cases]
   inspect-method APK METHOD --mode register_provider|sound [--at-index N]
                  [--at-offset OFFSET] [--exclude-registers vN,vM] [--simulate-alloc K] [--liveness]
   diff APK1 APK2 METHOD              (compare original vs patched methods)
@@ -49,6 +49,13 @@ Commands:
   registers APK METHOD [--param INDEX] [--value OVERRIDE]
            [--mode register_provider|sound] [--at-index N] [--at-offset OFFSET]
            [--exclude-registers vN,vM] [--simulate-alloc K] [--liveness]
+  enum APK CLASS [--table]
+  trace-arg APK METHOD (--at-offset OFFSET|--at-index N) --reg vN [--table]
+  ctor-fields APK CLASS [--table]
+  grep-insns APK --package PREFIX --pattern REGEX [--class-filter TEXT]
+              [--method-name NAME] [--limit N] [--allow-broad] [--table]
+  grep-insns [--apk APK ...] --package PREFIX --pattern REGEX
+              [--class-filter TEXT] [--method-name NAME] [--limit N] [--allow-broad]
   data-class APK CLASS [--table]
   res APK QUERY [QUERY ...] [--table]
   res values APK RESOURCE [--flatten]
@@ -1137,7 +1144,7 @@ fn build_request(command: &str, tokens: &[String], json: bool) -> Result<serde_j
             let opts = parse_options(
                 tokens,
                 &["--around-offset", "--limit", "-p", "--pattern", "--filter", "-C", "--context", "--mode", "--at-index", "--at-offset", "--exclude-registers", "--simulate-alloc", "--apk", "--apks"],
-                &["--table", "--liveness", "--all"],
+                &["--table", "--liveness", "--all", "--enum-cases"],
             )?;
             let (apks, pos) = resolve_apks(&opts, 2)?;
             let method_str = pos.last().ok_or_else(|| "inspect-method requires method".to_string())?;
@@ -1168,10 +1175,112 @@ fn build_request(command: &str, tokens: &[String], json: bool) -> Result<serde_j
             if opts.flag("--all") {
                 args.insert("all".to_string(), serde_json::json!(true));
             }
+            if opts.flag("--enum-cases") {
+                args.insert("enum_cases".to_string(), serde_json::json!(true));
+            }
             if opts.flag("--table") {
                 args.insert("table".to_string(), serde_json::json!(true));
             }
             Ok(make_request("inspect_method", apks, args, json))
+        }
+        "enum" => {
+            let opts = parse_options(tokens, &["--apk", "--apks"], &["--table"])?;
+            let (apks, pos) = resolve_apks(&opts, 2)?;
+            if pos.len() != 1 {
+                return Err("enum requires exactly one class".to_string());
+            }
+            let class = &pos[0];
+            let mut args = serde_json::Map::new();
+            args.insert("class".to_string(), serde_json::json!(canonicalize_class_descriptor(class)));
+            if opts.flag("--table") {
+                args.insert("table".to_string(), serde_json::json!(true));
+            }
+            Ok(make_request("enum", apks, args, json))
+        }
+        "trace-arg" => {
+            let opts = parse_options(
+                tokens,
+                &["--at-offset", "--at-index", "--reg", "--apk", "--apks"],
+                &["--table"],
+            )?;
+            let (apks, pos) = resolve_apks(&opts, 2)?;
+            if pos.len() != 1 {
+                return Err("trace-arg requires exactly one method".to_string());
+            }
+            let method = &pos[0];
+            let at_index = opts.value("--at-index")
+                .map(|value| parse_non_negative_int(value, "--at-index"))
+                .transpose()?;
+            let at_offset = opts.value("--at-offset")
+                .map(|value| parse_offset(value, "--at-offset"))
+                .transpose()?;
+            if at_index.is_some() == at_offset.is_some() {
+                return Err("trace-arg requires exactly one of --at-offset or --at-index".to_string());
+            }
+            let register = opts.value("--reg")
+                .ok_or_else(|| "trace-arg requires --reg vN".to_string())
+                .and_then(|value| parse_physical_register(value, "--reg"))?;
+            let mut args = serde_json::Map::new();
+            args.insert("method".to_string(), serde_json::json!(canonicalize_method_signature(method)));
+            args.insert("register".to_string(), serde_json::json!(register));
+            if let Some(index) = at_index {
+                args.insert("at_index".to_string(), serde_json::json!(index));
+            }
+            if let Some(offset) = at_offset {
+                args.insert("at_offset_code_units".to_string(), serde_json::json!(offset));
+            }
+            if opts.flag("--table") {
+                args.insert("table".to_string(), serde_json::json!(true));
+            }
+            Ok(make_request("trace_arg", apks, args, json))
+        }
+        "ctor-fields" => {
+            let opts = parse_options(tokens, &["--apk", "--apks"], &["--table"])?;
+            let (apks, pos) = resolve_apks(&opts, 2)?;
+            if pos.len() != 1 {
+                return Err("ctor-fields requires exactly one class".to_string());
+            }
+            let class = &pos[0];
+            let mut args = serde_json::Map::new();
+            args.insert("class".to_string(), serde_json::json!(canonicalize_class_descriptor(class)));
+            if opts.flag("--table") {
+                args.insert("table".to_string(), serde_json::json!(true));
+            }
+            Ok(make_request("ctor_fields", apks, args, json))
+        }
+        "grep-insns" => {
+            let opts = parse_options(
+                tokens,
+                &["--package", "--class-filter", "--method-name", "--pattern", "--limit", "--apk", "--apks"],
+                &["--allow-broad", "--table"],
+            )?;
+            let (apks, pos) = resolve_apks(&opts, 1)?;
+            if !pos.is_empty() {
+                return Err("grep-insns takes no positional arguments after APK".to_string());
+            }
+            let package = opts.value("--package")
+                .ok_or_else(|| "grep-insns requires --package PREFIX".to_string())?;
+            let pattern = opts.value("--pattern")
+                .ok_or_else(|| "grep-insns requires --pattern REGEX".to_string())?;
+            let mut args = serde_json::Map::new();
+            args.insert("package_prefix".to_string(), serde_json::json!(canonicalize_package_prefix(package)));
+            args.insert("pattern".to_string(), serde_json::json!(pattern));
+            args.insert("allow_broad".to_string(), serde_json::json!(opts.flag("--allow-broad")));
+            if let Some(filter) = opts.value("--class-filter") {
+                args.insert("class_filter".to_string(), serde_json::json!(filter));
+            }
+            if let Some(name) = opts.value("--method-name") {
+                args.insert("method_name".to_string(), serde_json::json!(name));
+            }
+            if let Some(limit) = opts.value("--limit") {
+                let parsed = parse_non_negative_int(limit, "--limit")?;
+                if parsed == 0 { return Err("--limit must be at least 1".to_string()); }
+                args.insert("limit".to_string(), serde_json::json!(parsed));
+            }
+            if opts.flag("--table") {
+                args.insert("table".to_string(), serde_json::json!(true));
+            }
+            Ok(make_request("grep_insns", apks, args, json))
         }
         "diff" => {
             if tokens.len() < 3 {
@@ -1590,6 +1699,10 @@ fn build_request(command: &str, tokens: &[String], json: bool) -> Result<serde_j
 mod tests {
     use super::*;
 
+    fn tokens(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_string()).collect()
+    }
+
     #[test]
     fn resource_detail_operations_build_explicit_wire_payloads() {
         let apk = "/tmp/sample.apk".to_string();
@@ -1699,5 +1812,61 @@ mod tests {
         .unwrap();
         assert_eq!(remaining, vec!["sample.apk", "Lexample/Target;->run()V"]);
         assert!(output.unwrap().is_absolute());
+    }
+
+    #[test]
+    fn inspection_commands_map_options_to_daemon_arguments() {
+        let enum_request = build_request("enum", &tokens(&["app.apk", "fixture.Color", "--table"]), true).unwrap();
+        assert_eq!(enum_request["cmd"], "enum");
+        assert_eq!(enum_request["args"]["class"], "Lfixture/Color;");
+        assert_eq!(enum_request["args"]["table"], true);
+
+        let trace_request = build_request(
+            "trace-arg",
+            &tokens(&["app.apk", "fixture.Flow->trace()V", "--at-offset", "0x2a", "--reg", "v7"]),
+            false,
+        ).unwrap();
+        assert_eq!(trace_request["cmd"], "trace_arg");
+        assert_eq!(trace_request["args"]["at_offset_code_units"], 42);
+        assert_eq!(trace_request["args"]["register"], 7);
+
+        let constructor_request = build_request("ctor-fields", &tokens(&["app.apk", "fixture.Model"]), false).unwrap();
+        assert_eq!(constructor_request["cmd"], "ctor_fields");
+        assert_eq!(constructor_request["args"]["class"], "Lfixture/Model;");
+    }
+
+    #[test]
+    fn inspect_method_and_scoped_search_options_are_forwarded() {
+        let inspect_request = build_request(
+            "inspect-method",
+            &tokens(&["app.apk", "fixture.ColorSwitch->switchOn()V", "--enum-cases"]),
+            false,
+        ).unwrap();
+        assert_eq!(inspect_request["cmd"], "inspect_method");
+        assert_eq!(inspect_request["args"]["enum_cases"], true);
+
+        let grep_request = build_request(
+            "grep-insns",
+            &tokens(&["app.apk", "--package", "fixture.", "--pattern", "ordinal\\(", "--method-name", "switchOn"]),
+            true,
+        ).unwrap();
+        assert_eq!(grep_request["cmd"], "grep_insns");
+        assert_eq!(grep_request["args"]["package_prefix"], "fixture/");
+        assert_eq!(grep_request["args"]["method_name"], "switchOn");
+    }
+
+    #[test]
+    fn new_commands_reject_unexpected_positionals() {
+        assert!(build_request("enum", &tokens(&["app.apk", "fixture.Color", "extra"]), false).is_err());
+        assert!(build_request(
+            "trace-arg",
+            &tokens(&["app.apk", "fixture.Flow->trace()V", "extra", "--at-index", "0", "--reg", "v0"]),
+            false,
+        ).is_err());
+        assert!(build_request(
+            "grep-insns",
+            &tokens(&["app.apk", "extra", "--package", "fixture/test", "--pattern", "needle"]),
+            false,
+        ).is_err());
     }
 }

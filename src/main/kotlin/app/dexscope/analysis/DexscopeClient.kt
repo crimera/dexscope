@@ -523,7 +523,7 @@ object DexscopeClient {
                         "--mode", "--at-index", "--at-offset", "--exclude-registers", "--simulate-alloc",
                         "--apk", "--apks",
                     ),
-                    setOf("--table", "--liveness", "--all"),
+                    setOf("--table", "--liveness", "--all", "--enum-cases"),
                 )
                 val apkOptions = collectApkOptions(options)
                 val positional = if (apkOptions.isEmpty()) {
@@ -550,10 +550,106 @@ object DexscopeClient {
                     args["pattern"] = it
                     args["context_lines"] = parseNonNegativeInt(aliasedValue(options, listOf("-C", "--context"), "context") ?: "5", "--context")
                 }
+                if (options.flag("--enum-cases")) args["enum_cases"] = true
                 requestWithApks(
                     "inspect_method",
                     if (apkOptions.isEmpty()) listOf(positional[0]) else apkOptions,
                     args.apply { if (options.flag("--table")) this["table"] = true },
+                )
+            }
+            "enum" -> {
+                val options = parseOptions(tokens, setOf("--apk", "--apks"), setOf("--table"))
+                val apkOptions = collectApkOptions(options)
+                val positional = if (apkOptions.isEmpty()) {
+                    requireExactly(options.positionals, 2, "enum requires APK and class")
+                } else {
+                    requireExactly(options.positionals, 1, "enum requires CLASS when --apk is used")
+                }
+                requestWithApks(
+                    "enum",
+                    if (apkOptions.isEmpty()) listOf(positional[0]) else apkOptions,
+                    linkedMapOf<String, Any?>("class" to canonicalizeClassDescriptor(positional.last())).apply {
+                        if (options.flag("--table")) this["table"] = true
+                    },
+                )
+            }
+            "trace-arg" -> {
+                val options = parseOptions(
+                    tokens,
+                    setOf("--at-offset", "--at-index", "--reg", "--apk", "--apks"),
+                    setOf("--table"),
+                )
+                val apkOptions = collectApkOptions(options)
+                val positional = if (apkOptions.isEmpty()) {
+                    requireExactly(options.positionals, 2, "trace-arg requires APK and method")
+                } else {
+                    requireExactly(options.positionals, 1, "trace-arg requires METHOD when --apk is used")
+                }
+                val atIndex = options.value("--at-index")?.let { parseNonNegativeInt(it, "--at-index") }
+                val atOffset = options.value("--at-offset")?.let { parseOffset(it, "--at-offset") }
+                if ((atIndex == null) == (atOffset == null)) {
+                    throw CliError("trace-arg requires exactly one of --at-offset or --at-index")
+                }
+                val register = options.value("--reg")?.let { parsePhysicalRegister(it, "--reg") }
+                    ?: throw CliError("trace-arg requires --reg vN")
+                val args = linkedMapOf<String, Any?>(
+                    "method" to canonicalizeMethodSignature(positional.last()),
+                    "register" to register,
+                )
+                atIndex?.let { args["at_index"] = it }
+                atOffset?.let { args["at_offset_code_units"] = it }
+                if (options.flag("--table")) args["table"] = true
+                requestWithApks(
+                    "trace_arg",
+                    if (apkOptions.isEmpty()) listOf(positional[0]) else apkOptions,
+                    args,
+                )
+            }
+            "ctor-fields" -> {
+                val options = parseOptions(tokens, setOf("--apk", "--apks"), setOf("--table"))
+                val apkOptions = collectApkOptions(options)
+                val positional = if (apkOptions.isEmpty()) {
+                    requireExactly(options.positionals, 2, "ctor-fields requires APK and class")
+                } else {
+                    requireExactly(options.positionals, 1, "ctor-fields requires CLASS when --apk is used")
+                }
+                requestWithApks(
+                    "ctor_fields",
+                    if (apkOptions.isEmpty()) listOf(positional[0]) else apkOptions,
+                    linkedMapOf<String, Any?>("class" to canonicalizeClassDescriptor(positional.last())).apply {
+                        if (options.flag("--table")) this["table"] = true
+                    },
+                )
+            }
+            "grep-insns" -> {
+                val options = parseOptions(
+                    tokens,
+                    setOf("--package", "--class-filter", "--method-name", "--pattern", "--limit", "--apk", "--apks"),
+                    setOf("--allow-broad", "--table"),
+                )
+                val apkOptions = collectApkOptions(options)
+                val positional = if (apkOptions.isEmpty()) {
+                    requireExactly(options.positionals, 1, "grep-insns requires APK")
+                } else {
+                    requireExactly(options.positionals, 0, "grep-insns takes no positional APK when --apk is used")
+                }
+                val packagePrefix = options.value("--package")
+                    ?: throw CliError("grep-insns requires --package PREFIX")
+                val pattern = options.value("--pattern")
+                    ?: throw CliError("grep-insns requires --pattern REGEX")
+                val args = linkedMapOf<String, Any?>(
+                    "package_prefix" to canonicalizePackagePrefix(packagePrefix),
+                    "pattern" to pattern,
+                    "allow_broad" to options.flag("--allow-broad"),
+                )
+                options.value("--class-filter")?.let { args["class_filter"] = it }
+                options.value("--method-name")?.let { args["method_name"] = it }
+                options.value("--limit")?.let { args["limit"] = parseClampedLimit(it, "--limit", 1, GrepInstructions.MAX_LIMIT) }
+                if (options.flag("--table")) args["table"] = true
+                requestWithApks(
+                    "grep_insns",
+                    if (apkOptions.isEmpty()) listOf(positional.single()) else apkOptions,
+                    args,
                 )
             }
             "diff" -> {
@@ -2001,10 +2097,11 @@ Commands:
   manifest [--apk APK ...] [--activities|--services|--receivers|--schemes|--package|--xml]
            [--action ACTION] [--scheme SCHEME] [--query TEXT]
   inspect-method APK METHOD [--around-offset OFFSET] [--limit N] [--all] [--out FILE] [--table]
-                 [--mode register_provider|sound] [--at-index N] [--at-offset OFFSET]
+                 [--enum-cases] [--mode register_provider|sound] [--at-index N] [--at-offset OFFSET]
                  [--exclude-registers vN,vM] [--simulate-alloc K] [--liveness]
   inspect-method [--apk APK ...] METHOD [--around-offset OFFSET] [--limit N] [--all] [--out FILE]
                  [-p|--pattern TEXT] [-C|--context N] [--filter TEXT]
+                 [--enum-cases]
                  [--mode register_provider|sound] [--at-index N] [--at-offset OFFSET]
                  [--exclude-registers vN,vM] [--simulate-alloc K] [--liveness]
   diff APK1 APK2 METHOD
@@ -2025,6 +2122,13 @@ Commands:
            [--mode register_provider|sound] [--at-index N] [--at-offset OFFSET]
            [--exclude-registers vN,vM] [--simulate-alloc K] [--liveness]
            (or --apk APK ... METHOD)
+  enum APK CLASS [--table]             (list enum ordinal, name, and field)
+  trace-arg APK METHOD (--at-offset OFFSET|--at-index N) --reg vN [--table]
+  ctor-fields APK CLASS [--table]      (constructor parameter-to-field map)
+  grep-insns APK --package PREFIX --pattern REGEX [--class-filter TEXT]
+              [--method-name NAME] [--limit N] [--allow-broad] [--table]
+  grep-insns [--apk APK ...] --package PREFIX --pattern REGEX
+              [--class-filter TEXT] [--method-name NAME] [--limit N] [--allow-broad]
   data-class APK CLASS [--table]       (or --apk APK ... CLASS)
   res APK QUERY [QUERY ...] [--table]  (or --apk APK ... QUERY [QUERY ...])
   res values APK RESOURCE [--flatten]  (all configurations; styles may be flattened)

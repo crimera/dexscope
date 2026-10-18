@@ -36,6 +36,9 @@ distribution:
 ```bash
 dexscope search-classes ./app.apk --query Main
 dexscope inspect-method ./app.apk 'Lcom/example/Main;->render()V'
+dexscope enum ./app.apk 'Lcom/example/Mode;'
+dexscope trace-arg ./app.apk 'Lcom/example/Main;->render()V' --at-index 12 --reg v3
+dexscope grep-insns ./app.apk --package Lcom/example/ --pattern 'needle'
 dexscope manifest ./app.apk --package
 dexscope anchors ./app.apk --string 'anchor'
 dexscope xref ./app.apk 'Lcom/example/Main;->render()V'

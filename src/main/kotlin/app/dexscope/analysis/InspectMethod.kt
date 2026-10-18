@@ -78,6 +78,15 @@ class InspectMethod(private val dexRepository: DexRepository) {
         val contextLines: Int = DEFAULT_CONTEXT_LINES,
         val all: Boolean = false,
         val includeInstructionDetails: Boolean = true,
+        val enumCases: Boolean = false,
+    )
+
+    internal data class RenderedInstruction(
+        val index: Int,
+        val codeOffset: Int,
+        val opcode: String,
+        val text: String,
+        val instruction: Instruction,
     )
 
     data class Inspection(
@@ -253,6 +262,7 @@ class InspectMethod(private val dexRepository: DexRepository) {
     private data class BranchLabels(
         val labelsByTarget: Map<Int, String>,
         val switchBaseByPayload: Map<Int, Int>,
+        val enumNamesByPayloadKey: Map<Int, Map<Int, String>>,
     ) {
         fun labelFor(target: Int): String? = labelsByTarget[target]
     }
@@ -317,7 +327,13 @@ class InspectMethod(private val dexRepository: DexRepository) {
                 DEFAULT_LIMIT
             }
         }
-        val branchLabels = buildBranchLabels(classDef, method, locatedInstructions)
+        val branchLabels = buildBranchLabels(
+            classDef = classDef,
+            method = method,
+            instructions = locatedInstructions,
+            classes = loadedApk.classes,
+            annotateEnumCases = request.enumCases,
+        )
 
         val formatter = DisassemblyFormatter(
             classDef = classDef,
@@ -423,6 +439,38 @@ class InspectMethod(private val dexRepository: DexRepository) {
             focus = compactFocus,
             nextCursor = selection.nextCursor,
         )
+    }
+
+    /** Formats a complete method with the same disassembly formatter used by inspect-method. */
+    internal fun renderAllInstructions(classDef: ClassDef, method: Method): List<RenderedInstruction> {
+        val implementation = method.implementation ?: return emptyList()
+        val canonicalSignature = canonicalMethodSignature(method)
+        val request = Request(
+            apk = "<loaded>",
+            classDescriptor = classDef.type,
+            methodSignature = canonicalSignature,
+            limit = MAX_LIMIT,
+        )
+        val registerLayout = buildRegisterLayout(method, implementation.registerCount, request)
+        val located = collectInstructions(classDef, method, implementation)
+        val labels = buildBranchLabels(classDef, method, located, emptyList(), annotateEnumCases = false)
+        val formatter = DisassemblyFormatter(
+            classDef = classDef,
+            method = method,
+            registerLayout = registerLayout,
+            instructionOffsets = located.mapTo(HashSet(located.size)) { it.codeOffset },
+            branchLabels = labels,
+            fullPayload = false,
+        )
+        return located.map { instruction ->
+            RenderedInstruction(
+                index = instruction.index,
+                codeOffset = instruction.codeOffset,
+                opcode = instruction.instruction.opcode.name,
+                text = formatter.format(instruction, isFocused = false),
+                instruction = instruction.instruction,
+            )
+        }
     }
 
     private fun validateRequest(request: Request): Regex? {
@@ -1085,6 +1133,12 @@ class InspectMethod(private val dexRepository: DexRepository) {
 
             is PackedSwitchPayload -> {
                 val elements = instruction.switchElements
+                val enumNames = branchLabels.enumNamesByPayloadKey[baseOffset].orEmpty()
+                val renderedElements = if (fullPayload) {
+                    elements
+                } else {
+                    selectSwitchElements(elements, enumNames) { it.key }
+                }
                 val switchBase = branchLabels.switchBaseByPayload[baseOffset]
                     ?: throw inspectionFailure(
                         classDef,
@@ -1092,7 +1146,6 @@ class InspectMethod(private val dexRepository: DexRepository) {
                         baseOffset,
                         "Packed-switch payload has no uniquely resolved packed-switch branch.",
                     )
-                val renderedElements = if (fullPayload) elements else elements.take(MAX_PAYLOAD_ELEMENTS)
                 val rendered = renderedElements.joinToString(", ") { element ->
                     val target = checkedPayloadTarget(switchBase, element.offset)
                     val label = branchLabels.labelFor(target) ?: throw inspectionFailure(
@@ -1101,10 +1154,11 @@ class InspectMethod(private val dexRepository: DexRepository) {
                         baseOffset,
                         "Packed-switch target $target has no assigned label.",
                     )
-                    "${element.key} -> $label"
+                    val enumName = enumNames[element.key]
+                    "${element.key}${enumName?.let { " ($it)" }.orEmpty()} -> $label"
                 }
-                val suffix = if (!fullPayload && elements.size > MAX_PAYLOAD_ELEMENTS) {
-                    ", ... (${elements.size - MAX_PAYLOAD_ELEMENTS} more)"
+                val suffix = if (!fullPayload && elements.size > renderedElements.size) {
+                    ", ... (${elements.size - renderedElements.size} more)"
                 } else {
                     ""
                 }
@@ -1113,6 +1167,12 @@ class InspectMethod(private val dexRepository: DexRepository) {
 
             is SparseSwitchPayload -> {
                 val elements = instruction.switchElements
+                val enumNames = branchLabels.enumNamesByPayloadKey[baseOffset].orEmpty()
+                val renderedElements = if (fullPayload) {
+                    elements
+                } else {
+                    selectSwitchElements(elements, enumNames) { it.key }
+                }
                 val switchBase = branchLabels.switchBaseByPayload[baseOffset]
                     ?: throw inspectionFailure(
                         classDef,
@@ -1120,7 +1180,6 @@ class InspectMethod(private val dexRepository: DexRepository) {
                         baseOffset,
                         "Sparse-switch payload has no uniquely resolved sparse-switch branch.",
                     )
-                val renderedElements = if (fullPayload) elements else elements.take(MAX_PAYLOAD_ELEMENTS)
                 val rendered = renderedElements.joinToString(", ") { element ->
                     val target = checkedPayloadTarget(switchBase, element.offset)
                     val label = branchLabels.labelFor(target) ?: throw inspectionFailure(
@@ -1129,10 +1188,11 @@ class InspectMethod(private val dexRepository: DexRepository) {
                         baseOffset,
                         "Sparse-switch target $target has no assigned label.",
                     )
-                    "0x${element.key.toLong().and(0xffffffffL).toString(16)} -> $label"
+                    val enumName = enumNames[element.key]
+                    "0x${element.key.toLong().and(0xffffffffL).toString(16)}${enumName?.let { " ($it)" }.orEmpty()} -> $label"
                 }
-                val suffix = if (!fullPayload && elements.size > MAX_PAYLOAD_ELEMENTS) {
-                    ", ... (${elements.size - MAX_PAYLOAD_ELEMENTS} more)"
+                val suffix = if (!fullPayload && elements.size > renderedElements.size) {
+                    ", ... (${elements.size - renderedElements.size} more)"
                 } else {
                     ""
                 }
@@ -1147,6 +1207,18 @@ class InspectMethod(private val dexRepository: DexRepository) {
             )
 
             else -> null
+        }
+
+        private fun <T> selectSwitchElements(
+            elements: List<T>,
+            enumNames: Map<Int, String>,
+            keyOf: (T) -> Int,
+        ): List<T> {
+            if (enumNames.isEmpty()) return elements.take(MAX_PAYLOAD_ELEMENTS)
+            val selectedKeys = HashSet<Int>()
+            elements.take(MAX_PAYLOAD_ELEMENTS).forEach { selectedKeys += keyOf(it) }
+            enumNames.keys.asSequence().take(MAX_ENUM_CASE_ANNOTATIONS).forEach(selectedKeys::add)
+            return elements.filter { keyOf(it) in selectedKeys }
         }
 
         private fun checkedPayloadTarget(baseOffset: Int, relativeOffset: Int): Int = try {
@@ -1308,6 +1380,8 @@ class InspectMethod(private val dexRepository: DexRepository) {
         classDef: ClassDef,
         method: Method,
         instructions: List<LocatedInstruction>,
+        classes: List<ClassDef>,
+        annotateEnumCases: Boolean,
     ): BranchLabels {
         val offsets = instructions.mapTo(HashSet(instructions.size)) { it.codeOffset }
         val byOffset = instructions.associateBy { it.codeOffset }
@@ -1495,9 +1569,31 @@ class InspectMethod(private val dexRepository: DexRepository) {
                 counters[edge.labelPrefix] = number + 1
             }
         }
+        val enumNamesByPayloadKey = if (annotateEnumCases) {
+            val resolver = EnumCaseResolver(classes)
+            val methodInstructions = instructions.map { it.instruction }
+            switchBaseByPayload.mapNotNull { (payloadOffset, switchOffset) ->
+                val switchIndex = byOffset[switchOffset]?.index ?: return@mapNotNull null
+                val names = try {
+                    resolver.namesForSwitch(method, methodInstructions, switchIndex)
+                } catch (error: RuntimeException) {
+                    throw inspectionFailure(
+                        classDef,
+                        method,
+                        switchOffset,
+                        "Could not resolve enum switch cases: ${safeMessage(error)}",
+                        error,
+                    )
+                }
+                if (names.isEmpty()) null else payloadOffset to names
+            }.toMap()
+        } else {
+            emptyMap()
+        }
         return BranchLabels(
             labelsByTarget = labels,
             switchBaseByPayload = switchBaseByPayload,
+            enumNamesByPayloadKey = enumNamesByPayloadKey,
         )
     }
 
@@ -1887,6 +1983,7 @@ class InspectMethod(private val dexRepository: DexRepository) {
         const val DEFAULT_FOCUSED_INSTRUCTION_LIMIT = DEFAULT_FOCUSED_LIMIT
         const val MAX_INSTRUCTION_LIMIT = MAX_LIMIT
         private const val MAX_PAYLOAD_ELEMENTS = 32
+        private const val MAX_ENUM_CASE_ANNOTATIONS = 512
         private const val MAX_REFERENCE_VALUE_LENGTH = 4096
         private const val MAX_DIAGNOSTIC_LENGTH = 500
         private val BRANCH_OPCODES = setOf(
