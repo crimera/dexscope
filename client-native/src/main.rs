@@ -65,6 +65,7 @@ Commands:
   jadx APK CLASS [--limit N (10..10000)] [--line-start N] [--around-line N] [--around-method METHOD] [--table]
   verify-hook PATCHED_APK METHOD --expect REGEX [--expect REGEX ...] [--at-index N]
   stack APK [FILE|-]                 (reads stdin when FILE is omitted or '-'; companion to diff)
+  color APK COLOR [--limit N] [--table]
   verify-method APK METHOD [--table]
   verify-class APK CLASS [--table]
   verify-diff APK1 APK2 [--table]
@@ -1535,6 +1536,24 @@ fn build_request(command: &str, tokens: &[String], json: bool) -> Result<serde_j
             }
             Ok(make_request("resolve_resource", apks, args, json))
         }
+        "color" => {
+            let opts = parse_options(tokens, &["--limit"], &["--table"])?;
+            if opts.positionals.len() != 2 {
+                return Err("color requires APK and COLOR".to_string());
+            }
+            let apk = normalize_apk_path(&opts.positionals[0])?;
+            let mut args = serde_json::Map::new();
+            args.insert("color".to_string(), serde_json::json!(opts.positionals[1]));
+            if let Some(limit) = opts.value("--limit") {
+                if let Ok(limit_num) = limit.parse::<i64>() {
+                    args.insert("limit".to_string(), serde_json::json!(limit_num));
+                }
+            }
+            if opts.flag("--table") {
+                args.insert("table".to_string(), serde_json::json!(true));
+            }
+            Ok(make_request("search_color", vec![apk], args, json))
+        }
         "jadx" => {
             let opts = parse_options(
                 tokens,
@@ -1868,5 +1887,24 @@ mod tests {
             &tokens(&["app.apk", "extra", "--package", "fixture/test", "--pattern", "needle"]),
             false,
         ).is_err());
+    }
+
+    #[test]
+    fn color_command_maps_color_limit_and_table() {
+        let tokens = vec![
+            "/tmp/colors.apk".to_string(),
+            "#0C1014".to_string(),
+            "--limit".to_string(),
+            "12".to_string(),
+            "--table".to_string(),
+        ];
+        let request = build_request("color", &tokens, true).expect("color request should parse");
+
+        assert_eq!(request["cmd"], "search_color");
+        assert_eq!(request["format"], "json");
+        assert_eq!(request["apk"], "/tmp/colors.apk");
+        assert_eq!(request["args"]["color"], "#0C1014");
+        assert_eq!(request["args"]["limit"], 12);
+        assert_eq!(request["args"]["table"], true);
     }
 }

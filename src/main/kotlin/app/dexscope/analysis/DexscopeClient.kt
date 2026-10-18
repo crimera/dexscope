@@ -874,6 +874,16 @@ object DexscopeClient {
                     },
                 )
             }
+            "color" -> {
+                val options = parseOptions(tokens, setOf("--limit"), setOf("--table"))
+                val positional = requireExactly(options.positionals, 2, "color requires APK and COLOR")
+                val args = linkedMapOf<String, Any?>("color" to positional[1])
+                options.value("--limit")?.let {
+                    args["limit"] = parseClampedLimit(it, "--limit", 1, ColorSearch.MAX_LIMIT)
+                }
+                if (options.flag("--table")) args["table"] = true
+                requestWithApks("search_color", listOf(positional[0]), args)
+            }
             "res" -> {
                 val operation = tokens.firstOrNull()?.takeIf { it in setOf("values", "refs", "references", "search") }
                 val operationTokens = if (operation == null) tokens else tokens.drop(1)
@@ -2136,6 +2146,7 @@ Commands:
   res search APK VALUE [--type TYPE]  (exact search over resolved values)
   res values|refs|search [--apk APK ...] RESOURCE_OR_VALUE
   jadx APK CLASS [--limit N (10..10000)] [--line-start N] [--around-line N]
+  color APK COLOR [--limit N] [--table]
        [--around-method NAME]
   jadx [--apk APK ...] CLASS [--limit N (10..10000)] [--line-start N] [--around-line N]
        [--around-method NAME]

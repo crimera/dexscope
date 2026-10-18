@@ -28,6 +28,8 @@ class SearchAnchors(private val dexRepository: DexRepository) {
         val method: String,
         val codeOffset: Int,
         val opcode: String,
+        val literal: String? = null,
+        val literalWidthBits: Int? = null,
     )
 
     data class Page(
@@ -170,6 +172,13 @@ class SearchAnchors(private val dexRepository: DexRepository) {
         method = method,
         codeOffset = codeOffset,
         opcode = opcode,
+        literal = value.takeIf { kind == AnchorKind.INTEGER },
+        literalWidthBits = when {
+            kind != AnchorKind.INTEGER -> null
+            opcode.startsWith("CONST_WIDE") -> Long.SIZE_BITS
+            opcode == "ARRAY_PAYLOAD" -> null
+            else -> Int.SIZE_BITS
+        },
     )
 
     private fun IndexedAnchorMatch.toMatch(): Match = Match(
@@ -177,6 +186,8 @@ class SearchAnchors(private val dexRepository: DexRepository) {
         method = method,
         codeOffset = codeOffset,
         opcode = opcode,
+        literal = literal,
+        literalWidthBits = literalWidthBits,
     )
 
     private fun safeMessage(error: Throwable): String =

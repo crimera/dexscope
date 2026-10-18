@@ -1853,13 +1853,15 @@ internal class V3IndexStore(
     }
 
     private fun anchorValueKeys(instruction: Instruction): Sequence<V3PoolKey> = sequence {
-        when (instruction) {
-                is NarrowLiteralInstruction -> yield(V3PoolCodec.integer(instruction.narrowLiteral.toLong()))
-                is WideLiteralInstruction -> {
-                    val literal = instruction.wideLiteral
-                    yield(V3PoolCodec.integer(literal))
-                }
-                is ArrayPayload -> {
+        val opcodeName = instruction.opcode.name.uppercase(Locale.ROOT).replace('-', '_')
+        when {
+                instruction is WideLiteralInstruction && opcodeName.startsWith("CONST_WIDE") ->
+                    yield(V3PoolCodec.integer(instruction.wideLiteral))
+                instruction is NarrowLiteralInstruction ->
+                    yield(V3PoolCodec.integer(instruction.narrowLiteral.toLong()))
+                instruction is WideLiteralInstruction ->
+                    yield(V3PoolCodec.integer(instruction.wideLiteral))
+                instruction is ArrayPayload -> {
                     var elementIndex = 0
                     for (element in instruction.arrayElements) {
                         if (elementIndex >= inputLimits.maxArrayElements) {
@@ -2384,13 +2386,15 @@ internal class V3IndexStore(
 
     private fun anchorFacts(instruction: Instruction, kind: AnchorKind): Sequence<Pair<Int, V3PoolKey>> = sequence {
         if (kind == AnchorKind.INTEGER) {
-            when (instruction) {
-                is NarrowLiteralInstruction -> yield(0 to V3PoolCodec.integer(instruction.narrowLiteral.toLong()))
-                is WideLiteralInstruction -> {
-                    val literal = instruction.wideLiteral
-                    yield(0 to V3PoolCodec.integer(literal))
-                }
-                is ArrayPayload -> {
+            val opcodeName = instruction.opcode.name.uppercase(Locale.ROOT).replace('-', '_')
+            when {
+                instruction is WideLiteralInstruction && opcodeName.startsWith("CONST_WIDE") ->
+                    yield(0 to V3PoolCodec.integer(instruction.wideLiteral))
+                instruction is NarrowLiteralInstruction ->
+                    yield(0 to V3PoolCodec.integer(instruction.narrowLiteral.toLong()))
+                instruction is WideLiteralInstruction ->
+                    yield(0 to V3PoolCodec.integer(instruction.wideLiteral))
+                instruction is ArrayPayload -> {
                     var elementIndex = 0
                     for (element in instruction.arrayElements) {
                         if (elementIndex >= inputLimits.maxArrayElements) {
@@ -4148,8 +4152,9 @@ internal class V3IndexStore(
                 AnchorKind.INTEGER -> V3ValueKind.INTEGER_ANCHOR
             }
             if (kind == AnchorKind.INTEGER) {
-                val id = pool.findExact(V3PoolCodec.integer(V3PoolCodec.canonicalInteger(raw)))
-                return listOfNotNull(id)
+                return V3PoolCodec.integerQueryValues(raw)
+                    .mapNotNull { value -> pool.findExact(V3PoolCodec.integer(value)) }
+                    .distinct()
             }
             val aliases = when (kind) {
                 AnchorKind.STRING -> setOf(raw)

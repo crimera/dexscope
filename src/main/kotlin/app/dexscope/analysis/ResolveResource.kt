@@ -17,6 +17,27 @@ import java.util.LinkedHashMap
 import java.util.Locale
 import java.util.regex.PatternSyntaxException
 
+internal data class ColorResourceValue(
+    val id: String,
+    val packageName: String,
+    val name: String,
+    val config: String,
+    val value: String,
+)
+
+internal data class ColorStyleValue(
+    val packageName: String,
+    val style: String,
+    val attribute: String,
+    val config: String,
+    val value: String,
+)
+
+internal data class ColorResourceMatches(
+    val colors: List<ColorResourceValue>,
+    val styles: List<ColorStyleValue>,
+)
+
 /**
  * Resolves Android resources from the binary resources.arsc table in an APK.
  *
@@ -265,6 +286,7 @@ class ResolveResource(
         val value: String,
         val reference: String? = null,
         val resolvedValue: String? = null,
+        val attribute: String? = null,
     ) {
         fun toMap(): Map<String, Any?> = linkedMapOf(
             "hex_id" to hexId,
@@ -276,7 +298,7 @@ class ResolveResource(
             "value" to value,
             "reference" to reference,
             "resolved_value" to resolvedValue,
-        )
+        ).apply { attribute?.let { put("attribute", it) } }
     }
 
     data class ValueSearchResult(
@@ -395,7 +417,16 @@ class ResolveResource(
      * Reusable exact-value API for other dexscope analyses. It searches each
      * resource configuration after following reference aliases.
      */
-    fun searchResolvedValues(apk: String, value: String, type: String? = null): List<ValueMatch> {
+    fun searchResolvedValues(apk: String, value: String, type: String? = null): List<ValueMatch> =
+        searchResolvedValues(apk, value, type, includeStyleItems = false)
+
+    /** Includes style bag items, preserving the existing resource-only default. */
+    fun searchResolvedValues(
+        apk: String,
+        value: String,
+        type: String?,
+        includeStyleItems: Boolean,
+    ): List<ValueMatch> {
         validateDetailQuery(apk, value)
         if (type != null && type.isBlank()) {
             throw failure(
@@ -416,7 +447,31 @@ class ResolveResource(
                 val configurationEntries = resource.iterator()
                 while (configurationEntries.hasNext()) {
                     val entry = configurationEntries.next()
-                    if (entry.isComplex()) continue
+                    if (entry.isComplex) {
+                        if (!includeStyleItems || !isStyleEntry(entry)) continue
+                        val style = StyleBag.create(entry)
+                        style.forEach { (attributeId, item) ->
+                            val rendered = renderValue(item.bagItem, cached.tableBlock, entry.resConfig)
+                            val resolvedValue = rendered.resolvedValue ?: rendered.value
+                            if (normalizeComparableValue(resolvedValue) != expected) return@forEach
+                            val attribute = cached.tableBlock.getResource(attributeId)?.name
+                                ?: item.name
+                                ?: formatHexId(attributeId)
+                            matches += ValueMatch(
+                                hexId = formatHexId(resource.resourceId),
+                                id = resource.resourceId,
+                                type = resource.type ?: "",
+                                name = name,
+                                packageName = resource.packageName ?: "",
+                                configuration = configLabel(entry.resConfig),
+                                value = rendered.value,
+                                reference = rendered.reference,
+                                resolvedValue = rendered.resolvedValue,
+                                attribute = attribute,
+                            )
+                        }
+                        continue
+                    }
                     val valueItem = entry.resValue ?: continue
                     val rendered = renderValue(valueItem, cached.tableBlock, entry.resConfig)
                     val resolvedValue = rendered.resolvedValue ?: rendered.value
@@ -434,7 +489,7 @@ class ResolveResource(
                     )
                 }
             }
-            matches.sortedWith(compareBy(ValueMatch::id, ValueMatch::configuration))
+            matches.sortedWith(compareBy(ValueMatch::id, ValueMatch::configuration).thenBy(ValueMatch::attribute))
         }
     }
 

@@ -17,6 +17,23 @@ class DexscopeClientTest {
     lateinit var temporaryRoot: Path
 
     @Test
+    fun colorCommandMapsColorLimitAndTableToSearchRequest() {
+        val apk = temporaryRoot.resolve("colors.apk").toString()
+        val request = buildRequest(
+            "color",
+            listOf(apk, "#0C1014", "--limit", "12", "--table"),
+            json = true,
+        )
+        assertEquals("search_color", request["cmd"])
+        assertEquals("json", request["format"])
+        assertEquals(Path.of(apk).toAbsolutePath().normalize().toString(), request["apk"])
+        val args = request["args"] as Map<*, *>
+        assertEquals("#0C1014", args["color"])
+        assertEquals(12, args["limit"])
+        assertEquals(true, args["table"])
+    }
+
+    @Test
     fun dryRunMapsRepeatableCommaSeparatedFingerprintFieldsToBackendNames() {
         val request = buildRequest(
             "dry-run",

@@ -613,7 +613,7 @@ class DryRunFingerprint(private val dexRepository: DexRepository) {
             if (string.string != filter.string) return false
         }
 
-        if (filter.literal != null && literalValue(instruction) != filter.literal) return false
+        if (filter.literal != null && !matchesLiteral(instruction, filter.literal)) return false
 
         if (filter.methodCall != null) {
             val reference = (instruction as? ReferenceInstruction)?.reference as? MethodReference ?: return false
@@ -791,6 +791,11 @@ class DryRunFingerprint(private val dexRepository: DexRepository) {
         }
     }
 
+    private fun matchesLiteral(instruction: Instruction, query: Long): Boolean {
+        val actual = literalValue(instruction) ?: return false
+        return actual in V3PoolCodec.integerAliases(query)
+    }
+
     private fun accessFlag(value: String): AccessFlags {
         val normalized = value.trim().uppercase(Locale.ROOT).replace('-', '_').replace(' ', '_')
         return AccessFlags.values().firstOrNull { it.name == normalized }
@@ -922,10 +927,11 @@ class DryRunFingerprint(private val dexRepository: DexRepository) {
         return remaining.firstOrNull()
     }
 
-    private fun literalValue(instruction: Instruction): Long? = when (instruction) {
-        is NarrowLiteralInstruction -> instruction.narrowLiteral.toLong()
-        is WideLiteralInstruction -> instruction.wideLiteral
-        else -> null
+    private fun literalValue(instruction: Instruction): Long? {
+        val opcode = instruction.opcode.name.uppercase(Locale.ROOT).replace('-', '_')
+        if (instruction is WideLiteralInstruction && opcode.startsWith("CONST_WIDE")) return instruction.wideLiteral
+        if (instruction is NarrowLiteralInstruction) return instruction.narrowLiteral.toLong()
+        return (instruction as? WideLiteralInstruction)?.wideLiteral
     }
 
     private fun matchesTypeDeclaration(target: String, declaration: String): Boolean = when {

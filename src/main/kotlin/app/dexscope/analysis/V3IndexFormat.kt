@@ -167,6 +167,39 @@ internal object V3PoolCodec {
         return parsed
     }
 
+    /**
+     * Returns the indexed integer keys represented by a 32-bit query. DEX
+     * narrow literals are sign-extended, while equivalent `const-wide`
+     * literals may be zero-extended.
+     */
+    fun integerQueryValues(value: String): List<Long> {
+        val raw = value.trim()
+        val fits32Bits = try {
+            when {
+                raw.startsWith("-0x", ignoreCase = true) ->
+                    BigInteger(raw.substring(3), 16).negate() in INT32_MIN..INT32_MAX
+                raw.startsWith("0x", ignoreCase = true) ->
+                    BigInteger(raw.substring(2), 16) <= UINT32_MAX
+                raw.matches(Regex("(?i)^[0-9a-f]{8}$")) -> true
+                else -> BigInteger(raw, 10) in INT32_MIN..UINT32_MAX
+            }
+        } catch (_: RuntimeException) {
+            false
+        }
+        if (!fits32Bits) return listOf(canonicalInteger(value))
+
+        val signExtended = canonicalInteger(value).toInt().toLong()
+        val zeroExtended = signExtended and UINT32_MASK
+        return listOf(signExtended, zeroExtended).distinct()
+    }
+
+    /** Returns the sign- and zero-extended forms of an already parsed 32-bit literal. */
+    fun integerAliases(value: Long): List<Long> {
+        if (value !in Int.MIN_VALUE.toLong()..UINT32_MASK) return listOf(value)
+        val signExtended = value.toInt().toLong()
+        return listOf(signExtended, signExtended and UINT32_MASK).distinct()
+    }
+
     fun canonicalIntegerText(value: Long): String {
         val width = if (value in Int.MIN_VALUE.toLong()..0xffff_ffffL) 8 else 16
         return value.toULong().toString(16).padStart(width, '0').let { "0x$it" }
@@ -174,8 +207,11 @@ internal object V3PoolCodec {
 
     private val LONG_MIN = BigInteger.valueOf(Long.MIN_VALUE)
     private val LONG_MAX = BigInteger.valueOf(Long.MAX_VALUE)
+    private val INT32_MIN = BigInteger.valueOf(Int.MIN_VALUE.toLong())
+    private val INT32_MAX = BigInteger.valueOf(Int.MAX_VALUE.toLong())
     private val UINT32_MAX = BigInteger.valueOf(0xffff_ffffL)
     private val UINT64_MAX = BigInteger.ONE.shiftLeft(64).subtract(BigInteger.ONE)
+    private const val UINT32_MASK = 0xffff_ffffL
 
     fun descriptorAliases(raw: String): Set<String> {
         val value = raw.trim()

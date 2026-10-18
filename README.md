@@ -41,6 +41,7 @@ dexscope trace-arg ./app.apk 'Lcom/example/Main;->render()V' --at-index 12 --reg
 dexscope grep-insns ./app.apk --package Lcom/example/ --pattern 'needle'
 dexscope manifest ./app.apk --package
 dexscope anchors ./app.apk --string 'anchor'
+dexscope color ./app.apk '#0C1014'
 dexscope xref ./app.apk 'Lcom/example/Main;->render()V'
 dexscope jadx ./app.apk 'Lcom/example/Main;' --limit 40
 ```

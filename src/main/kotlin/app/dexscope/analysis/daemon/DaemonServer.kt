@@ -3,6 +3,7 @@ package app.dexscope.analysis.daemon
 import app.dexscope.analysis.AnalyzeRegisters
 import app.dexscope.analysis.ApkPathResolver
 import app.dexscope.analysis.CheckAnchorStability
+import app.dexscope.analysis.ColorSearch
 import app.dexscope.analysis.compactNoMatches
 import app.dexscope.analysis.DexAnalysisFailure
 import app.dexscope.analysis.DexRepository
@@ -169,6 +170,7 @@ class DaemonServer(
     private val analyzeRegisters = AnalyzeRegisters(dexRepository)
     private val introspectDataClass = IntrospectDataClass(dexRepository)
     private val resolveResource = ResolveResource(dexRepository, maxCachedApks)
+    private val colorSearch = ColorSearch(dexRepository, resolveResource)
     private val inspectSourceJadx = InspectSourceJadx(dexRepository)
     private val verifyBytecode = VerifyBytecode(dexRepository)
 
@@ -871,6 +873,7 @@ class DaemonServer(
             "analyze_registers" -> dispatchForApks(args, ::dispatchAnalyzeRegisters)
             "introspect_data_class" -> dispatchForApks(args, ::dispatchIntrospectDataClass)
             "resolve_resource" -> dispatchForApks(args, ::dispatchResolveResource)
+            "search_color" -> dispatchForApks(args, ::dispatchColor)
             "jadx" -> dispatchForApks(args, ::dispatchJadx)
             "verify_method" -> dispatchForApks(args, ::dispatchVerifyMethod)
             "verify_class" -> dispatchForApks(args, ::dispatchVerifyClass)
@@ -1381,17 +1384,23 @@ class DaemonServer(
         )
         val structured = linkedMapOf<String, Any?>(
             "matches" to response.matches.map { match ->
-                linkedMapOf(
+                linkedMapOf<String, Any?>(
                     "class" to match.classDescriptor,
                     "method" to match.method,
                     "code_offset" to match.codeOffset,
                     "opcode" to match.opcode,
-                )
+                ).apply {
+                    match.literal?.let {
+                        put("literal", it)
+                        put("width_bits", match.literalWidthBits)
+                    }
+                }
             },
             "next_cursor" to response.nextCursor,
         )
         val compact = compactNoMatches(response.matches.joinToString("\n") { match ->
-            "${match.classDescriptor}->${match.method} @ 0x${match.codeOffset.toString(16)} ${match.opcode}"
+            val literal = match.literal?.let { " $it${match.literalWidthBits?.let { bits -> " (${bits}-bit)" } ?: ""}" }.orEmpty()
+            "${match.classDescriptor}->${match.method} @ 0x${match.codeOffset.toString(16)} ${match.opcode}$literal"
         }, args.boolean("table", false))
         return DispatchResult(structured, compact)
     }
@@ -2247,6 +2256,17 @@ class DaemonServer(
         return DispatchResult(response.toStructuredContent(), compactResources(response.resources))
     }
 
+    private fun dispatchColor(args: Arguments): DispatchResult {
+        val result = colorSearch.search(
+            ColorSearch.Request(
+                apk = requiredApk(args),
+                color = args.requiredString("color"),
+                limit = args.int("limit", ColorSearch.DEFAULT_LIMIT),
+            ),
+        )
+        return DispatchResult(result.toStructuredContent(), colorSearch.compact(result))
+    }
+
     private fun compactResources(resources: List<ResolveResource.Resource>): String {
         if (resources.isEmpty()) return "NO_MATCH"
         return resources.joinToString("\n") { resource ->
@@ -2777,6 +2797,7 @@ class DaemonServer(
         "verify_class" -> "verify_class"
         "introspect_data_class", "data_class" -> "introspect_data_class"
         "resolve_resource", "res" -> "resolve_resource"
+        "search_color", "color" -> "search_color"
         else -> command.lowercase(Locale.ROOT).replace('-', '_')
     }
 
