@@ -461,6 +461,56 @@ class DexscopeClientTest {
         assertTrue(failure.targetException.message.orEmpty().contains("verify-diff requires source APK and target APK"))
     }
 
+    @Test
+    fun bytecodeExplorationCommandsBuildExpectedDaemonRequests() {
+        val apk = temporaryRoot.resolve("one.apk").toString()
+        val enumRequest = buildRequest("enum", listOf(apk, "LX/Mode;"))
+        assertEquals("enum", enumRequest["cmd"])
+        assertEquals("LX/Mode;", (enumRequest["args"] as Map<*, *>) ["class"])
+
+        val traceRequest = buildRequest(
+            "trace-arg",
+            listOf(apk, "LX/Flow;->run()V", "--at-offset", "0x2a", "--reg", "v7"),
+        )
+        assertEquals("trace_arg", traceRequest["cmd"])
+        val traceArgs = traceRequest["args"] as Map<*, *>
+        assertEquals(42, traceArgs["at_offset_code_units"])
+        assertEquals(7, traceArgs["register"])
+
+        val ctorRequest = buildRequest("ctor-fields", listOf(apk, "LX/Model;"))
+        assertEquals("ctor_fields", ctorRequest["cmd"])
+
+        val grepRequest = buildRequest(
+            "grep-insns",
+            listOf(apk, "--package", "Lcom/example/", "--pattern", "needle", "--allow-broad", "--method-name", "<clinit>"),
+        )
+        assertEquals("grep_insns", grepRequest["cmd"])
+        val grepArgs = grepRequest["args"] as Map<*, *>
+        assertEquals("com/example", grepArgs["package_prefix"])
+        assertEquals(true, grepArgs["allow_broad"])
+        assertEquals("<clinit>", grepArgs["method_name"])
+
+        val switchRequest = buildRequest(
+            "inspect-method",
+            listOf(apk, "LX/Flow;->run()V", "--enum-cases"),
+        )
+        assertEquals(true, (switchRequest["args"] as Map<*, *>) ["enum_cases"])
+    }
+
+    @Test
+    fun traceArgRequiresExactlyOneLocationAndAPhysicalRegister() {
+        val apk = temporaryRoot.resolve("one.apk").toString()
+        val missingLocation = assertFailsWith<InvocationTargetException> {
+            buildRequest("trace-arg", listOf(apk, "LX/Flow;->run()V", "--reg", "v1"))
+        }
+        assertTrue(missingLocation.targetException.message.orEmpty().contains("exactly one"))
+
+        val invalidRegister = assertFailsWith<InvocationTargetException> {
+            buildRequest("trace-arg", listOf(apk, "LX/Flow;->run()V", "--at-index", "0", "--reg", "p1"))
+        }
+        assertTrue(invalidRegister.targetException.message.orEmpty().contains("physical registers"))
+    }
+
     private fun buildRequest(command: String, tokens: List<String>, json: Boolean = false): Map<String, Any?> {
         val method = DexscopeClient::class.java.getDeclaredMethod(
             "buildAnalysisRequest",

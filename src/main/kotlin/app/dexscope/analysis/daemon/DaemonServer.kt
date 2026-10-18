@@ -7,7 +7,10 @@ import app.dexscope.analysis.DexAnalysisFailure
 import app.dexscope.analysis.DexRepository
 import app.dexscope.analysis.DiffMethods
 import app.dexscope.analysis.DryRunFingerprint
+import app.dexscope.analysis.ConstructorFields
+import app.dexscope.analysis.EnumInspection
 import app.dexscope.analysis.FindReferences
+import app.dexscope.analysis.GrepInstructions
 import app.dexscope.analysis.InspectClass
 import app.dexscope.analysis.InspectManifest
 import app.dexscope.analysis.InspectMethod
@@ -17,6 +20,7 @@ import app.dexscope.analysis.OutputFormat
 import app.dexscope.analysis.ResolveResource
 import app.dexscope.analysis.SearchAnchors
 import app.dexscope.analysis.SearchClasses
+import app.dexscope.analysis.TraceArgument
 import app.dexscope.analysis.SqliteIndexStore
 import app.dexscope.analysis.V3IndexStore
 import app.dexscope.analysis.VerifyBytecode
@@ -150,6 +154,10 @@ class DaemonServer(
     private val inspectClass = InspectClass(dexRepository)
     private val inspectManifest = InspectManifest(dexRepository)
     private val inspectMethod = InspectMethod(dexRepository)
+    private val enumInspection = EnumInspection(dexRepository)
+    private val traceArgument = TraceArgument(dexRepository)
+    private val constructorFields = ConstructorFields(dexRepository, traceArgument)
+    private val grepInstructions = GrepInstructions(dexRepository, inspectMethod)
     private val searchAnchors = SearchAnchors(dexRepository)
     private val findReferences = FindReferences(dexRepository)
     private val checkAnchorStability = CheckAnchorStability(dexRepository)
@@ -839,6 +847,10 @@ class DaemonServer(
             "inspect_class" -> dispatchForApks(args, ::dispatchInspectClass)
             "manifest" -> dispatchForApks(args, ::dispatchManifest)
             "inspect_method" -> dispatchForApks(args, ::dispatchInspectMethod)
+            "enum" -> dispatchForApks(args, ::dispatchEnum)
+            "trace_arg" -> dispatchForApks(args, ::dispatchTraceArgument)
+            "ctor_fields" -> dispatchForApks(args, ::dispatchConstructorFields)
+            "grep_insns" -> dispatchForApks(args, ::dispatchGrepInstructions)
             "diff_methods" -> dispatchDiffMethods(args)
             "search_anchors" -> dispatchForApks(args, ::dispatchSearchAnchors)
             "find_references" -> dispatchForApks(args, ::dispatchFindReferences)
@@ -1154,11 +1166,90 @@ class DaemonServer(
                 contextLines = args.optionalInt("context_lines")
                     ?: args.optionalInt("context")
                     ?: InspectMethod.DEFAULT_CONTEXT_LINES,
+                enumCases = args.boolean("enum_cases", false),
             ),
         )
         val compact = (response as? InspectMethod.CompactInspection)?.let(::compactInspectMethod)
             ?: mapper.writeValueAsString(response.toStructuredContent())
         return DispatchResult(response.toStructuredContent(), compact)
+    }
+
+    private fun dispatchEnum(args: Arguments): DispatchResult {
+        val result = enumInspection.inspect(
+            EnumInspection.Request(
+                apk = requiredApk(args),
+                classDescriptor = classDescriptorArgument(args),
+            ),
+        )
+        val compact = result.constants.joinToString("\n") { "${it.ordinal}\t${it.name}\t${it.field}" }
+        return DispatchResult(result.toMap(), compact.ifEmpty { "NO_CONSTANTS" })
+    }
+
+    private fun dispatchTraceArgument(args: Arguments): DispatchResult {
+        val method = splitMethodArguments(args)
+        val result = traceArgument.trace(
+            TraceArgument.Request(
+                apk = requiredApk(args),
+                classDescriptor = method.classDescriptor,
+                methodSignature = method.signature,
+                atOffset = args.optionalInt("at_offset_code_units") ?: args.optionalInt("at_offset"),
+                atIndex = args.optionalInt("at_index"),
+                register = args.int("register", 0, required = true),
+            ),
+        )
+        val compact = buildString {
+            append("# method ").append(result.classDescriptor).append("->").append(result.methodSignature)
+                .append(" @ index ").append(result.instructionIndex)
+                .append(" offset 0x").append(result.codeOffset.toString(16)).append('\n')
+            append("# register: v").append(result.register)
+            if (result.width == 2) append("..v").append(result.register + 1)
+            append(" (live=").append(result.liveRegisters.joinToString(",")).append(")\n")
+            result.definitions.forEachIndexed { index, definition ->
+                append("path ").append(index + 1).append(':')
+                definition.chain.forEach { step -> append(" ").append(step).append(";") }
+                append(" source=").append(definition.source).append('\n')
+            }
+            if (result.definitions.isEmpty()) append("NO_REACHING_DEFINITION")
+            trimTrailingNewline(this)
+        }
+        return DispatchResult(result.toMap(), compact)
+    }
+
+    private fun dispatchConstructorFields(args: Arguments): DispatchResult {
+        val result = constructorFields.inspect(
+            ConstructorFields.Request(
+                apk = requiredApk(args),
+                classDescriptor = classDescriptorArgument(args),
+            ),
+        )
+        val compact = buildString {
+            result.constructors.forEachIndexed { constructorIndex, constructor ->
+                if (constructorIndex > 0) append('\n')
+                append("# constructor ").append(result.classDescriptor).append("->").append(constructor.signature).append('\n')
+                constructor.parameters.forEach { parameter ->
+                    append(parameter.alias).append(':').append(parameter.descriptor).append(" -> ")
+                    append(parameter.fields.joinToString(", ").ifEmpty { "<unmapped>" }).append('\n')
+                }
+            }
+            trimTrailingNewline(this)
+        }
+        return DispatchResult(result.toMap(), compact)
+    }
+
+    private fun dispatchGrepInstructions(args: Arguments): DispatchResult {
+        val result = grepInstructions.search(
+            GrepInstructions.Request(
+                apk = requiredApk(args),
+                packagePrefix = args.requiredString("package_prefix", "package"),
+                classFilter = args.optionalString("class_filter"),
+                methodName = args.optionalString("method_name"),
+                pattern = args.requiredString("pattern"),
+                limit = args.int("limit", GrepInstructions.DEFAULT_LIMIT),
+                allowBroad = args.boolean("allow_broad", false),
+            ),
+        )
+        val compact = result.matches.joinToString("\n", transform = GrepInstructions.Match::toCompact)
+        return DispatchResult(result.toMap(), compact.ifEmpty { "NO_MATCH" })
     }
 
     private fun dispatchDiffMethods(args: Arguments): DispatchResult {
@@ -2537,6 +2628,10 @@ class DaemonServer(
         "search_classes" -> "search_classes"
         "inspect_class" -> "inspect_class"
         "inspect_method" -> "inspect_method"
+        "enum", "inspect_enum" -> "enum"
+        "trace_arg" -> "trace_arg"
+        "ctor_fields" -> "ctor_fields"
+        "grep_insns" -> "grep_insns"
         "diff", "diff_methods" -> "diff_methods"
         "search_anchors", "anchors" -> "search_anchors"
         "find_references", "xref" -> "find_references"

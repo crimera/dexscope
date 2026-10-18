@@ -13,6 +13,7 @@
 
 ## CLI and features
 
+- [Bytecode exploration](cli/BYTECODE_EXPLORATION.md)
 - [CLI and engine enhancements](cli/CLI_ENHANCEMENTS_SPEC.md)
 - [Feature gap solutions](cli/GAP_SOLUTIONS_SPEC.md)
 
