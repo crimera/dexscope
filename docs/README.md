@@ -14,6 +14,7 @@
 ## CLI and features
 
 - [Resource inspection](cli/RESOURCES.md)
+- [Output paging, hook verification, and stack traces](cli/OUTPUT_AND_STACK.md)
 - [CLI and engine enhancements](cli/CLI_ENHANCEMENTS_SPEC.md)
 - [Feature gap solutions](cli/GAP_SOLUTIONS_SPEC.md)
 
