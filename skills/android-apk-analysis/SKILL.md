@@ -235,3 +235,53 @@ dexscope server --persistent
 dexscope-server server --persistent
 ```
 
+
+### 10. Values, Colours, Enums & Data Flow
+```bash
+# Integer literals: a 32-bit query matches BOTH sign-extended (const) and zero-extended (const-wide) forms
+dexscope anchors /data/sample.apk --int 0xff0c1014
+
+# Every form of a colour: narrow/wide literals, Compose packed (argb shl 32 + store target),
+# parseColor strings, array payloads, color resources per config (aliases resolved), style items
+dexscope color /data/sample.apk '#0C1014'
+
+# Resource values per config, reverse references, value search
+dexscope res values /data/sample.apk style/Theme.App --flatten   # items + per-config parents
+dexscope res refs   /data/sample.apk color/brand_black
+dexscope res search /data/sample.apk '#ff0c1014' --type color
+
+# Enum constants and enum-labelled switch cases
+dexscope enum /data/sample.apk 'LX/0SPi;'
+dexscope inspect-method /data/sample.apk 'LX/0Zie;->AcO(Ljava/lang/Object;Z)I' --enum-cases
+
+# Where does a register's value come from (wide-aware, all reaching definitions)
+dexscope trace-arg /data/sample.apk 'LX/Foo;->bar(I)V' --at-offset 0x12e --reg v11
+
+# Constructor parameter -> field map
+dexscope ctor-fields /data/sample.apk 'LX/02WI;'
+
+# Scoped instruction-text search (prefix required; no whole-APK sweeps)
+dexscope grep-insns /data/sample.apk --package Lcom/example/theme --method-name '<clinit>' --pattern 'ff0c1014'
+```
+
+### 11. Patched APKs & Runtime Traces
+```bash
+# Full listings (no 400-instruction cap, full switch payloads); offsets accept 0x.. hex or decimal
+dexscope inspect-method /data/patched.apk 'LX/Foo;->bar()V' --all --out /tmp/bar.smali
+
+# Pass/fail check that a hook landed (non-zero exit on failure); pair with `diff` for original vs patched
+dexscope verify-hook /data/patched.apk 'LX/Foo;->bar()V' --expect 'invoke-static .*Hooks;->onBar' --at-index 0
+
+# Deobfuscate R8 logcat frames: "at X.0D83.A01(Unknown Source:302)" -> full descriptor + instruction at dex pc
+adb logcat -d MyTag:E '*:S' | dexscope stack /data/sample.apk -
+```
+
+## Playbook: "why is this surface still colour X?"
+1. `dexscope color APK '#RRGGBB'` first. It covers resources AND code; resource edits never reach Compose,
+   whose palettes are usually hard-coded constants (`const-wide 0x00000000AARRGGBB` then `shl-long 32`).
+2. For resource hits, `res refs` / `res values --flatten` show which styles carry it per config; day/night wrapper
+   styles change parent under `(night)`. Find where a style is applied with `anchors --int <style id>` and look for
+   `Resources$Theme;->applyStyle(IZ)V` call sites.
+3. If static analysis does not settle it, instrument instead of guessing: log the painting call with a stack trace at
+   `Log.e` (some OEM ROMs drop `Log.d` from third-party apps), then feed the log to `dexscope stack`.
+4. From the stack frame, `trace-arg` the colour argument back to its source, and `ctor-fields` to map scheme slots.
