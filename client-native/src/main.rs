@@ -50,6 +50,10 @@ Commands:
            [--exclude-registers vN,vM] [--simulate-alloc K] [--liveness]
   data-class APK CLASS [--table]
   res APK QUERY [QUERY ...] [--table]
+  res values APK RESOURCE [--flatten]
+  res refs APK RESOURCE
+  res search APK VALUE [--type TYPE]
+  res values|refs|search [--apk APK ...] RESOURCE_OR_VALUE [--flatten] [--type TYPE]
   jadx APK CLASS [--limit N] [--line-start N] [--around-line N] [--around-method METHOD] [--table]
   verify-method APK METHOD [--table]
   verify-class APK CLASS [--table]
@@ -1231,13 +1235,55 @@ fn build_request(command: &str, tokens: &[String], json: bool) -> Result<serde_j
             Ok(make_request("introspect_data_class", apks, args, json))
         }
         "res" => {
-            let opts = parse_options(tokens, &["--apk", "--apks"], &["--table"])?;
+            let operation = tokens.first().map(String::as_str).filter(|value| {
+                matches!(*value, "values" | "refs" | "references" | "search")
+            });
+            let operation_tokens = if operation.is_some() { &tokens[1..] } else { tokens };
+            let mut value_options = vec!["--apk", "--apks"];
+            if operation == Some("search") {
+                value_options.push("--type");
+            }
+            let opts = parse_options(
+                operation_tokens,
+                &value_options,
+                &["--table", "--flatten"],
+            )?;
             let (apks, queries) = resolve_apks(&opts, 2)?;
             if queries.is_empty() {
                 return Err("res requires at least one query".to_string());
             }
             let mut args = serde_json::Map::new();
-            args.insert("queries".to_string(), serde_json::json!(queries));
+            if let Some(operation) = operation {
+                if queries.len() != 1 {
+                    return Err(format!("res {} requires exactly one resource or value", operation));
+                }
+                if opts.flag("--flatten") && operation != "values" {
+                    return Err("--flatten is supported only by res values".to_string());
+                }
+                args.insert(
+                    "operation".to_string(),
+                    serde_json::json!(if operation == "references" { "references" } else { operation }),
+                );
+                match operation {
+                    "search" => {
+                        args.insert("value".to_string(), serde_json::json!(queries[0]));
+                        if let Some(resource_type) = opts.value("--type") {
+                            args.insert("type".to_string(), serde_json::json!(resource_type));
+                        }
+                    }
+                    _ => {
+                        args.insert("target".to_string(), serde_json::json!(queries[0]));
+                    }
+                };
+                if opts.flag("--flatten") {
+                    args.insert("flatten".to_string(), serde_json::Value::Bool(true));
+                }
+            } else {
+                if opts.flag("--flatten") {
+                    return Err("--flatten requires a res values operation".to_string());
+                }
+                args.insert("queries".to_string(), serde_json::json!(queries));
+            }
             if opts.flag("--table") {
                 args.insert("table".to_string(), serde_json::json!(true));
             }
@@ -1367,5 +1413,53 @@ fn build_request(command: &str, tokens: &[String], json: bool) -> Result<serde_j
             }
         }
         other => Err(format!("unsupported command '{}'", other)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_request;
+
+    #[test]
+    fn resource_detail_operations_build_explicit_wire_payloads() {
+        let apk = "/tmp/sample.apk".to_string();
+        let values = build_request(
+            "res",
+            &[
+                "values".into(), apk.clone(), "style/Theme".into(), "--flatten".into(),
+            ],
+            true,
+        )
+        .unwrap();
+        let values_args = values["args"].as_object().unwrap();
+        assert_eq!(values_args["operation"], "values");
+        assert_eq!(values_args["target"], "style/Theme");
+        assert_eq!(values_args["flatten"], true);
+
+        let search = build_request(
+            "res",
+            &[
+                "search".into(), apk, "#ff0c1014".into(), "--type".into(), "color".into(),
+            ],
+            false,
+        )
+        .unwrap();
+        let search_args = search["args"].as_object().unwrap();
+        assert_eq!(search_args["operation"], "search");
+        assert_eq!(search_args["value"], "#ff0c1014");
+        assert_eq!(search_args["type"], "color");
+    }
+
+    #[test]
+    fn resource_legacy_batch_keeps_queries_payload() {
+        let request = build_request(
+            "res",
+            &["/tmp/sample.apk".into(), "0x7f060001".into(), "0x7f060002".into()],
+            false,
+        )
+        .unwrap();
+        let args = request["args"].as_object().unwrap();
+        assert_eq!(args["queries"], serde_json::json!(["0x7f060001", "0x7f060002"]));
+        assert!(args.get("operation").is_none());
     }
 }

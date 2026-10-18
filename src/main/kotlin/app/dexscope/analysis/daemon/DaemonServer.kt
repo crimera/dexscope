@@ -2041,6 +2041,40 @@ class DaemonServer(
 
     private fun dispatchResolveResource(args: Arguments): DispatchResult {
         val apk = requiredApk(args)
+        when (args.optionalString("operation")?.lowercase(Locale.ROOT)) {
+            "values" -> {
+                val response = resolveResource.inspectValues(
+                    ResolveResource.ValuesRequest(
+                        apk = apk,
+                        query = args.requiredString("target", "query", "resource"),
+                        flattenStyle = args.boolean("flatten", false),
+                    ),
+                )
+                return DispatchResult(response.toStructuredContent(), compactResourceValues(response))
+            }
+            "references", "refs" -> {
+                val response = resolveResource.findReferences(
+                    apk = apk,
+                    query = args.requiredString("target", "query", "resource"),
+                )
+                return DispatchResult(response.toStructuredContent(), compactResourceReferences(response))
+            }
+            "search" -> {
+                val response = resolveResource.searchValues(
+                    apk = apk,
+                    value = args.requiredString("value", "query"),
+                    type = args.optionalString("type"),
+                )
+                return DispatchResult(response.toStructuredContent(), compactResourceValueSearch(response))
+            }
+            null -> Unit
+            else -> throw DaemonFailure(
+                code = "INVALID_ARGUMENT",
+                message = "Unknown resource operation '${args.optionalString("operation")}'.",
+                recovery = "Use res values, res refs, or res search; omit operation for legacy resource lookup.",
+            )
+        }
+
         val by = parseEnum(args.optionalString("by"), ResolveResource.By.AUTO)
         val type = args.optionalString("type")
         val limit = args.int("limit", ResolveResource.DEFAULT_LIMIT)
@@ -2085,6 +2119,62 @@ class DaemonServer(
             val values = resource.values.joinToString(" | ")
             "${resource.hexId} ${resource.packageName}:${resource.type}/${resource.name}" +
                 if (values.isEmpty()) "" else " = $values"
+        }
+    }
+
+    private fun compactResourceValues(result: ResolveResource.ValuesResult): String = buildString {
+        if (result.resources.isEmpty()) {
+            append("NO_MATCH")
+            return@buildString
+        }
+        result.resources.forEachIndexed { resourceIndex, resource ->
+            if (resourceIndex > 0) append('\n')
+            append(resource.hexId).append(' ').append(resource.packageName).append(':')
+                .append(resource.type).append('/').append(resource.name)
+            resource.configurations.forEach { config ->
+                append('\n').append("  ").append(config.configuration).append(" = ").append(config.value)
+                if (config.reference != null && config.resolvedValue != null) {
+                    append(" -> ").append(config.resolvedValue)
+                }
+                config.parent?.let { append(" parent=").append(it) }
+                config.fileEncoding?.let { file ->
+                    append(" [binary XML payload in ").append(file.bundleAsset)
+                        .append("; XZ compressed; offset=").append(file.offset)
+                        .append(" size=").append(file.size).append(" crc16=").append(file.crc16).append(']')
+                }
+                config.items.forEach { item ->
+                    append('\n').append("    ")
+                    if (item.inherited) append("(inherited) ")
+                    append(item.name).append('(').append(item.id).append(") = ").append(item.value)
+                    if (item.reference != null && item.resolvedValue != null) {
+                        append(" -> ").append(item.resolvedValue)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun compactResourceReferences(result: ResolveResource.ReferencesResult): String = buildString {
+        if (result.references.isEmpty()) append("NO_REFERENCES")
+        result.references.forEachIndexed { index, reference ->
+            if (index > 0) append('\n')
+            append(reference.sourceName).append(' ').append(reference.configuration).append(' ')
+                .append(reference.location).append(" -> ").append(reference.reference)
+        }
+        append("\n# XML files scanned: ").append(result.xmlFilesScanned)
+        if (result.xmlFilesSkipped > 0) append("; skipped: ").append(result.xmlFilesSkipped)
+    }
+
+    private fun compactResourceValueSearch(result: ResolveResource.ValueSearchResult): String {
+        if (result.matches.isEmpty()) return "NO_MATCH"
+        return result.matches.joinToString("\n") { match ->
+            buildString {
+                append(match.hexId).append(' ').append(match.type).append('/').append(match.name)
+                    .append(' ').append(match.configuration).append(" = ").append(match.value)
+                if (match.reference != null && match.resolvedValue != null) {
+                    append(" -> ").append(match.resolvedValue)
+                }
+            }
         }
     }
 
