@@ -2,7 +2,14 @@ package app.dexscope.analysis
 
 import com.reandroid.apk.ApkModule
 import com.reandroid.arsc.chunk.TableBlock
+import com.reandroid.arsc.chunk.xml.ResXmlAttribute
 import com.reandroid.arsc.model.ResourceEntry
+import com.reandroid.arsc.value.Entry
+import com.reandroid.arsc.value.ResConfig
+import com.reandroid.arsc.value.ValueItem
+import com.reandroid.arsc.value.ValueType
+import com.reandroid.arsc.value.style.StyleBag
+import com.reandroid.arsc.value.style.StyleBagItem
 import org.slf4j.LoggerFactory
 import java.io.IOException
 import java.nio.file.Path
@@ -36,6 +43,7 @@ class ResolveResource(
         private const val UINT32_MAX = 0xffff_ffffL
         private val AUTO_ID_PATTERN = Regex("(?i)^(?:0x[0-9a-f]{1,8}|[0-9a-f]{8})$")
         private val AUTO_NAME_PATTERN = Regex("^[a-zA-Z0-9_.]+$")
+        private val LAYOUT_BUNDLE_REFERENCE = Regex("(?i)^L\\|([0-9a-f]+)\\|([0-9a-f]+)\\|([0-9a-f]+)$")
     }
 
     enum class By(val wireName: String) {
@@ -114,9 +122,192 @@ class ResolveResource(
         )
     }
 
+    data class ValuesRequest(
+        val apk: String,
+        val query: String,
+        val flattenStyle: Boolean = false,
+    )
+
+    data class ResourceConfiguration(
+        val configuration: String,
+        val value: String,
+        val reference: String? = null,
+        val resolvedValue: String? = null,
+        val resolutionStatus: String = "literal",
+        val parent: String? = null,
+        val items: List<StyleItem> = emptyList(),
+        val fileEncoding: LayoutBundleInfo? = null,
+    ) {
+        fun toMap(): Map<String, Any?> = linkedMapOf(
+            "configuration" to configuration,
+            "value" to value,
+            "reference" to reference,
+            "resolved_value" to resolvedValue,
+            "resolution_status" to resolutionStatus,
+            "parent" to parent,
+            "items" to items.map(StyleItem::toMap),
+            "file_encoding" to fileEncoding?.toMap(),
+        )
+    }
+
+    data class StyleItem(
+        val name: String,
+        val id: String,
+        val value: String,
+        val reference: String? = null,
+        val resolvedValue: String? = null,
+        val resolutionStatus: String = "literal",
+        val inherited: Boolean = false,
+    ) {
+        fun toMap(): Map<String, Any?> = linkedMapOf(
+            "attribute" to name,
+            "id" to id,
+            "value" to value,
+            "reference" to reference,
+            "resolved_value" to resolvedValue,
+            "resolution_status" to resolutionStatus,
+            "inherited" to inherited,
+        )
+    }
+
+    data class LayoutBundleInfo(
+        val bundleAsset: String,
+        val payloadFormat: String,
+        val offset: String,
+        val size: String,
+        val crc16: String,
+    ) {
+        fun toMap(): Map<String, Any?> = linkedMapOf(
+            "bundle_asset" to bundleAsset,
+            "compression" to "xz",
+            "payload_format" to payloadFormat,
+            "offset" to offset,
+            "size" to size,
+            "crc16" to crc16,
+        )
+    }
+
+    data class DetailedResource(
+        val hexId: String,
+        val id: Int,
+        val type: String,
+        val name: String,
+        val packageName: String,
+        val configurations: List<ResourceConfiguration>,
+    ) {
+        fun toMap(): Map<String, Any?> = linkedMapOf(
+            "hex_id" to hexId,
+            "id" to id,
+            "type" to type,
+            "name" to name,
+            "package" to packageName,
+            "configurations" to configurations.map(ResourceConfiguration::toMap),
+        )
+    }
+
+    data class ValuesResult(
+        val apk: String,
+        val query: String,
+        val flattenStyle: Boolean,
+        val resources: List<DetailedResource>,
+    ) {
+        fun toStructuredContent(): Map<String, Any?> = linkedMapOf(
+            "operation" to "values",
+            "apk" to apk,
+            "query" to query,
+            "flatten_style" to flattenStyle,
+            "resources" to resources.map(DetailedResource::toMap),
+        )
+    }
+
+    data class ReferenceHit(
+        val configuration: String,
+        val sourceType: String,
+        val sourceName: String,
+        val sourceId: String? = null,
+        val location: String,
+        val reference: String,
+    ) {
+        fun toMap(): Map<String, Any?> = linkedMapOf(
+            "configuration" to configuration,
+            "source_type" to sourceType,
+            "source_name" to sourceName,
+            "source_id" to sourceId,
+            "location" to location,
+            "reference" to reference,
+        )
+    }
+
+    data class ReferencesResult(
+        val apk: String,
+        val query: String,
+        val references: List<ReferenceHit>,
+        val xmlFilesScanned: Int,
+        val xmlFilesSkipped: Int,
+    ) {
+        fun toStructuredContent(): Map<String, Any?> = linkedMapOf(
+            "operation" to "references",
+            "apk" to apk,
+            "query" to query,
+            "references" to references.map(ReferenceHit::toMap),
+            "xml_files_scanned" to xmlFilesScanned,
+            "xml_files_skipped" to xmlFilesSkipped,
+        )
+    }
+
+    data class ValueMatch(
+        val hexId: String,
+        val id: Int,
+        val type: String,
+        val name: String,
+        val packageName: String,
+        val configuration: String,
+        val value: String,
+        val reference: String? = null,
+        val resolvedValue: String? = null,
+    ) {
+        fun toMap(): Map<String, Any?> = linkedMapOf(
+            "hex_id" to hexId,
+            "id" to id,
+            "type" to type,
+            "name" to name,
+            "package" to packageName,
+            "configuration" to configuration,
+            "value" to value,
+            "reference" to reference,
+            "resolved_value" to resolvedValue,
+        )
+    }
+
+    data class ValueSearchResult(
+        val apk: String,
+        val query: String,
+        val matches: List<ValueMatch>,
+    ) {
+        fun toStructuredContent(): Map<String, Any?> = linkedMapOf(
+            "operation" to "search",
+            "apk" to apk,
+            "query" to query,
+            "matches" to matches.map(ValueMatch::toMap),
+        )
+    }
+
     private data class CachedTable(
         val module: ApkModule,
         val tableBlock: TableBlock,
+    )
+
+    private data class RenderedValue(
+        val value: String,
+        val reference: String? = null,
+        val resolvedValue: String? = null,
+        val resolutionStatus: String = "literal",
+    )
+
+    private data class FlattenedStyleItem(
+        val id: Int,
+        val item: StyleBagItem,
+        val inherited: Boolean,
     )
 
     private val logger = LoggerFactory.getLogger(ResolveResource::class.java)
@@ -135,26 +326,117 @@ class ResolveResource(
 
     fun resolve(request: Request): Result {
         validateRequest(request)
-        val tableBlock = loadTableBlock(request.apk)
-        val resources = resolveQuery(
-            tableBlock = tableBlock,
-            apk = request.apk,
-            query = request.query,
-            by = request.by,
-            matchMode = request.matchMode,
-            type = request.type,
-            limit = request.limit,
-        )
+        return synchronized(arscLock) {
+            val tableBlock = loadTableBlock(request.apk)
+            val resources = resolveQuery(
+                tableBlock = tableBlock,
+                apk = request.apk,
+                query = request.query,
+                by = request.by,
+                matchMode = request.matchMode,
+                type = request.type,
+                limit = request.limit,
+            )
 
-        return Result(
-            query = request.query,
-            by = request.by,
-            matchMode = request.matchMode,
-            resources = resources,
-        )
+            Result(
+                query = request.query,
+                by = request.by,
+                matchMode = request.matchMode,
+                resources = resources,
+            )
+        }
     }
 
     fun resolve(request: BatchRequest): BatchResult = resolveBatch(request)
+
+    /** Lists every stored configuration and resolves aliases without changing legacy `res` output. */
+    fun inspectValues(request: ValuesRequest): ValuesResult {
+        validateDetailQuery(request.apk, request.query)
+        val resources = synchronized(arscLock) {
+            val cached = loadCachedTable(request.apk)
+            val targets = findTargetResources(cached.tableBlock, request.query, request.apk)
+            targets.map { resource ->
+                toDetailedResource(cached.tableBlock, resource, request.flattenStyle)
+            }
+        }
+        return ValuesResult(request.apk, request.query, request.flattenStyle, resources)
+    }
+
+    /** Finds direct resource and XML references, preserving each source configuration. */
+    fun findReferences(apk: String, query: String): ReferencesResult {
+        validateDetailQuery(apk, query)
+        return synchronized(arscLock) {
+            val cached = loadCachedTable(apk)
+            val tableBlock = cached.tableBlock
+            val targets = findTargetResources(tableBlock, query, apk)
+            val targetIds = targets.mapTo(linkedSetOf()) { it.resourceId }
+            val references = ArrayList<ReferenceHit>()
+
+            scanTableReferences(tableBlock, targetIds, references)
+            val xmlScan = scanXmlReferences(cached.module, tableBlock, targetIds, references)
+
+            ReferencesResult(
+                apk = apk,
+                query = query,
+                references = references.distinctBy {
+                    listOf(it.configuration, it.sourceType, it.sourceName, it.sourceId, it.location, it.reference)
+                }.sortedWith(compareBy(ReferenceHit::sourceName, ReferenceHit::configuration, ReferenceHit::location)),
+                xmlFilesScanned = xmlScan.first,
+                xmlFilesSkipped = xmlScan.second,
+            )
+        }
+    }
+
+    fun searchValues(apk: String, value: String, type: String? = null): ValueSearchResult {
+        return ValueSearchResult(apk, value, searchResolvedValues(apk, value, type))
+    }
+
+    /**
+     * Reusable exact-value API for other dexscope analyses. It searches each
+     * resource configuration after following reference aliases.
+     */
+    fun searchResolvedValues(apk: String, value: String, type: String? = null): List<ValueMatch> {
+        validateDetailQuery(apk, value)
+        if (type != null && type.isBlank()) {
+            throw failure(
+                code = "INVALID_ARGUMENT",
+                message = "type must be a non-empty string when provided.",
+                recovery = "Omit type or provide a resource type such as color, drawable, or string.",
+            )
+        }
+        val expected = normalizeComparableValue(value)
+        return synchronized(arscLock) {
+            val cached = loadCachedTable(apk)
+            val matches = ArrayList<ValueMatch>()
+            val resources = cached.tableBlock.getResources()
+            while (resources.hasNext()) {
+                val resource = resources.next()
+                if (type != null && !type.equals(resource.type, ignoreCase = true)) continue
+                val name = resource.name ?: continue
+                val configurationEntries = resource.iterator()
+                while (configurationEntries.hasNext()) {
+                    val entry = configurationEntries.next()
+                    if (entry.isComplex()) continue
+                    val valueItem = entry.resValue ?: continue
+                    val rendered = renderValue(valueItem, cached.tableBlock, entry.resConfig)
+                    val resolvedValue = rendered.resolvedValue ?: rendered.value
+                    if (normalizeComparableValue(resolvedValue) != expected) continue
+                    matches += ValueMatch(
+                        hexId = formatHexId(resource.resourceId),
+                        id = resource.resourceId,
+                        type = resource.type ?: "",
+                        name = name,
+                        packageName = resource.packageName ?: "",
+                        configuration = configLabel(entry.resConfig),
+                        value = rendered.value,
+                        reference = rendered.reference,
+                        resolvedValue = rendered.resolvedValue,
+                    )
+                }
+            }
+            matches.sortedWith(compareBy(ValueMatch::id, ValueMatch::configuration))
+        }
+    }
 
     /**
      * Resolves every query against one loaded resources.arsc table. In
@@ -163,40 +445,425 @@ class ResolveResource(
      */
     fun resolveBatch(request: BatchRequest): BatchResult {
         validateBatchRequest(request)
-        val tableBlock = loadTableBlock(request.apk)
-        val results = ArrayList<Resource>()
-        val unmapped = ArrayList<String>()
+        return synchronized(arscLock) {
+            val tableBlock = loadTableBlock(request.apk)
+            val results = ArrayList<Resource>()
+            val unmapped = ArrayList<String>()
 
-        request.queries.forEach { query ->
-            val resources = try {
-                resolveQuery(
-                    tableBlock = tableBlock,
-                    apk = request.apk,
-                    query = query,
-                    by = request.by,
-                    matchMode = request.matchMode,
-                    type = request.type,
-                    limit = request.limit,
-                )
-            } catch (error: DexAnalysisFailure) {
-                if (error.code == "INVALID_RESOURCE_ID") {
-                    emptyList()
+            request.queries.forEach { query ->
+                val resources = try {
+                    resolveQuery(
+                        tableBlock = tableBlock,
+                        apk = request.apk,
+                        query = query,
+                        by = request.by,
+                        matchMode = request.matchMode,
+                        type = request.type,
+                        limit = request.limit,
+                    )
+                } catch (error: DexAnalysisFailure) {
+                    if (error.code == "INVALID_RESOURCE_ID") {
+                        emptyList()
+                    } else {
+                        throw error
+                    }
+                }
+
+                if (resources.isEmpty()) {
+                    unmapped += query
                 } else {
-                    throw error
+                    results += resources
                 }
             }
 
-            if (resources.isEmpty()) {
-                unmapped += query
+            BatchResult(
+                apk = request.apk,
+                results = results,
+                unmapped = unmapped,
+            )
+        }
+    }
+
+    private val arscLock = Any()
+
+    private fun toDetailedResource(
+        tableBlock: TableBlock,
+        resource: ResourceEntry,
+        flattenStyle: Boolean,
+    ): DetailedResource {
+        val name = resource.name ?: "<unnamed>"
+        val type = resource.type ?: "<unknown>"
+        val configurations = resource.iterator().asSequence().map { entry ->
+            val config = entry.resConfig
+            val style = isStyleEntry(entry)
+            val styleBag = if (style) StyleBag.create(entry) else null
+            val parentId = styleBag?.parentId ?: 0
+            val parent = parentId.takeIf { it != 0 }
+                ?.let { tableBlock.getResource(it)?.name ?: formatHexId(it) }
+            val rendered = entry.resValue?.let { renderValue(it, tableBlock, config) }
+            val value = when {
+                style -> "(style)"
+                rendered != null -> rendered.value
+                entry.isComplex -> "(complex)"
+                else -> "(empty)"
+            }
+            val fileEncoding = if (type.equals("layout", ignoreCase = true)) {
+                parseLayoutBundleReference(rendered?.value.orEmpty())
             } else {
-                results += resources
+                null
+            }
+
+            ResourceConfiguration(
+                configuration = configLabel(config),
+                value = value,
+                reference = rendered?.reference,
+                resolvedValue = rendered?.resolvedValue,
+                resolutionStatus = rendered?.resolutionStatus ?: if (style) "style" else "complex",
+                parent = parent,
+                items = if (style) styleItems(tableBlock, entry, config, flattenStyle) else emptyList(),
+                fileEncoding = fileEncoding,
+            )
+        }.sortedBy(ResourceConfiguration::configuration).toList()
+
+        return DetailedResource(
+            hexId = formatHexId(resource.resourceId),
+            id = resource.resourceId,
+            type = type,
+            name = name,
+            packageName = resource.packageName ?: "",
+            configurations = configurations,
+        )
+    }
+
+    private fun styleItems(
+        tableBlock: TableBlock,
+        styleEntry: Entry,
+        config: ResConfig?,
+        flatten: Boolean,
+    ): List<StyleItem> {
+        val items = LinkedHashMap<Int, FlattenedStyleItem>()
+        val visited = mutableSetOf<Int>()
+
+        fun collect(current: Entry, inherited: Boolean) {
+            if (!visited.add(current.resourceId)) return
+            val bag = StyleBag.create(current)
+            if (flatten && bag.parentId != 0) {
+                val parent = tableBlock.getResource(bag.parentId)
+                val parentEntry = parent?.let { matchingEntry(it, config) }
+                if (parentEntry != null && isStyleEntry(parentEntry)) collect(parentEntry, true)
+            }
+            bag.forEach { (attributeId, item) ->
+                items[attributeId] = FlattenedStyleItem(attributeId, item, inherited)
             }
         }
 
-        return BatchResult(
-            apk = request.apk,
-            results = results,
-            unmapped = unmapped,
+        collect(styleEntry, inherited = false)
+        return items.values.map { item ->
+            val attribute = tableBlock.getResource(item.id)
+            val attributeName = attribute?.name ?: item.item.name ?: formatHexId(item.id)
+            val rendered = renderValue(item.item.bagItem, tableBlock, config)
+            StyleItem(
+                name = attributeName,
+                id = formatHexId(item.id),
+                value = rendered.value,
+                reference = rendered.reference,
+                resolvedValue = rendered.resolvedValue,
+                resolutionStatus = rendered.resolutionStatus,
+                inherited = item.inherited,
+            )
+        }.sortedBy(StyleItem::name)
+    }
+
+    private fun findTargetResources(tableBlock: TableBlock, rawQuery: String, apk: String): List<ResourceEntry> {
+        val query = rawQuery.trim().removePrefix("@").let { value ->
+            val packageSeparator = value.indexOf(':')
+            if (packageSeparator >= 0) value.substring(packageSeparator + 1) else value
+        }
+        if (query.isEmpty()) {
+            throw failure(
+                code = "INVALID_ARGUMENT",
+                message = "resource query must not be empty.",
+                recovery = "Provide a resource ID, name, or type/name such as color/igds_prism_black.",
+            )
+        }
+
+        val looksLikeId = query.startsWith("0x", ignoreCase = true) ||
+            query.matches(Regex("(?i)^[0-9a-f]{8}$")) || query.toLongOrNull() != null
+        if (looksLikeId) {
+            val id = parseResourceId(query, apk)
+            return listOfNotNull(tableBlock.getResource(id)).ifEmpty {
+                throw failure(
+                    code = "INVALID_RESOURCE_ID",
+                    message = "Resource ID '$rawQuery' is not present in APK '$apk'.",
+                    recovery = "Verify the ID or search by a resource name such as color/igds_prism_black.",
+                )
+            }
+        }
+
+        val typeAndName = query.split('/', limit = 2)
+        val requestedType = typeAndName.getOrNull(1)?.let { typeAndName[0] }
+        val requestedName = typeAndName.last()
+        val matches = ArrayList<ResourceEntry>()
+        val entries = tableBlock.getResources()
+        while (entries.hasNext()) {
+            val entry = entries.next()
+            if (!requestedName.equals(entry.name, ignoreCase = true)) continue
+            if (requestedType != null && !requestedType.equals(entry.type, ignoreCase = true)) continue
+            matches += entry
+        }
+        if (matches.isEmpty()) {
+            throw failure(
+                code = "RESOURCE_NOT_FOUND",
+                message = "Resource '$rawQuery' was not found in APK '$apk'.",
+                recovery = "Check the resource name or use its numeric ID.",
+            )
+        }
+        return matches.sortedBy(ResourceEntry::getResourceId)
+    }
+
+    private fun matchingEntry(resource: ResourceEntry, config: ResConfig?): Entry? =
+        (config?.let(resource::getMatchingOrAny) ?: resource.get()) ?: resource.any()
+
+    private fun renderValue(item: ValueItem, tableBlock: TableBlock, config: ResConfig?): RenderedValue {
+        val type = item.valueType ?: return RenderedValue("(unknown)")
+        if (isResourceReference(type)) {
+            val firstLabel = resourceLabel(tableBlock.getResource(item.data), item.data)
+            return resolveReference(tableBlock, item.data, config, firstLabel)
+        }
+        if (type == ValueType.ATTRIBUTE || type == ValueType.DYNAMIC_ATTRIBUTE) {
+            val attribute = tableBlock.getResource(item.data)
+            return RenderedValue(
+                value = resourceLabel(attribute, item.data, "?"),
+                resolutionStatus = "attribute",
+            )
+        }
+        return RenderedValue(renderLiteral(item, type))
+    }
+
+    private fun resolveReference(
+        tableBlock: TableBlock,
+        initialId: Int,
+        config: ResConfig?,
+        initialLabel: String,
+    ): RenderedValue {
+        val visited = mutableSetOf<Int>()
+        var targetId = initialId
+        while (true) {
+            if (!visited.add(targetId)) {
+                return RenderedValue(initialLabel, initialLabel, null, "cycle")
+            }
+            val target = tableBlock.getResource(targetId)
+                ?: return RenderedValue(initialLabel, initialLabel, resourceLabel(null, targetId), "missing")
+            val targetEntry = matchingEntry(target, config)
+                ?: return RenderedValue(initialLabel, initialLabel, resourceLabel(target, targetId), "missing")
+            if (targetEntry.isComplex) {
+                return RenderedValue(initialLabel, initialLabel, resourceLabel(target, targetId), "complex")
+            }
+            val value = targetEntry.resValue
+                ?: return RenderedValue(initialLabel, initialLabel, resourceLabel(target, targetId), "missing")
+            val valueType = value.valueType
+            if (valueType != null && isResourceReference(valueType)) {
+                targetId = value.data
+                continue
+            }
+            val rendered = renderValue(value, tableBlock, config)
+            return RenderedValue(initialLabel, initialLabel, rendered.value, "resolved")
+        }
+    }
+
+    private fun renderLiteral(item: ValueItem, type: ValueType): String = when {
+        type.isColor -> formatColor(type, item.data)
+        type == ValueType.NULL -> if (item.data == 1) "@empty" else "@null"
+        else -> item.decodeValue(false) ?: "(unknown)"
+    }
+
+    private fun formatColor(type: ValueType, data: Int): String {
+        val argb = when (type) {
+            ValueType.COLOR_ARGB8 -> data
+            ValueType.COLOR_RGB8 -> data or -0x1000000
+            ValueType.COLOR_ARGB4 -> {
+                val alpha = (data ushr 12 and 0xf) * 17
+                val red = (data ushr 8 and 0xf) * 17
+                val green = (data ushr 4 and 0xf) * 17
+                val blue = (data and 0xf) * 17
+                alpha shl 24 or (red shl 16) or (green shl 8) or blue
+            }
+            ValueType.COLOR_RGB4 -> {
+                val red = (data ushr 8 and 0xf) * 17
+                val green = (data ushr 4 and 0xf) * 17
+                val blue = (data and 0xf) * 17
+                -0x1000000 or (red shl 16) or (green shl 8) or blue
+            }
+            else -> data
+        }
+        return "#%08x".format(Locale.ROOT, argb.toLong() and UINT32_MAX)
+    }
+
+    private fun resourceLabel(resource: ResourceEntry?, id: Int, prefix: String = "@"): String {
+        val type = resource?.type
+        val name = resource?.name
+        return if (type != null && name != null) "$prefix$type/$name" else "$prefix${formatHexId(id)}"
+    }
+
+    private fun configLabel(config: ResConfig?): String {
+        val qualifiers = config?.qualifiers.orEmpty().trimStart('-')
+        return if (qualifiers.isEmpty()) "()" else "($qualifiers)"
+    }
+
+    private fun normalizeComparableValue(value: String): String {
+        val normalized = value.trim()
+        return when {
+            normalized.matches(Regex("(?i)^#[0-9a-f]{6}$")) -> "#ff${normalized.substring(1)}".lowercase(Locale.ROOT)
+            normalized.matches(Regex("(?i)^#[0-9a-f]{8}$")) -> normalized.lowercase(Locale.ROOT)
+            else -> value
+        }
+    }
+
+    private fun validateDetailQuery(apk: String, query: String) {
+        apkPathResolver.normalize(apk)
+        if (query.isBlank()) {
+            throw failure(
+                code = "INVALID_ARGUMENT",
+                message = "resource query must not be empty.",
+                recovery = "Provide a resource ID, a name, or a value to search for.",
+            )
+        }
+    }
+
+    private fun scanTableReferences(
+        tableBlock: TableBlock,
+        targetIds: Set<Int>,
+        references: MutableList<ReferenceHit>,
+    ) {
+        val resources = tableBlock.getResources()
+        while (resources.hasNext()) {
+            val resource = resources.next()
+            val sourceName = "${resource.type}/${resource.name}"
+            val configurations = resource.iterator()
+            while (configurations.hasNext()) {
+                val entry = configurations.next()
+                val config = configLabel(entry.resConfig)
+                if (entry.isComplex) {
+                    if (isStyleEntry(entry)) {
+                        val parentId = StyleBag.create(entry).parentId
+                        if (parentId in targetIds) {
+                            references += ReferenceHit(
+                                configuration = config,
+                                sourceType = "style",
+                                sourceName = sourceName,
+                                sourceId = formatHexId(resource.resourceId),
+                                location = "parent",
+                                reference = resourceLabel(tableBlock.getResource(parentId), parentId),
+                            )
+                        }
+                    }
+                    val maps = entry.resValueMapArray ?: continue
+                    val mapItems = maps.iterator()
+                    while (mapItems.hasNext()) {
+                        val map = mapItems.next()
+                        val type = map.valueType ?: continue
+                        if (!isResourceReference(type) || map.data !in targetIds) continue
+                        val styleItem = isStyleEntry(entry)
+                        val member = if (styleItem) {
+                            val attributeId = map.nameId
+                            val attribute = tableBlock.getResource(attributeId)
+                            attribute?.name ?: formatHexId(attributeId)
+                        } else {
+                            "item[${formatHexId(map.nameId)}]"
+                        }
+                        references += ReferenceHit(
+                            configuration = config,
+                            sourceType = if (styleItem) "style" else resource.type ?: "resource",
+                            sourceName = sourceName,
+                            sourceId = formatHexId(resource.resourceId),
+                            location = if (styleItem) "item $member" else "bag $member",
+                            reference = resourceLabel(tableBlock.getResource(map.data), map.data),
+                        )
+                    }
+                    continue
+                }
+                val value = entry.resValue ?: continue
+                val type = value.valueType ?: continue
+                if (!isResourceReference(type) || value.data !in targetIds) continue
+                references += ReferenceHit(
+                    configuration = config,
+                    sourceType = resource.type ?: "resource",
+                    sourceName = sourceName,
+                    sourceId = formatHexId(resource.resourceId),
+                    location = "value",
+                    reference = resourceLabel(tableBlock.getResource(value.data), value.data),
+                )
+            }
+        }
+    }
+
+    private fun scanXmlReferences(
+        module: ApkModule,
+        tableBlock: TableBlock,
+        targetIds: Set<Int>,
+        references: MutableList<ReferenceHit>,
+    ): Pair<Int, Int> {
+        var scanned = 0
+        var skipped = 0
+        module.listResFiles().forEach { file ->
+            if (!file.filePath.endsWith(".xml", ignoreCase = true)) return@forEach
+            if (!file.isBinaryXml) {
+                skipped++
+                return@forEach
+            }
+            val document = try {
+                file.readAsXmlDocument()
+            } catch (_: IOException) {
+                skipped++
+                return@forEach
+            } catch (_: RuntimeException) {
+                skipped++
+                return@forEach
+            }
+            scanned++
+            val fileEntries = file.toList()
+            val sourceResource = fileEntries.firstOrNull()?.resourceEntry
+            val sourceName = file.filePath
+            val sourceId = sourceResource?.let { formatHexId(it.resourceId) }
+            val configurations = fileEntries.map { configLabel(it.resConfig) }.distinct().ifEmpty { listOf("()") }
+            val attributes = document.recursiveAttributes()
+            while (attributes.hasNext()) {
+                val attribute: ResXmlAttribute = attributes.next()
+                val type = attribute.valueType ?: continue
+                if (!isResourceReference(type) || attribute.data !in targetIds) continue
+                val elementName = attribute.parentElement?.name
+                val attributeName = listOfNotNull(attribute.prefix?.takeIf { it.isNotEmpty() }, attribute.name)
+                    .joinToString(":")
+                val location = if (elementName.isNullOrEmpty()) "attribute $attributeName" else "$elementName/@$attributeName"
+                configurations.forEach { config ->
+                    references += ReferenceHit(
+                        configuration = config,
+                        sourceType = "xml",
+                        sourceName = sourceName,
+                        sourceId = sourceId,
+                        location = location,
+                        reference = resourceLabel(tableBlock.getResource(attribute.data), attribute.data),
+                    )
+                }
+            }
+        }
+        return scanned to skipped
+    }
+
+    private fun isResourceReference(type: ValueType): Boolean =
+        type == ValueType.REFERENCE || type == ValueType.DYNAMIC_REFERENCE
+
+    private fun isStyleEntry(entry: Entry): Boolean =
+        entry.typeName.equals("style", ignoreCase = true)
+
+    internal fun parseLayoutBundleReference(value: String): LayoutBundleInfo? {
+        val match = LAYOUT_BUNDLE_REFERENCE.matchEntire(value) ?: return null
+        return LayoutBundleInfo(
+            bundleAsset = "assets/layouts.bin.xz",
+            payloadFormat = "Android binary XML",
+            offset = "0x${match.groupValues[1].uppercase(Locale.ROOT)}",
+            size = "0x${match.groupValues[2].uppercase(Locale.ROOT)}",
+            crc16 = "0x${match.groupValues[3].uppercase(Locale.ROOT)}",
         )
     }
 
@@ -384,11 +1051,13 @@ class ResolveResource(
         return parsed.toInt()
     }
 
+    private fun loadTableBlock(apk: String): TableBlock = loadCachedTable(apk).tableBlock
+
     @Synchronized
-    private fun loadTableBlock(apk: String): TableBlock {
+    private fun loadCachedTable(apk: String): CachedTable {
         val apkPath = apkPathResolver.resolve(apk)
 
-        cache[apkPath]?.let { return it.tableBlock }
+        cache[apkPath]?.let { return it }
 
         val module = try {
             ApkModule.loadApkFile(apkPath.toFile())
@@ -416,7 +1085,7 @@ class ResolveResource(
                     recovery = "Use an APK with compiled Android resources.arsc.",
                 )
             cache[apkPath] = CachedTable(module, tableBlock)
-            return tableBlock
+            return cache.getValue(apkPath)
         } catch (failure: DexAnalysisFailure) {
             closeQuietly(module)
             throw failure
@@ -440,10 +1109,13 @@ class ResolveResource(
     }
 
     /** Closes retained resource tables so a long-lived daemon can trim memory. */
-    @Synchronized
     fun clearCache() {
-        cache.values.forEach { cached -> closeQuietly(cached.module) }
-        cache.clear()
+        synchronized(arscLock) {
+            synchronized(this) {
+                cache.values.forEach { cached -> closeQuietly(cached.module) }
+                cache.clear()
+            }
+        }
     }
 
     private fun validateRequest(request: Request) {

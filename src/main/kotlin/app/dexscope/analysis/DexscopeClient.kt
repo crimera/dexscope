@@ -723,9 +723,46 @@ object DexscopeClient {
                 )
             }
             "res" -> {
-                val options = parseOptions(tokens, setOf("--apk", "--apks"), setOf("--table"))
+                val operation = tokens.firstOrNull()?.takeIf { it in setOf("values", "refs", "references", "search") }
+                val operationTokens = if (operation == null) tokens else tokens.drop(1)
+                val valueOptions = setOf("--apk", "--apks") + if (operation == "search") setOf("--type") else emptySet()
+                val options = parseOptions(
+                    operationTokens,
+                    valueOptions,
+                    setOf("--table", "--flatten"),
+                )
                 val apkOptions = collectApkOptions(options)
                 val positional = options.positionals
+
+                if (operation != null) {
+                    val resource = if (apkOptions.isEmpty()) {
+                        requireExactly(positional, 2, "res $operation requires APK and one resource or value")
+                    } else {
+                        requireExactly(positional, 1, "res $operation requires one resource or value when --apk is used")
+                    }
+                    if (options.flag("--flatten") && operation != "values") {
+                        throw CliError("--flatten is supported only by res values")
+                    }
+                    val operationName = if (operation == "refs") "references" else operation
+                    val args = linkedMapOf<String, Any?>("operation" to operationName)
+                    if (operation == "search") {
+                        args["value"] = resource.last()
+                        options.value("--type")?.let { args["type"] = it }
+                    } else {
+                        args["target"] = resource.last()
+                    }
+                    if (options.flag("--flatten")) args["flatten"] = true
+                    if (options.flag("--table")) args["table"] = true
+                    return requestWithApks(
+                        "resolve_resource",
+                        if (apkOptions.isEmpty()) listOf(resource.first()) else apkOptions,
+                        args,
+                    )
+                }
+
+                if (options.flag("--flatten")) {
+                    throw CliError("--flatten requires a res values operation")
+                }
                 if (apkOptions.isEmpty() && positional.size < 2) {
                     throw CliError("res requires an APK and at least one query")
                 }
@@ -1871,6 +1908,10 @@ Commands:
            (or --apk APK ... METHOD)
   data-class APK CLASS [--table]       (or --apk APK ... CLASS)
   res APK QUERY [QUERY ...] [--table]  (or --apk APK ... QUERY [QUERY ...])
+  res values APK RESOURCE [--flatten]  (all configurations; styles may be flattened)
+  res refs APK RESOURCE               (resource, style, and XML references per config)
+  res search APK VALUE [--type TYPE]  (exact search over resolved values)
+  res values|refs|search [--apk APK ...] RESOURCE_OR_VALUE
   jadx APK CLASS [--limit N] [--line-start N] [--around-line N]
        [--around-method NAME]
   jadx [--apk APK ...] CLASS [--limit N] [--line-start N] [--around-line N]

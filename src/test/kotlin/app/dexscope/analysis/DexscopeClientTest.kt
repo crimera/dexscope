@@ -461,6 +461,34 @@ class DexscopeClientTest {
         assertTrue(failure.targetException.message.orEmpty().contains("verify-diff requires source APK and target APK"))
     }
 
+    @Test
+    fun resourceSubcommandsUseDetailedOperationsAndLegacyBatchStaysUnchanged() {
+        val apk = temporaryRoot.resolve("sample.apk").toString()
+
+        val values = buildRequest("res", listOf("values", apk, "style/Theme", "--flatten"))
+        val valuesArgs = values["args"] as Map<*, *>
+        assertEquals("resolve_resource", values["cmd"])
+        assertEquals("values", valuesArgs["operation"])
+        assertEquals("style/Theme", valuesArgs["target"])
+        assertEquals(true, valuesArgs["flatten"])
+
+        val references = buildRequest("res", listOf("refs", "--apk", apk, "color/black"))
+        val referenceArgs = references["args"] as Map<*, *>
+        assertEquals("references", referenceArgs["operation"])
+        assertEquals("color/black", referenceArgs["target"])
+
+        val search = buildRequest("res", listOf("search", apk, "#ff0c1014", "--type", "color"))
+        val searchArgs = search["args"] as Map<*, *>
+        assertEquals("search", searchArgs["operation"])
+        assertEquals("#ff0c1014", searchArgs["value"])
+        assertEquals("color", searchArgs["type"])
+
+        val legacy = buildRequest("res", listOf(apk, "0x7f060001", "0x7f060002"))
+        val legacyArgs = legacy["args"] as Map<*, *>
+        assertEquals(listOf("0x7f060001", "0x7f060002"), legacyArgs["queries"])
+        assertFalse(legacyArgs.containsKey("operation"))
+    }
+
     private fun buildRequest(command: String, tokens: List<String>, json: Boolean = false): Map<String, Any?> {
         val method = DexscopeClient::class.java.getDeclaredMethod(
             "buildAnalysisRequest",
