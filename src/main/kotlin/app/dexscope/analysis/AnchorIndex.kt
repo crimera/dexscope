@@ -24,6 +24,8 @@ data class IndexedAnchorMatch(
     val method: String,
     val codeOffset: Int,
     val opcode: String,
+    val literal: String? = null,
+    val literalWidthBits: Int? = null,
 )
 
 /**
@@ -48,12 +50,14 @@ class AnchorIndex(private val classes: List<ClassDef>) {
 
     @Synchronized
     fun matches(kind: AnchorKind, anchor: String, packagePrefix: String? = null): List<IndexedAnchorMatch> {
-        val normalizedAnchor = when (kind) {
-            AnchorKind.INTEGER -> formatCanonicalHex(parseIntegerAnchor(anchor))
-            else -> anchor
-        }
         val key = IndexKey(kind, packagePrefix)
         val index = indexes[key] ?: build(kind, packagePrefix).also { indexes[key] = it }
+        if (kind == AnchorKind.INTEGER) {
+            return V3PoolCodec.integerQueryValues(anchor)
+                .flatMap { value -> index[formatCanonicalHex(value)].orEmpty() }
+                .sortedWith(ANCHOR_MATCH_ORDER)
+        }
+        val normalizedAnchor = anchor
         if (kind == AnchorKind.METHOD) {
             val aliases = V3PoolCodec.methodAliases(normalizedAnchor)
             val exact = aliases.flatMap { index[it].orEmpty() }
@@ -217,12 +221,14 @@ class AnchorIndex(private val classes: List<ClassDef>) {
                     }
 
                     val opcode = OPCODE_NAMES.getOrNull(instruction.opcode.ordinal) ?: instruction.opcode.name.uppercase().replace('-', '_')
-                    forEachAnchorValue(instruction, kind) { anchor ->
+                    forEachAnchorValue(instruction, kind) { anchor, widthBits ->
                         localIndex.getOrPut(anchor) { ArrayList() } += IndexedAnchorMatch(
                             classDescriptor = classDef.type,
                             method = signature,
                             codeOffset = currentOffset,
                             opcode = opcode,
+                            literal = anchor.takeIf { kind == AnchorKind.INTEGER },
+                            literalWidthBits = widthBits,
                         )
                     }
                 }
@@ -231,18 +237,22 @@ class AnchorIndex(private val classes: List<ClassDef>) {
         return localIndex
     }
 
-    private inline fun forEachAnchorValue(instruction: Instruction, kind: AnchorKind, action: (String) -> Unit) {
+    private inline fun forEachAnchorValue(instruction: Instruction, kind: AnchorKind, action: (String, Int?) -> Unit) {
         if (kind != AnchorKind.INTEGER) {
-            referenceAnchor(instruction, kind)?.let(action)
+            referenceAnchor(instruction, kind)?.let { action(it, null) }
             return
         }
 
-        when (instruction) {
-            is NarrowLiteralInstruction -> action(formatCanonicalHex(instruction.narrowLiteral.toLong()))
-            is WideLiteralInstruction -> action(formatCanonicalHex(instruction.wideLiteral))
-            is ArrayPayload -> {
+        val opcode = OPCODE_NAMES.getOrNull(instruction.opcode.ordinal).orEmpty()
+        when {
+            instruction is WideLiteralInstruction && opcode.startsWith("CONST_WIDE") ->
+                action(formatCanonicalHex(instruction.wideLiteral), Long.SIZE_BITS)
+            instruction is NarrowLiteralInstruction ->
+                action(formatCanonicalHex(instruction.narrowLiteral.toLong()), Int.SIZE_BITS)
+            instruction is WideLiteralInstruction -> action(formatCanonicalHex(instruction.wideLiteral), Long.SIZE_BITS)
+            instruction is ArrayPayload -> {
                 for (element in instruction.arrayElements) {
-                    if (element is Number) action(formatCanonicalHex(element.toLong()))
+                    if (element is Number) action(formatCanonicalHex(element.toLong()), instruction.elementWidth * Byte.SIZE_BITS)
                 }
             }
         }
@@ -258,10 +268,6 @@ class AnchorIndex(private val classes: List<ClassDef>) {
         }
     }
 
-    private fun parseIntegerAnchor(anchor: String): Long {
-        return V3PoolCodec.canonicalInteger(anchor)
-    }
-
     private fun methodSignature(method: Method): String =
         "${method.name}(${method.parameterTypes.joinToString(separator = "")})${method.returnType}"
 
@@ -270,6 +276,14 @@ class AnchorIndex(private val classes: List<ClassDef>) {
 
     companion object {
         private const val MAX_INDEXES = 8
+
+        private val ANCHOR_MATCH_ORDER = Comparator<IndexedAnchorMatch> { left, right ->
+            val descriptor = V3Collation.compareText(left.classDescriptor, right.classDescriptor)
+            if (descriptor != 0) descriptor else {
+                val method = V3Collation.compareText(left.method, right.method)
+                if (method != 0) method else left.codeOffset.compareTo(right.codeOffset)
+            }
+        }
 
         private val OPCODE_NAMES: Array<String> = run {
             val opcodes = com.android.tools.smali.dexlib2.Opcode.values()

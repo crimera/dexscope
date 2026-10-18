@@ -3,12 +3,37 @@ package app.dexscope.analysis
 import com.reandroid.apk.ApkModule
 import com.reandroid.arsc.chunk.TableBlock
 import com.reandroid.arsc.model.ResourceEntry
+import com.reandroid.arsc.value.Entry
+import com.reandroid.arsc.value.ResConfig
+import com.reandroid.arsc.value.ValueType
+import com.reandroid.arsc.value.style.StyleBag
 import org.slf4j.LoggerFactory
 import java.io.IOException
 import java.nio.file.Path
 import java.util.LinkedHashMap
 import java.util.Locale
 import java.util.regex.PatternSyntaxException
+
+internal data class ColorResourceValue(
+    val id: String,
+    val packageName: String,
+    val name: String,
+    val config: String,
+    val value: String,
+)
+
+internal data class ColorStyleValue(
+    val packageName: String,
+    val style: String,
+    val attribute: String,
+    val config: String,
+    val value: String,
+)
+
+internal data class ColorResourceMatches(
+    val colors: List<ColorResourceValue>,
+    val styles: List<ColorStyleValue>,
+)
 
 /**
  * Resolves Android resources from the binary resources.arsc table in an APK.
@@ -155,6 +180,69 @@ class ResolveResource(
     }
 
     fun resolve(request: BatchRequest): BatchResult = resolveBatch(request)
+
+    /** Reads config-specific color resources and style items without widening the resource CLI API. */
+    internal fun findColorOccurrences(apk: String, argb: Int): ColorResourceMatches {
+        val tableBlock = loadTableBlock(apk)
+        val colors = ArrayList<ColorResourceValue>()
+        val styles = ArrayList<ColorStyleValue>()
+        val entries = tableBlock.getResources()
+
+        while (entries.hasNext()) {
+            val resource = entries.next()
+            when (resource.getType()) {
+                "color" -> {
+                    val values = resource.iterator()
+                    while (values.hasNext()) {
+                        val entry = values.next()
+                        val resolved = resolveColorValue(
+                            tableBlock = tableBlock,
+                            entry = entry,
+                            config = entry.getResConfig(),
+                            visited = HashSet(),
+                        ) ?: continue
+                        if (resolved != argb) continue
+                        colors += ColorResourceValue(
+                            id = formatHexId(resource.getResourceId()),
+                            packageName = resource.getPackageName().orEmpty(),
+                            name = resource.getName().orEmpty(),
+                            config = configName(entry.getResConfig()),
+                            value = formatColor(resolved),
+                        )
+                    }
+                }
+                "style" -> {
+                    val values = resource.iterator()
+                    while (values.hasNext()) {
+                        val entry = values.next()
+                        val style = StyleBag.create(entry) ?: continue
+                        for ((_, item) in style.entries) {
+                            val value = resolveColorValue(
+                                tableBlock = tableBlock,
+                                type = item.valueType,
+                                data = item.value,
+                                config = entry.getResConfig(),
+                                visited = HashSet(),
+                            ) ?: continue
+                            if (value != argb) continue
+                            styles += ColorStyleValue(
+                                packageName = resource.getPackageName().orEmpty(),
+                                style = resource.getName().orEmpty(),
+                                attribute = item.name.orEmpty(),
+                                config = configName(entry.getResConfig()),
+                                value = formatColor(value),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        return ColorResourceMatches(
+            colors = colors.sortedWith(compareBy<ColorResourceValue> { it.packageName }.thenBy { it.name }.thenBy { it.config }),
+            styles = styles.sortedWith(compareBy<ColorStyleValue> { it.packageName }.thenBy { it.style }.thenBy { it.attribute }.thenBy { it.config }),
+        )
+    }
 
     /**
      * Resolves every query against one loaded resources.arsc table. In
@@ -322,6 +410,63 @@ class ResolveResource(
         }
         return values.toList()
     }
+
+    private fun resolveColorValue(
+        tableBlock: TableBlock,
+        entry: Entry,
+        config: ResConfig,
+        visited: MutableSet<Int>,
+    ): Int? = resolveColorValue(
+        tableBlock = tableBlock,
+        type = entry.valueType,
+        data = entry.resValue?.data ?: return null,
+        config = config,
+        visited = visited.apply { add(entry.resourceId) },
+    )
+
+    private fun resolveColorValue(
+        tableBlock: TableBlock,
+        type: ValueType?,
+        data: Int,
+        config: ResConfig,
+        visited: MutableSet<Int>,
+    ): Int? {
+        type ?: return null
+        if (type.isColor) return decodeColor(type, data)
+        if (!type.isReference || !visited.add(data)) return null
+
+        val target = tableBlock.getResource(data) ?: return null
+        val targetEntry = target.getMatchingOrAny(config) ?: target.get() ?: return null
+        val value = targetEntry.resValue ?: return null
+        return resolveColorValue(
+            tableBlock = tableBlock,
+            type = targetEntry.valueType,
+            data = value.data,
+            config = targetEntry.resConfig,
+            visited = visited,
+        )
+    }
+
+    private fun decodeColor(type: ValueType, data: Int): Int = when (type) {
+        ValueType.COLOR_ARGB8 -> data
+        ValueType.COLOR_RGB8 -> 0xff000000.toInt() or (data and 0x00ffffff)
+        ValueType.COLOR_ARGB4 -> expandNibbles(data, alphaPresent = true)
+        ValueType.COLOR_RGB4 -> expandNibbles(data, alphaPresent = false)
+        else -> data
+    }
+
+    private fun expandNibbles(data: Int, alphaPresent: Boolean): Int {
+        val alpha = if (alphaPresent) ((data ushr 12) and 0xf) * 0x11 else 0xff
+        val red = ((data ushr 8) and 0xf) * 0x11
+        val green = ((data ushr 4) and 0xf) * 0x11
+        val blue = (data and 0xf) * 0x11
+        return (alpha shl 24) or (red shl 16) or (green shl 8) or blue
+    }
+
+    private fun configName(config: ResConfig): String =
+        config.qualifiers.takeIf { it.isNotEmpty() } ?: "default"
+
+    private fun formatColor(argb: Int): String = "#%08x".format(Locale.ROOT, argb.toLong() and UINT32_MAX)
 
     private fun matchesType(entry: ResourceEntry, requestedType: String?): Boolean =
         requestedType == null || requestedType.equals(entry.getType(), ignoreCase = true)

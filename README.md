@@ -38,6 +38,7 @@ dexscope search-classes ./app.apk --query Main
 dexscope inspect-method ./app.apk 'Lcom/example/Main;->render()V'
 dexscope manifest ./app.apk --package
 dexscope anchors ./app.apk --string 'anchor'
+dexscope color ./app.apk '#0C1014'
 dexscope xref ./app.apk 'Lcom/example/Main;->render()V'
 dexscope jadx ./app.apk 'Lcom/example/Main;' --limit 40
 ```
