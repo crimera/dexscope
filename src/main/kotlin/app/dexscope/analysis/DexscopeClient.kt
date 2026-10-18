@@ -58,6 +58,7 @@ object DexscopeClient {
     private const val MAX_FINGERPRINT_JSON_DEPTH = 32
     private const val MAX_FINGERPRINT_OBJECT_FIELDS = 128
     private const val MAX_FINGERPRINT_ARRAY_ITEMS = 256
+    private const val MAX_STACK_TEXT_LENGTH = 16 * 1024
 
     private val mapper = ObjectMapper(
         JsonFactory.builder()
@@ -276,18 +277,71 @@ object DexscopeClient {
     }
 
     private fun runAnalysis(command: String, tokens: List<String>, json: Boolean): Int {
-        val request = buildAnalysisRequest(command, tokens, json)
+        val (requestTokens, outputFile) = if (command == "inspect-method") extractOutputFile(tokens) else tokens to null
+        val effectiveTokens = if (outputFile == null || "--all" in requestTokens) requestTokens else requestTokens + "--all"
+        val request = buildAnalysisRequest(command, effectiveTokens, json)
         val timeout = if (request["cmd"] == "index_prewarm") 600_000L else null
         val response = request(request, transportTimeoutMillis = timeout)
         if (response.ok) {
-            emit(response.body)
-            if (command in setOf("verify-method", "verify-class", "verify-diff") && isVerificationFailed(response.body, json)) {
+            if (outputFile == null) {
+                emit(response.body)
+            } else {
+                try {
+                    Files.writeString(outputFile, response.body)
+                } catch (error: IOException) {
+                    throw CliError("cannot write inspect-method output to $outputFile: ${safeMessage(error)}")
+                }
+                System.err.println("dexscope: wrote full inspect-method listing to $outputFile")
+            }
+            if (
+                (command in setOf("verify-method", "verify-class", "verify-diff") && isVerificationFailed(response.body, json)) ||
+                (command == "verify-hook" && isHookFailed(response.body, json))
+            ) {
                 return 1
             }
             return 0
         }
         if (json) emit(response.body) else System.err.println("dexscope: ${response.errorDetail}")
         return 1
+    }
+
+    private fun extractOutputFile(tokens: List<String>): Pair<List<String>, Path?> {
+        val remaining = mutableListOf<String>()
+        var outputFile: Path? = null
+        var index = 0
+        while (index < tokens.size) {
+            val token = tokens[index]
+            if (token == "--out" || token.startsWith("--out=")) {
+                if (outputFile != null) throw CliError("option '--out' may only be provided once")
+                val value = if (token == "--out") {
+                    tokens.getOrNull(index + 1) ?: throw CliError("option '--out' requires a value")
+                } else {
+                    token.substringAfter('=')
+                }
+                outputFile = Path.of(normalizeInputPath(value, "output"))
+                index += if (token == "--out") 2 else 1
+                continue
+            }
+            remaining += token
+            index++
+        }
+        return remaining to outputFile
+    }
+
+    private fun isHookFailed(body: String, json: Boolean): Boolean {
+        if (!json) return body.lines().any { it.startsWith("FAIL ") || it.contains("\tFAIL\t") }
+        return try {
+            val result = mapper.readTree(body)["result"]
+            when {
+                result?.isArray == true -> result.any { item ->
+                    val nested = item["result"]
+                    nested?.get("passed")?.asBoolean() == false
+                }
+                else -> result?.get("passed")?.asBoolean() == false
+            }
+        } catch (_: Exception) {
+            false
+        }
     }
 
     private fun isVerificationFailed(body: String, json: Boolean): Boolean {
@@ -469,7 +523,7 @@ object DexscopeClient {
                         "--mode", "--at-index", "--at-offset", "--exclude-registers", "--simulate-alloc",
                         "--apk", "--apks",
                     ),
-                    setOf("--table", "--liveness"),
+                    setOf("--table", "--liveness", "--all"),
                 )
                 val apkOptions = collectApkOptions(options)
                 val positional = if (apkOptions.isEmpty()) {
@@ -479,6 +533,7 @@ object DexscopeClient {
                 }
                 val method = canonicalizeMethodSignature(positional.last())
                 if (hasRegisterAnalysisOptions(options)) {
+                    if (options.flag("--all")) throw CliError("--all cannot be combined with register analysis options")
                     return requestWithApks(
                         "analyze_registers",
                         if (apkOptions.isEmpty()) listOf(positional[0]) else apkOptions,
@@ -488,8 +543,9 @@ object DexscopeClient {
                 val args = linkedMapOf<String, Any?>(
                     "method" to method,
                 )
-                options.value("--around-offset")?.let { args["around_offset"] = parseNonNegativeInt(it, "--around-offset") }
+                options.value("--around-offset")?.let { args["around_offset"] = parseOffset(it, "--around-offset") }
                 options.value("--limit")?.let { args["limit"] = parseClampedLimit(it, "--limit", 1, InspectMethod.MAX_LIMIT) }
+                if (options.flag("--all")) args["all"] = true
                 aliasedValue(options, listOf("-p", "--pattern", "--filter"), "pattern")?.let {
                     args["pattern"] = it
                     args["context_lines"] = parseNonNegativeInt(aliasedValue(options, listOf("-C", "--context"), "context") ?: "5", "--context")
@@ -576,7 +632,7 @@ object DexscopeClient {
                     .map(String::trim)
                     .filter(String::isNotEmpty)
                 val packageFilter = aliasedValue(options, listOf("--package", "--package-filter"), "package filter")
-                val offset = options.value("--offset")?.let { parseNonNegativeInt(it, "--offset") } ?: 0
+                val offset = options.value("--offset")?.let { parseOffset(it, "--offset") } ?: 0
                 val limit = options.value("--limit")?.let {
                     parseClampedLimit(it, "--limit", 1, if (kind == "string") SearchAnchors.MAX_LIMIT else FindReferences.MAX_LIMIT)
                 }
@@ -779,6 +835,35 @@ object DexscopeClient {
                         if (options.flag("--table")) this["table"] = true
                     },
                 )
+            }
+            "verify-hook" -> {
+                val options = parseOptions(tokens, setOf("--expect", "--at-index", "--apk", "--apks"))
+                val apkOptions = collectApkOptions(options)
+                val positional = if (apkOptions.isEmpty()) {
+                    requireExactly(options.positionals, 2, "verify-hook requires APK and method")
+                } else {
+                    requireExactly(options.positionals, 1, "verify-hook requires METHOD when --apk is used")
+                }
+                val expectations = options.allValues("--expect")
+                if (expectations.isEmpty()) throw CliError("verify-hook requires at least one --expect")
+                val args = linkedMapOf<String, Any?>(
+                    "method" to canonicalizeMethodSignature(positional.last()),
+                    "expect" to expectations,
+                )
+                options.value("--at-index")?.let { args["at_index"] = parseNonNegativeInt(it, "--at-index") }
+                requestWithApks(
+                    "verify_hook",
+                    if (apkOptions.isEmpty()) listOf(positional[0]) else apkOptions,
+                    args,
+                )
+            }
+            "stack" -> {
+                if (tokens.isEmpty() || tokens.size > 2) throw CliError("stack requires APK and optional FILE|-")
+                val stackText = readStackText(tokens.getOrNull(1) ?: "-")
+                if (stackText.length > MAX_STACK_TEXT_LENGTH) {
+                    throw CliError("stack trace exceeds $MAX_STACK_TEXT_LENGTH characters")
+                }
+                requestWithApk("stack", tokens[0], linkedMapOf("stack_trace" to stackText))
             }
             "verify-class" -> {
                 val options = parseOptions(tokens, setOf("--apk", "--apks"), setOf("--table"))
@@ -1400,7 +1485,7 @@ object DexscopeClient {
         }
 
         val atIndex = options.value("--at-index")?.let { parseNonNegativeInt(it, "--at-index") }
-        val atOffset = options.value("--at-offset")?.let { parseHexCodeUnitOffset(it, "--at-offset") }
+        val atOffset = options.value("--at-offset")?.let { parseOffset(it, "--at-offset") }
         val excludedRaw = options.allValues("--exclude-registers")
             .flatMapIndexed { index, value -> splitCommaValues(value, "--exclude-registers", index) }
         val excluded = excludedRaw.map { parsePhysicalRegister(it, "--exclude-registers") }
@@ -1428,15 +1513,20 @@ object DexscopeClient {
         return bounded
     }
 
-    private fun parseHexCodeUnitOffset(value: String, option: String): Int {
-        val digits = if (value.startsWith("0x", ignoreCase = true)) value.substring(2) else value
-        if (digits.isEmpty() || !digits.all { it in "0123456789abcdefABCDEF" }) {
-            throw CliError("$option must be a hexadecimal code-unit offset")
+    private fun parseOffset(value: String, option: String): Int {
+        val prefixedHex = value.startsWith("0x", ignoreCase = true)
+        val digits = if (prefixedHex) value.substring(2) else value
+        val radix = when {
+            prefixedHex && digits.isNotEmpty() && digits.all { it in "0123456789abcdefABCDEF" } -> 16
+            !prefixedHex && digits.isNotEmpty() && digits.all(Char::isDigit) -> 10
+            !prefixedHex && digits.isNotEmpty() && digits.any { it in "abcdefABCDEF" } &&
+                digits.all { it in "0123456789abcdefABCDEF" } -> 16
+            else -> throw CliError("$option must be a non-negative decimal or hexadecimal offset (use 0x prefix for hex)")
         }
         return try {
-            digits.toInt(16)
+            digits.toInt(radix)
         } catch (_: NumberFormatException) {
-            throw CliError("$option must be a hexadecimal code-unit offset")
+            throw CliError("$option is out of range")
         }
     }
 
@@ -1727,6 +1817,33 @@ object DexscopeClient {
         if (it < 0) throw CliError("$option must be non-negative")
     }
 
+    private fun readStackText(source: String): String {
+        val bytes = try {
+            if (source == "-") {
+                System.`in`.readNBytes(MAX_STACK_TEXT_LENGTH * 4 + 1)
+            } else {
+                val path = Path.of(normalizeInputPath(source, "stack trace"))
+                if (Files.size(path) > MAX_STACK_TEXT_LENGTH * 4L) {
+                    throw CliError("stack trace exceeds $MAX_STACK_TEXT_LENGTH characters")
+                }
+                Files.readAllBytes(path)
+            }
+        } catch (error: IOException) {
+            throw CliError("cannot read stack trace from '$source': ${safeMessage(error)}")
+        } catch (error: RuntimeException) {
+            if (error is CliError) throw error
+            throw CliError("cannot read stack trace from '$source': ${safeMessage(error)}")
+        }
+        if (bytes.size > MAX_STACK_TEXT_LENGTH * 4) {
+            throw CliError("stack trace exceeds $MAX_STACK_TEXT_LENGTH characters")
+        }
+        return bytes.toString(Charsets.UTF_8).also { text ->
+            if (text.length > MAX_STACK_TEXT_LENGTH) {
+                throw CliError("stack trace exceeds $MAX_STACK_TEXT_LENGTH characters")
+            }
+        }
+    }
+
     private fun parsePositiveLong(value: String, option: String): Long = value.toLongOrNull()?.also {
         if (it < 1) throw CliError("$option must be positive")
     } ?: throw CliError("$option must be a positive integer")
@@ -1846,34 +1963,36 @@ Commands:
            [--action ACTION] [--scheme SCHEME] [--query TEXT]
   manifest [--apk APK ...] [--activities|--services|--receivers|--schemes|--package|--xml]
            [--action ACTION] [--scheme SCHEME] [--query TEXT]
-  inspect-method APK METHOD [--around-offset N] [--limit N] [--table]
-                 [--mode register_provider|sound] [--at-index N] [--at-offset HEX]
+  inspect-method APK METHOD [--around-offset OFFSET] [--limit N] [--all] [--out FILE] [--table]
+                 [--mode register_provider|sound] [--at-index N] [--at-offset OFFSET]
                  [--exclude-registers vN,vM] [--simulate-alloc K] [--liveness]
-  inspect-method [--apk APK ...] METHOD [--around-offset N] [--limit N]
+  inspect-method [--apk APK ...] METHOD [--around-offset OFFSET] [--limit N] [--all] [--out FILE]
                  [-p|--pattern TEXT] [-C|--context N] [--filter TEXT]
-                 [--mode register_provider|sound] [--at-index N] [--at-offset HEX]
+                 [--mode register_provider|sound] [--at-index N] [--at-offset OFFSET]
                  [--exclude-registers vN,vM] [--simulate-alloc K] [--liveness]
   diff APK1 APK2 METHOD
+  verify-hook PATCHED_APK METHOD --expect REGEX [--expect REGEX ...] [--at-index N]
+  stack APK [FILE|-]                 (reads stdin when FILE is omitted or '-'; use diff for original vs patched)
   anchors APK (--string TEXT|--method METHOD|--int VALUE|--type CLASS) [--limit N] [--cursor N] [--table]
   anchors [--apk APK ...] (--string TEXT|--method METHOD|--int VALUE|--type CLASS) [--limit N] [--cursor N]
   xref APK TARGET [--direction in|out] [--kind method|field|type|all|string]
-       [--opcode OPCODE[,OPCODE...]] [--package PREFIX] [--offset N] [--limit N]
+       [--opcode OPCODE[,OPCODE...]] [--package PREFIX] [--offset OFFSET] [--limit N]
   xref [--apk APK ...] TARGET [--direction in|out] [--kind method|field|type|all|string]
-       [--opcode OPCODE[,OPCODE...]] [--package PREFIX] [--offset N] [--limit N]
+       [--opcode OPCODE[,OPCODE...]] [--package PREFIX] [--offset OFFSET] [--limit N]
   check-stability TARGET APK [APK ...] [--kind string|type|method|integer]
   dry-run APK [APK ...] [--class CLASS] [--name NAME] [--return TYPE]
            [--param TYPE ...] [--string TEXT ...] [--access FLAG ...]
            [--opcode OPCODE ...] [--call METHOD ...] [--field FIELD ...]
            [--filter KEY=VALUE,... ...] [--fingerprint JSON|FILE] [--limit N] [--table]
   registers APK METHOD [--param INDEX] [--value OVERRIDE]
-           [--mode register_provider|sound] [--at-index N] [--at-offset HEX]
+           [--mode register_provider|sound] [--at-index N] [--at-offset OFFSET]
            [--exclude-registers vN,vM] [--simulate-alloc K] [--liveness]
            (or --apk APK ... METHOD)
   data-class APK CLASS [--table]       (or --apk APK ... CLASS)
   res APK QUERY [QUERY ...] [--table]  (or --apk APK ... QUERY [QUERY ...])
-  jadx APK CLASS [--limit N] [--line-start N] [--around-line N]
+  jadx APK CLASS [--limit N (10..10000)] [--line-start N] [--around-line N]
        [--around-method NAME]
-  jadx [--apk APK ...] CLASS [--limit N] [--line-start N] [--around-line N]
+  jadx [--apk APK ...] CLASS [--limit N (10..10000)] [--line-start N] [--around-line N]
        [--around-method NAME]
   verify-method APK METHOD [--table] (or --apk APK ... METHOD)
   verify-class APK CLASS [--table] (or --apk APK ... CLASS)
@@ -1894,7 +2013,10 @@ up to 10 APKs in one request; results are processed sequentially and grouped
 by APK. Use --table for a one-row-per-APK summary when batching. Compact output
 is the default; --json emits the structured response envelope. The daemon
 retains two parsed APKs by default; use daemon trim to drop them, or set
-DEXSCOPE_MAX_CACHED_APKS (1-4) and DEXSCOPE_MAX_HEAP to tune memory.""",
+DEXSCOPE_MAX_CACHED_APKS (1-4) and DEXSCOPE_MAX_HEAP to tune memory.
+inspect-method --all bypasses paging; --out FILE implies --all and writes the
+listing instead of printing it. Offset options accept decimal or 0x-prefixed
+hexadecimal DEX code-unit offsets.""",
         )
     }
 

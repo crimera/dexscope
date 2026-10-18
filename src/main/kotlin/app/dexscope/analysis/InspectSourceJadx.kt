@@ -24,7 +24,7 @@ class InspectSourceJadx(
     companion object {
         const val DEFAULT_LIMIT = 60
         const val MIN_LIMIT = 10
-        const val MAX_LIMIT = 120
+        const val MAX_LIMIT = 10_000
 
         private const val MAX_DESCRIPTOR_LENGTH = 4096
         private const val MAX_METHOD_NAME_LENGTH = 256

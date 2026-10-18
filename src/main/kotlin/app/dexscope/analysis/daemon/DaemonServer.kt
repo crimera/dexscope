@@ -3,9 +3,11 @@ package app.dexscope.analysis.daemon
 import app.dexscope.analysis.AnalyzeRegisters
 import app.dexscope.analysis.ApkPathResolver
 import app.dexscope.analysis.CheckAnchorStability
+import app.dexscope.analysis.compactNoMatches
 import app.dexscope.analysis.DexAnalysisFailure
 import app.dexscope.analysis.DexRepository
 import app.dexscope.analysis.DiffMethods
+import app.dexscope.analysis.DeobfuscateStackTrace
 import app.dexscope.analysis.DryRunFingerprint
 import app.dexscope.analysis.FindReferences
 import app.dexscope.analysis.InspectClass
@@ -20,6 +22,7 @@ import app.dexscope.analysis.SearchClasses
 import app.dexscope.analysis.SqliteIndexStore
 import app.dexscope.analysis.V3IndexStore
 import app.dexscope.analysis.VerifyBytecode
+import app.dexscope.analysis.VerifyHook
 import app.dexscope.analysis.configuredIndexHomePath
 import app.dexscope.analysis.configuredMaxCachedApks
 import app.dexscope.analysis.parseDiffMethodsRequest
@@ -150,6 +153,8 @@ class DaemonServer(
     private val inspectClass = InspectClass(dexRepository)
     private val inspectManifest = InspectManifest(dexRepository)
     private val inspectMethod = InspectMethod(dexRepository)
+    private val verifyHook = VerifyHook(inspectMethod)
+    private val deobfuscateStackTrace = DeobfuscateStackTrace(dexRepository, inspectMethod)
     private val searchAnchors = SearchAnchors(dexRepository)
     private val findReferences = FindReferences(dexRepository)
     private val checkAnchorStability = CheckAnchorStability(dexRepository)
@@ -838,7 +843,14 @@ class DaemonServer(
             "search_classes" -> dispatchForApks(args, ::dispatchSearchClasses)
             "inspect_class" -> dispatchForApks(args, ::dispatchInspectClass)
             "manifest" -> dispatchForApks(args, ::dispatchManifest)
-            "inspect_method" -> dispatchForApks(args, ::dispatchInspectMethod)
+            "inspect_method" -> dispatchForApks(
+                Arguments(args.asMutableMap().apply {
+                    this["include_instruction_details"] = request.format == WireFormat.JSON
+                }),
+                ::dispatchInspectMethod,
+            )
+            "verify_hook" -> dispatchForApks(args, ::dispatchVerifyHook)
+            "stack" -> dispatchForApks(args, ::dispatchStack)
             "diff_methods" -> dispatchDiffMethods(args)
             "search_anchors" -> dispatchForApks(args, ::dispatchSearchAnchors)
             "find_references" -> dispatchForApks(args, ::dispatchFindReferences)
@@ -1096,7 +1108,8 @@ class DaemonServer(
                 format = OutputFormat.COMPACT,
             ),
         )
-        return DispatchResult(response.toStructuredContent(), response.classes.joinToString("\n"))
+        val compact = compactNoMatches(response.classes.joinToString("\n"), args.boolean("table", false))
+        return DispatchResult(response.toStructuredContent(), compact)
     }
 
     private fun dispatchInspectClass(args: Arguments): DispatchResult {
@@ -1154,11 +1167,37 @@ class DaemonServer(
                 contextLines = args.optionalInt("context_lines")
                     ?: args.optionalInt("context")
                     ?: InspectMethod.DEFAULT_CONTEXT_LINES,
+                all = args.boolean("all", false),
+                includeInstructionDetails = args.boolean("include_instruction_details", true),
             ),
         )
         val compact = (response as? InspectMethod.CompactInspection)?.let(::compactInspectMethod)
             ?: mapper.writeValueAsString(response.toStructuredContent())
         return DispatchResult(response.toStructuredContent(), compact)
+    }
+
+    private fun dispatchVerifyHook(args: Arguments): DispatchResult {
+        val method = splitMethodArguments(args)
+        val result = verifyHook.verify(
+            VerifyHook.Request(
+                apk = requiredApk(args),
+                classDescriptor = method.classDescriptor,
+                methodSignature = method.signature,
+                expectations = args.stringList("expect"),
+                atIndex = args.optionalInt("at_index"),
+            ),
+        )
+        return DispatchResult(result.toStructuredContent(), result.toCompactString())
+    }
+
+    private fun dispatchStack(args: Arguments): DispatchResult {
+        val result = deobfuscateStackTrace.deobfuscate(
+            DeobfuscateStackTrace.Request(
+                apk = requiredApk(args),
+                text = args.requiredString("stack_trace", "text"),
+            ),
+        )
+        return DispatchResult(result.toStructuredContent(), result.output)
     }
 
     private fun dispatchDiffMethods(args: Arguments): DispatchResult {
@@ -1260,9 +1299,9 @@ class DaemonServer(
             },
             "next_cursor" to response.nextCursor,
         )
-        val compact = response.matches.joinToString("\n") { match ->
+        val compact = compactNoMatches(response.matches.joinToString("\n") { match ->
             "${match.classDescriptor}->${match.method} @ 0x${match.codeOffset.toString(16)} ${match.opcode}"
-        }
+        }, args.boolean("table", false))
         return DispatchResult(structured, compact)
     }
 
@@ -1297,9 +1336,9 @@ class DaemonServer(
                 },
                 "next_cursor" to response.nextCursor,
             )
-            val compact = response.matches.joinToString("\n") { match ->
+            val compact = compactNoMatches(response.matches.joinToString("\n") { match ->
                 "${match.classDescriptor}->${match.method} @ 0x${match.codeOffset.toString(16)} ${match.opcode}"
-            }
+            }, args.boolean("table", false))
             return DispatchResult(structured, compact)
         }
         val response = findReferences.find(
@@ -1315,7 +1354,11 @@ class DaemonServer(
                 format = OutputFormat.COMPACT,
             ),
         )
-        return DispatchResult(response.toStructuredContent(), response.references.joinToString("\n") { it.toCompact() })
+        val compact = compactNoMatches(
+            response.references.joinToString("\n") { it.toCompact() },
+            args.boolean("table", false),
+        )
+        return DispatchResult(response.toStructuredContent(), compact)
     }
 
     private fun dispatchCheckAnchorStability(args: Arguments): DispatchResult {
@@ -2537,6 +2580,8 @@ class DaemonServer(
         "search_classes" -> "search_classes"
         "inspect_class" -> "inspect_class"
         "inspect_method" -> "inspect_method"
+        "verify_hook" -> "verify_hook"
+        "stack" -> "stack"
         "diff", "diff_methods" -> "diff_methods"
         "search_anchors", "anchors" -> "search_anchors"
         "find_references", "xref" -> "find_references"

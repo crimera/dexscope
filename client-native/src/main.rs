@@ -12,6 +12,7 @@ const VERSION: &str = "0.1.0";
 const DEFAULT_FALLBACK_SOCKET: &str = "/tmp/dexscope.sock";
 const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 120;
 const DEFAULT_STARTUP_TIMEOUT_SECS: u64 = 25;
+const MAX_STACK_TEXT_CHARS: usize = 16 * 1024;
 
 fn print_usage() {
     println!(
@@ -28,29 +29,31 @@ Commands:
            [--action ACTION] [--scheme SCHEME] [--query TEXT]
   manifest [--apk APK ...] [--activities|--services|--receivers|--schemes|--package|--xml]
            [--action ACTION] [--scheme SCHEME] [--query TEXT]
-  inspect-method APK METHOD [--around-offset N] [--limit N] [--table]
-  inspect-method [--apk APK ...] METHOD [--around-offset N] [--limit N]
+  inspect-method APK METHOD [--around-offset OFFSET] [--limit N] [--all] [--out FILE] [--table]
+  inspect-method [--apk APK ...] METHOD [--around-offset OFFSET] [--limit N] [--all] [--out FILE]
                  [-p|--pattern TEXT] [-C|--context N] [--filter TEXT]
   inspect-method APK METHOD --mode register_provider|sound [--at-index N]
-                 [--at-offset HEX] [--exclude-registers vN,vM] [--simulate-alloc K] [--liveness]
-  diff APK1 APK2 METHOD
+                 [--at-offset OFFSET] [--exclude-registers vN,vM] [--simulate-alloc K] [--liveness]
+  diff APK1 APK2 METHOD              (compare original vs patched methods)
   anchors APK (--string TEXT|--method METHOD|--int VALUE|--type CLASS) [--limit N] [--cursor N] [--table]
   anchors [--apk APK ...] (--string TEXT|--method METHOD|--int VALUE|--type CLASS) [--limit N] [--cursor N]
   xref APK TARGET [--direction in|out] [--kind method|field|type|all|string]
-       [--opcode OPCODE[,OPCODE...]] [--package PREFIX] [--offset N] [--limit N]
+       [--opcode OPCODE[,OPCODE...]] [--package PREFIX] [--offset OFFSET] [--limit N]
   xref [--apk APK ...] TARGET [--direction in|out] [--kind method|field|type|all|string]
-       [--opcode OPCODE[,OPCODE...]] [--package PREFIX] [--offset N] [--limit N]
+       [--opcode OPCODE[,OPCODE...]] [--package PREFIX] [--offset OFFSET] [--limit N]
   check-stability TARGET APK [APK ...] [--kind string|type|method|integer]
   dry-run APK [APK ...] [--class CLASS] [--name NAME] [--return TYPE]
            [--param TYPE ...] [--string TEXT ...] [--access FLAG ...]
            [--opcode OPCODE ...] [--call METHOD ...] [--field FIELD ...]
            [--filter KEY=VALUE,... ...] [--fingerprint JSON|FILE] [--limit N] [--table]
   registers APK METHOD [--param INDEX] [--value OVERRIDE]
-           [--mode register_provider|sound] [--at-index N] [--at-offset HEX]
+           [--mode register_provider|sound] [--at-index N] [--at-offset OFFSET]
            [--exclude-registers vN,vM] [--simulate-alloc K] [--liveness]
   data-class APK CLASS [--table]
   res APK QUERY [QUERY ...] [--table]
-  jadx APK CLASS [--limit N] [--line-start N] [--around-line N] [--around-method METHOD] [--table]
+  jadx APK CLASS [--limit N (10..10000)] [--line-start N] [--around-line N] [--around-method METHOD] [--table]
+  verify-hook PATCHED_APK METHOD --expect REGEX [--expect REGEX ...] [--at-index N]
+  stack APK [FILE|-]                 (reads stdin when FILE is omitted or '-'; companion to diff)
   verify-method APK METHOD [--table]
   verify-class APK CLASS [--table]
   verify-diff APK1 APK2 [--table]
@@ -58,7 +61,11 @@ Commands:
   index stats|list|verify|gc|prewarm
   daemon status|start|stop|restart|trim|logs [--tail N]
   ping
-  server [--socket PATH] [--idle-timeout MINUTES] [--persistent]"#
+  server [--socket PATH] [--idle-timeout MINUTES] [--persistent]
+
+inspect-method --all bypasses paging; --out FILE implies --all and writes the
+listing instead of printing it. Offset options accept decimal or 0x-prefixed
+hexadecimal DEX code-unit offsets."#
     );
 }
 
@@ -258,6 +265,11 @@ fn parse_options(
             i += 1;
             continue;
         }
+        if token == "-" {
+            positionals.push(token.clone());
+            i += 1;
+            continue;
+        }
         if !token.starts_with('-') {
             positionals.push(token.clone());
             i += 1;
@@ -352,13 +364,27 @@ fn parse_non_negative_int(val: &str, option: &str) -> Result<i64, String> {
     }
 }
 
-fn parse_hex_code_unit_offset(val: &str, option: &str) -> Result<i64, String> {
-    let digits = val.strip_prefix("0x").or_else(|| val.strip_prefix("0X")).unwrap_or(val);
-    if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Err(format!("{} must be a hexadecimal code-unit offset", option));
-    }
-    i64::from_str_radix(digits, 16)
-        .map_err(|_| format!("{} must be a hexadecimal code-unit offset", option))
+fn parse_offset(val: &str, option: &str) -> Result<i64, String> {
+    let prefixed_hex = val.starts_with("0x") || val.starts_with("0X");
+    let digits = if prefixed_hex { &val[2..] } else { val };
+    let radix = if prefixed_hex {
+        if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(format!("{} must be a non-negative decimal or hexadecimal offset (use 0x prefix for hex)", option));
+        }
+        16
+    } else if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
+        10
+    } else if !digits.is_empty()
+        && digits.chars().any(|c| c.is_ascii_alphabetic())
+        && digits.chars().all(|c| c.is_ascii_hexdigit())
+    {
+        // Preserve the historical bare-hex spelling for values such as 002e.
+        16
+    } else {
+        return Err(format!("{} must be a non-negative decimal or hexadecimal offset (use 0x prefix for hex)", option));
+    };
+    i64::from_str_radix(digits, radix)
+        .map_err(|_| format!("{} is out of range", option))
 }
 
 fn parse_physical_register(val: &str, option: &str) -> Result<i64, String> {
@@ -392,7 +418,7 @@ fn build_register_analysis_args(
         None => None,
     };
     let at_offset = match opts.value("--at-offset") {
-        Some(v) => Some(parse_hex_code_unit_offset(v, "--at-offset")?),
+        Some(v) => Some(parse_offset(v, "--at-offset")?),
         None => None,
     };
     let mut excluded_raw = Vec::new();
@@ -840,7 +866,22 @@ fn main() {
         return;
     }
 
-    let req_res = build_request(&command, tokens, json_output);
+    let (mut request_tokens, output_file) = if command == "inspect-method" {
+        match extract_output_file(tokens) {
+            Ok(result) => result,
+            Err(error) => {
+                eprintln!("dexscope: {}", error);
+                exit(2);
+            }
+        }
+    } else {
+        (tokens.to_vec(), None)
+    };
+    if output_file.is_some() && !request_tokens.iter().any(|token| token == "--all") {
+        request_tokens.push("--all".to_string());
+    }
+
+    let req_res = build_request(&command, &request_tokens, json_output);
     let req = match req_res {
         Ok(r) => r,
         Err(e) => {
@@ -849,7 +890,7 @@ fn main() {
         }
     };
 
-    let timeout_secs = if command == "index" && tokens.first().map(|s| s.as_str()) == Some("prewarm") {
+    let timeout_secs = if command == "index" && request_tokens.first().map(|s| s.as_str()) == Some("prewarm") {
         600
     } else {
         env::var("DEXSCOPE_REQUEST_TIMEOUT")
@@ -861,11 +902,22 @@ fn main() {
     match execute_request(req, Duration::from_secs(timeout_secs)) {
         Ok(resp) => {
             if resp.ok {
-                print!("{}", resp.body);
-                if !resp.body.ends_with('\n') {
-                    println!();
+                if let Some(path) = output_file.as_ref() {
+                    if let Err(error) = fs::write(path, resp.body.as_bytes()) {
+                        eprintln!("dexscope: cannot write inspect-method output to {}: {}", path.display(), error);
+                        exit(1);
+                    }
+                    eprintln!("dexscope: wrote full inspect-method listing to {}", path.display());
+                } else {
+                    print!("{}", resp.body);
+                    if !resp.body.ends_with('\n') {
+                        println!();
+                    }
                 }
                 if matches!(command.as_str(), "verify-method" | "verify-class" | "verify-diff") && is_verification_failed(&resp.body, json_output) {
+                    exit(1);
+                }
+                if command == "verify-hook" && is_hook_failed(&resp.body, json_output) {
                     exit(1);
                 }
                 exit(0);
@@ -883,6 +935,89 @@ fn main() {
             exit(1);
         }
     }
+}
+
+fn extract_output_file(tokens: &[String]) -> Result<(Vec<String>, Option<PathBuf>), String> {
+    let mut remaining = Vec::new();
+    let mut output = None;
+    let mut index = 0;
+    while index < tokens.len() {
+        let token = &tokens[index];
+        if token == "--out" || token.starts_with("--out=") {
+            if output.is_some() {
+                return Err("option '--out' may only be provided once".to_string());
+            }
+            let value = if token == "--out" {
+                index += 1;
+                tokens.get(index).ok_or_else(|| "option '--out' requires a value".to_string())?
+            } else {
+                token.split_once('=').map(|(_, value)| value).unwrap_or("")
+            };
+            output = Some(normalize_output_path(value)?);
+        } else {
+            remaining.push(token.clone());
+        }
+        index += 1;
+    }
+    Ok((remaining, output))
+}
+
+fn normalize_output_path(value: &str) -> Result<PathBuf, String> {
+    if value.trim().is_empty() || value.trim() == "." || value.trim() == ".." {
+        return Err("output path must be a non-empty path other than '.' or '..'".to_string());
+    }
+    let path = Path::new(value);
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        env::current_dir()
+            .map_err(|error| format!("cannot determine working directory: {}", error))?
+            .join(path)
+    };
+    normalize_components(&absolute).map(PathBuf::from)
+}
+
+fn is_hook_failed(body: &str, json: bool) -> bool {
+    if json {
+        return serde_json::from_str::<serde_json::Value>(body)
+            .ok()
+            .and_then(|root| root.get("result").cloned())
+            .map(|result| match result {
+                serde_json::Value::Array(items) => items.iter().any(|item| {
+                    item.get("result").and_then(|nested| nested.get("passed")).and_then(|passed| passed.as_bool()) == Some(false)
+                }),
+                _ => result.get("passed").and_then(|passed| passed.as_bool()) == Some(false),
+            })
+            .unwrap_or(false);
+    }
+    body.lines().any(|line| line.starts_with("FAIL ") || line.contains("\tFAIL\t"))
+}
+
+fn read_stack_text(source: Option<&str>) -> Result<String, String> {
+    let maximum_bytes = (MAX_STACK_TEXT_CHARS * 4 + 1) as u64;
+    let mut text = String::new();
+    match source {
+        None | Some("-") => {
+            std::io::stdin()
+                .take(maximum_bytes)
+                .read_to_string(&mut text)
+                .map_err(|error| format!("cannot read stack trace from stdin: {}", error))?;
+        }
+        Some(path) => {
+            let normalized = normalize_apk_path(path)?;
+            let metadata = fs::metadata(&normalized)
+                .map_err(|error| format!("cannot read stack trace from '{}': {}", path, error))?;
+            if metadata.len() > maximum_bytes {
+                return Err(format!("stack trace exceeds {} characters", MAX_STACK_TEXT_CHARS));
+            }
+            text = fs::read_to_string(&normalized)
+                .map_err(|error| format!("cannot read stack trace from '{}': {}", path, error))?;
+        }
+    }
+    if text.chars().count() > MAX_STACK_TEXT_CHARS || text.len() > maximum_bytes as usize - 1 {
+        return Err(format!("stack trace exceeds {} characters", MAX_STACK_TEXT_CHARS));
+    }
+    Ok(text)
 }
 
 fn is_verification_failed(body: &str, json: bool) -> bool {
@@ -998,21 +1133,22 @@ fn build_request(command: &str, tokens: &[String], json: bool) -> Result<serde_j
             let opts = parse_options(
                 tokens,
                 &["--around-offset", "--limit", "-p", "--pattern", "--filter", "-C", "--context", "--mode", "--at-index", "--at-offset", "--exclude-registers", "--simulate-alloc", "--apk", "--apks"],
-                &["--table", "--liveness"],
+                &["--table", "--liveness", "--all"],
             )?;
             let (apks, pos) = resolve_apks(&opts, 2)?;
             let method_str = pos.last().ok_or_else(|| "inspect-method requires method".to_string())?;
             let method = canonicalize_method_signature(method_str);
             if has_analysis_options(&opts) {
+                if opts.flag("--all") {
+                    return Err("--all cannot be combined with register analysis options".to_string());
+                }
                 let args = build_register_analysis_args(&opts, &method)?;
                 return Ok(make_request("analyze_registers", apks, args, json));
             }
             let mut args = serde_json::Map::new();
             args.insert("method".to_string(), serde_json::json!(method));
             if let Some(o) = opts.value("--around-offset") {
-                if let Ok(offset_num) = o.parse::<i64>() {
-                    args.insert("around_offset".to_string(), serde_json::json!(offset_num));
-                }
+                args.insert("around_offset".to_string(), serde_json::json!(parse_offset(o, "--around-offset")?));
             }
             if let Some(l) = opts.value("--limit") {
                 if let Ok(limit_num) = l.parse::<i64>() {
@@ -1024,6 +1160,9 @@ fn build_request(command: &str, tokens: &[String], json: bool) -> Result<serde_j
                 args.insert("pattern".to_string(), serde_json::json!(p));
                 let ctx = opts.value("-C").or_else(|| opts.value("--context")).and_then(|v| v.parse::<i64>().ok()).unwrap_or(5);
                 args.insert("context_lines".to_string(), serde_json::json!(ctx));
+            }
+            if opts.flag("--all") {
+                args.insert("all".to_string(), serde_json::json!(true));
             }
             if opts.flag("--table") {
                 args.insert("table".to_string(), serde_json::json!(true));
@@ -1113,9 +1252,7 @@ fn build_request(command: &str, tokens: &[String], json: bool) -> Result<serde_j
                 args.insert("opcode_filter".to_string(), serde_json::json!(opcodes));
             }
             if let Some(o) = opts.value("--offset") {
-                if let Ok(offset_num) = o.parse::<i64>() {
-                    args.insert("offset".to_string(), serde_json::json!(offset_num));
-                }
+                args.insert("offset".to_string(), serde_json::json!(parse_offset(o, "--offset")?));
             }
             if let Some(l) = opts.value("--limit") {
                 if let Ok(limit_num) = l.parse::<i64>() {
@@ -1287,6 +1424,39 @@ fn build_request(command: &str, tokens: &[String], json: bool) -> Result<serde_j
             }
             Ok(make_request("verify_method", apks, args, json))
         }
+        "verify-hook" => {
+            let opts = parse_options(
+                tokens,
+                &["--expect", "--at-index", "--apk", "--apks"],
+                &[],
+            )?;
+            let (apks, pos) = resolve_apks(&opts, 2)?;
+            if pos.len() != 1 {
+                return Err("verify-hook requires APK and method".to_string());
+            }
+            let expectations = opts.all_values("--expect");
+            if expectations.is_empty() {
+                return Err("verify-hook requires at least one --expect".to_string());
+            }
+            let mut args = serde_json::Map::new();
+            args.insert("method".to_string(), serde_json::json!(canonicalize_method_signature(&pos[0])));
+            args.insert("expect".to_string(), serde_json::json!(expectations));
+            if let Some(index) = opts.value("--at-index") {
+                args.insert("at_index".to_string(), serde_json::json!(parse_non_negative_int(index, "--at-index")?));
+            }
+            Ok(make_request("verify_hook", apks, args, json))
+        }
+        "stack" => {
+            let opts = parse_options(tokens, &["--apk", "--apks"], &[])?;
+            let (apks, inputs) = resolve_apks(&opts, 1)?;
+            if inputs.len() > 1 {
+                return Err("stack accepts only one optional FILE|- argument".to_string());
+            }
+            let text = read_stack_text(inputs.first().map(String::as_str))?;
+            let mut args = serde_json::Map::new();
+            args.insert("stack_trace".to_string(), serde_json::json!(text));
+            Ok(make_request("stack", apks, args, json))
+        }
         "verify-class" => {
             let opts = parse_options(tokens, &["--apk", "--apks"], &["--table"])?;
             let (apks, pos) = resolve_apks(&opts, 2)?;
@@ -1367,5 +1537,77 @@ fn build_request(command: &str, tokens: &[String], json: bool) -> Result<serde_j
             }
         }
         other => Err(format!("unsupported command '{}'", other)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offsets_accept_decimal_prefixed_hex_and_legacy_bare_hex() {
+        assert_eq!(parse_offset("133", "--offset").unwrap(), 133);
+        assert_eq!(parse_offset("0x85", "--around-offset").unwrap(), 133);
+        assert_eq!(parse_offset("002e", "--at-offset").unwrap(), 46);
+        assert!(parse_offset("garbage", "--offset").is_err());
+
+        let request = build_request(
+            "inspect-method",
+            &[
+                "/tmp/sample.apk".to_string(),
+                "Lexample/Target;->run()V".to_string(),
+                "--around-offset".to_string(),
+                "garbage".to_string(),
+            ],
+            false,
+        );
+        assert!(request.unwrap_err().contains("decimal or hexadecimal offset"));
+    }
+
+    #[test]
+    fn inspection_all_and_verify_hook_build_expected_wire_requests() {
+        let inspection = build_request(
+            "inspect-method",
+            &[
+                "/tmp/sample.apk".to_string(),
+                "Lexample/Target;->run()V".to_string(),
+                "--all".to_string(),
+            ],
+            false,
+        )
+        .unwrap();
+        assert_eq!(inspection["args"]["all"], true);
+
+        let hook = build_request(
+            "verify-hook",
+            &[
+                "/tmp/sample.apk".to_string(),
+                "Lexample/Target;->run()V".to_string(),
+                "--expect".to_string(),
+                "invoke-static".to_string(),
+                "--expect".to_string(),
+                "return-void".to_string(),
+                "--at-index".to_string(),
+                "3".to_string(),
+            ],
+            true,
+        )
+        .unwrap();
+        assert_eq!(hook["cmd"], "verify_hook");
+        assert_eq!(hook["args"]["expect"], serde_json::json!(["invoke-static", "return-void"]));
+        assert_eq!(hook["args"]["at_index"], 3);
+    }
+
+    #[test]
+    fn out_file_is_removed_from_inspection_arguments_and_normalized() {
+        let (remaining, output) = extract_output_file(&[
+            "sample.apk".to_string(),
+            "Lexample/Target;->run()V".to_string(),
+            "--out".to_string(),
+            "listing.txt".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(remaining, vec!["sample.apk", "Lexample/Target;->run()V"]);
+        assert!(output.unwrap().is_absolute());
     }
 }

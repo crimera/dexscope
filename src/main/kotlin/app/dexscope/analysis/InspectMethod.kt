@@ -76,6 +76,8 @@ class InspectMethod(private val dexRepository: DexRepository) {
         val format: OutputFormat = OutputFormat.COMPACT,
         val pattern: String? = null,
         val contextLines: Int = DEFAULT_CONTEXT_LINES,
+        val all: Boolean = false,
+        val includeInstructionDetails: Boolean = true,
     )
 
     data class Inspection(
@@ -96,6 +98,7 @@ class InspectMethod(private val dexRepository: DexRepository) {
     data class CompactInspection(
         val method: CompactMethodInfo,
         val instructions: List<String>,
+        val instructionDetails: List<InstructionInfo>,
         val focus: CompactFocus?,
         val nextCursor: String?,
     ) : InspectionResult {
@@ -103,6 +106,7 @@ class InspectMethod(private val dexRepository: DexRepository) {
             "format" to OutputFormat.COMPACT.wireName,
             "method" to method.toMap(),
             "instructions" to instructions,
+            "instruction_details" to instructionDetails.map { it.toMap() },
         ).also { result ->
             focus?.let { result["focus"] = it.toMap() }
             nextCursor?.let { result["next_cursor"] = it }
@@ -266,12 +270,6 @@ class InspectMethod(private val dexRepository: DexRepository) {
     fun inspect(request: Request): InspectionResult {
         val patternRegex = validateRequest(request)
 
-        val limit = request.limit?.coerceAtMost(MAX_LIMIT) ?: if (request.aroundOffset != null) {
-            DEFAULT_FOCUSED_LIMIT
-        } else {
-            DEFAULT_LIMIT
-        }
-
         val loadedApk = dexRepository.load(request.apk)
         val classMatches = loadedApk.findClasses(request.classDescriptor)
         val classDef = when {
@@ -310,6 +308,15 @@ class InspectMethod(private val dexRepository: DexRepository) {
             method = method,
             implementation = concreteImplementation,
         )
+        val limit = if (request.all) {
+            Int.MAX_VALUE
+        } else {
+            request.limit?.coerceAtMost(MAX_LIMIT) ?: if (request.aroundOffset != null) {
+                DEFAULT_FOCUSED_LIMIT
+            } else {
+                DEFAULT_LIMIT
+            }
+        }
         val branchLabels = buildBranchLabels(classDef, method, locatedInstructions)
 
         val formatter = DisassemblyFormatter(
@@ -318,6 +325,7 @@ class InspectMethod(private val dexRepository: DexRepository) {
             registerLayout = registerLayout,
             instructionOffsets = locatedInstructions.mapTo(HashSet(locatedInstructions.size)) { it.codeOffset },
             branchLabels = branchLabels,
+            fullPayload = request.all,
         )
 
         val focusIndex = request.aroundOffset?.let { offset ->
@@ -403,6 +411,15 @@ class InspectMethod(private val dexRepository: DexRepository) {
                 formatter = formatter,
                 focusIndex = focusIndex,
             ),
+            instructionDetails = if (request.includeInstructionDetails) {
+                selection.slices.flatMap { slice ->
+                    (slice.first until slice.last).map { index ->
+                        renderInstruction(classDef, method, locatedInstructions[index], branchLabels)
+                    }
+                }
+            } else {
+                emptyList()
+            },
             focus = compactFocus,
             nextCursor = selection.nextCursor,
         )
@@ -859,6 +876,7 @@ class InspectMethod(private val dexRepository: DexRepository) {
         private val registerLayout: RegisterLayout,
         private val instructionOffsets: Set<Int>,
         private val branchLabels: BranchLabels,
+        private val fullPayload: Boolean,
     ) {
         private val firstParameterRegister =
             registerLayout.registerCount - registerLayout.parameterRegisterCount
@@ -1074,7 +1092,8 @@ class InspectMethod(private val dexRepository: DexRepository) {
                         baseOffset,
                         "Packed-switch payload has no uniquely resolved packed-switch branch.",
                     )
-                val rendered = elements.take(MAX_PAYLOAD_ELEMENTS).joinToString(", ") { element ->
+                val renderedElements = if (fullPayload) elements else elements.take(MAX_PAYLOAD_ELEMENTS)
+                val rendered = renderedElements.joinToString(", ") { element ->
                     val target = checkedPayloadTarget(switchBase, element.offset)
                     val label = branchLabels.labelFor(target) ?: throw inspectionFailure(
                         classDef,
@@ -1084,7 +1103,7 @@ class InspectMethod(private val dexRepository: DexRepository) {
                     )
                     "${element.key} -> $label"
                 }
-                val suffix = if (elements.size > MAX_PAYLOAD_ELEMENTS) {
+                val suffix = if (!fullPayload && elements.size > MAX_PAYLOAD_ELEMENTS) {
                     ", ... (${elements.size - MAX_PAYLOAD_ELEMENTS} more)"
                 } else {
                     ""
@@ -1101,7 +1120,8 @@ class InspectMethod(private val dexRepository: DexRepository) {
                         baseOffset,
                         "Sparse-switch payload has no uniquely resolved sparse-switch branch.",
                     )
-                val rendered = elements.take(MAX_PAYLOAD_ELEMENTS).joinToString(", ") { element ->
+                val renderedElements = if (fullPayload) elements else elements.take(MAX_PAYLOAD_ELEMENTS)
+                val rendered = renderedElements.joinToString(", ") { element ->
                     val target = checkedPayloadTarget(switchBase, element.offset)
                     val label = branchLabels.labelFor(target) ?: throw inspectionFailure(
                         classDef,
@@ -1111,7 +1131,7 @@ class InspectMethod(private val dexRepository: DexRepository) {
                     )
                     "0x${element.key.toLong().and(0xffffffffL).toString(16)} -> $label"
                 }
-                val suffix = if (elements.size > MAX_PAYLOAD_ELEMENTS) {
+                val suffix = if (!fullPayload && elements.size > MAX_PAYLOAD_ELEMENTS) {
                     ", ... (${elements.size - MAX_PAYLOAD_ELEMENTS} more)"
                 } else {
                     ""
@@ -1524,7 +1544,12 @@ class InspectMethod(private val dexRepository: DexRepository) {
         }
     }
 
-    private fun renderInstruction(classDef: ClassDef, method: Method, located: LocatedInstruction): InstructionInfo {
+    private fun renderInstruction(
+        classDef: ClassDef,
+        method: Method,
+        located: LocatedInstruction,
+        branchLabels: BranchLabels,
+    ): InstructionInfo {
         val instruction = located.instruction
         val operands = linkedMapOf<String, Any?>()
         located.registers.registers?.let { operands["registers"] = it }
@@ -1559,7 +1584,7 @@ class InspectMethod(private val dexRepository: DexRepository) {
             (instruction as? VtableIndexInstruction)?.let { operands["vtable_index"] = it.vtableIndex }
             (instruction as? VerificationErrorInstruction)?.let { operands["verification_error"] = it.verificationError }
 
-            payloadOperands(instruction, operands)
+            payloadOperands(instruction, located.codeOffset, branchLabels, operands)
         } catch (failure: DexAnalysisFailure) {
             throw failure
         } catch (error: ArithmeticException) {
@@ -1641,7 +1666,12 @@ class InspectMethod(private val dexRepository: DexRepository) {
         return result
     }
 
-    private fun payloadOperands(instruction: Instruction, operands: MutableMap<String, Any?>) {
+    private fun payloadOperands(
+        instruction: Instruction,
+        payloadOffset: Int,
+        branchLabels: BranchLabels,
+        operands: MutableMap<String, Any?>,
+    ) {
         when (instruction) {
             is ArrayPayload -> {
                 val elements = instruction.arrayElements
@@ -1656,32 +1686,52 @@ class InspectMethod(private val dexRepository: DexRepository) {
             }
             is PackedSwitchPayload -> {
                 val elements = instruction.switchElements
+                val switchBase = branchLabels.switchBaseByPayload[payloadOffset]
+                    ?: throw IllegalStateException("Packed-switch payload at $payloadOffset has no switch instruction")
+                val labels = elements.associate { element ->
+                    val target = Math.addExact(switchBase, element.offset)
+                    element.key.toString() to (branchLabels.labelFor(target)
+                        ?: throw IllegalStateException("Packed-switch target $target has no label"))
+                }
                 val payload = linkedMapOf<String, Any?>(
                     "kind" to "packed_switch",
                     "element_count" to elements.size,
-                    "elements" to elements.take(MAX_PAYLOAD_ELEMENTS).map { element ->
+                    "elements" to elements.map { element ->
+                        val target = Math.addExact(switchBase, element.offset)
                         linkedMapOf<String, Any?>(
                             "key" to element.key,
                             "offset" to element.offset,
+                            "code_offset" to target,
+                            "label" to labels.getValue(element.key.toString()),
                         )
                     },
+                    "key_to_label" to labels,
                 )
-                if (elements.size > MAX_PAYLOAD_ELEMENTS) payload["truncated"] = true
                 operands["payload"] = payload
             }
             is SparseSwitchPayload -> {
                 val elements = instruction.switchElements
+                val switchBase = branchLabels.switchBaseByPayload[payloadOffset]
+                    ?: throw IllegalStateException("Sparse-switch payload at $payloadOffset has no switch instruction")
+                val labels = elements.associate { element ->
+                    val target = Math.addExact(switchBase, element.offset)
+                    element.key.toString() to (branchLabels.labelFor(target)
+                        ?: throw IllegalStateException("Sparse-switch target $target has no label"))
+                }
                 val payload = linkedMapOf<String, Any?>(
                     "kind" to "sparse_switch",
                     "element_count" to elements.size,
-                    "elements" to elements.take(MAX_PAYLOAD_ELEMENTS).map { element ->
+                    "elements" to elements.map { element ->
+                        val target = Math.addExact(switchBase, element.offset)
                         linkedMapOf<String, Any?>(
                             "key" to element.key,
                             "offset" to element.offset,
+                            "code_offset" to target,
+                            "label" to labels.getValue(element.key.toString()),
                         )
                     },
+                    "key_to_label" to labels,
                 )
-                if (elements.size > MAX_PAYLOAD_ELEMENTS) payload["truncated"] = true
                 operands["payload"] = payload
             }
             is PayloadInstruction -> throw IllegalStateException("Unsupported payload instruction ${instruction.opcode.name}")
