@@ -1,0 +1,197 @@
+{"name": "sound_default_range_invoke", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lfcg;", "method": "ax(ILjava/lang/Throwable;)V"}}}
+{"name": "sound_packed_switch", "request": {"cmd": "analyze_registers", "apk": "${YT}", "args": {"class": "Lj$/util/stream/a3;", "method": "n()Z"}}}
+{"name": "sound_sparse_switch", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lpzo;", "method": "e(Lcom/google/android/gms/common/api/Status;)Z"}}}
+{"name": "sound_try_catch", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lcge;", "method": "g(Ljava/lang/String;)V"}}}
+{"name": "sound_wide_params_static", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lbhn;", "method": "E(DDD)D"}}}
+{"name": "sound_goto_loop", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lecp;", "method": "l()V"}}}
+{"name": "sound_array_payload", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Ldqc;", "method": "<clinit>()V"}}}
+{"name": "sound_many_registers_27", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lhge;", "method": "<init>(Lbmfg;Lamws;Lbmfg;Lbmfg;Lbmfg;Lbmfg;Lbmfg;Lbmfg;Lbmfg;Lbmfg;Lbmfg;Laavf;Lafjz;)V"}}}
+{"name": "sound_wide_many_params", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lcwi;", "method": "<init>(Lcwc;JJJJJLjava/util/List;JLayf;Layf;JJ)V"}}}
+{"name": "sound_at_index_exclude", "request": {"cmd": "analyze-registers", "apk": "${YT}", "args": {"class": "Laowa;", "method": "a(Laygi;)I", "at_index": 10, "exclude_registers": ["v0", "v1"]}}}
+{"name": "sound_explicit_mode_uppercase", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lfcg;", "method": "ax(ILjava/lang/Throwable;)V", "mode": "SOUND"}}}
+{"name": "sound_liveness_flag", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lfcg;", "method": "ax(ILjava/lang/Throwable;)V", "liveness": true}}}
+{"name": "sound_liveness_not_boolean", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lfcg;", "method": "ax(ILjava/lang/Throwable;)V", "liveness": "yes"}}}
+{"name": "sound_exclude_raw_vn", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lajcx;", "method": "a(Lajcx;JJ)Lajcx;", "exclude_registers_raw": ["v1", "v2"]}}}
+{"name": "sound_exclude_comma_string", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lajcx;", "method": "a(Lajcx;JJ)Lajcx;", "exclude_registers": ["v1,v2", "3"]}}}
+{"name": "sound_exclude_ints", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lajcx;", "method": "a(Lajcx;JJ)Lajcx;", "exclude_registers": [1, 2, 2]}}}
+{"name": "sound_exclude_both_equal", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lajcx;", "method": "a(Lajcx;JJ)Lajcx;", "exclude_registers": ["v1", 2], "exclude_registers_raw": ["v1", "v2"]}}}
+{"name": "sound_exclude_both_conflict", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lajcx;", "method": "a(Lajcx;JJ)Lajcx;", "exclude_registers": ["v1"], "exclude_registers_raw": ["v2"]}}}
+{"name": "sound_exclude_raw_bare_rejected", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lajcx;", "method": "a(Lajcx;JJ)Lajcx;", "exclude_registers_raw": ["1"]}}}
+{"name": "sound_exclude_bad_token", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lajcx;", "method": "a(Lajcx;JJ)Lajcx;", "exclude_registers": ["v1", "x2"]}}}
+{"name": "sound_exclude_bad_token_in_comma_list", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lajcx;", "method": "a(Lajcx;JJ)Lajcx;", "exclude_registers": ["v1,q"]}}}
+{"name": "sound_exclude_out_of_range", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lajcx;", "method": "a(Lajcx;JJ)Lajcx;", "exclude_registers": ["v99999999999"]}}}
+{"name": "sound_exclude_over_int", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lajcx;", "method": "a(Lajcx;JJ)Lajcx;", "exclude_registers": ["v2147483648"]}}}
+{"name": "sound_exclude_negative_number", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lajcx;", "method": "a(Lajcx;JJ)Lajcx;", "exclude_registers": [-1]}}}
+{"name": "sound_exclude_float", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lajcx;", "method": "a(Lajcx;JJ)Lajcx;", "exclude_registers": [1.5]}}}
+{"name": "sound_exclude_bool_element", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lajcx;", "method": "a(Lajcx;JJ)Lajcx;", "exclude_registers": [true]}}}
+{"name": "sound_exclude_not_array", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lajcx;", "method": "a(Lajcx;JJ)Lajcx;", "exclude_registers": "v1"}}}
+{"name": "sound_exclude_empty_list_null_value", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lajcx;", "method": "a(Lajcx;JJ)Lajcx;", "exclude_registers": null}}}
+{"name": "sound_exclude_empty_token", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lajcx;", "method": "a(Lajcx;JJ)Lajcx;", "exclude_registers": ["v1,"]}}}
+{"name": "sound_exclude_whitespace", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lajcx;", "method": "a(Lajcx;JJ)Lajcx;", "exclude_registers": [" v1 , 2 "]}}}
+{"name": "sound_instance_wide_ytm", "request": {"cmd": "registers", "apk": "${YTM}", "args": {"class": "Lcps;", "method": "l(J)J"}}}
+{"name": "sound_ytm_switch", "request": {"cmd": "registers", "apk": "${YTM}", "args": {"class": "Lutz;", "method": "isInRange(I)Z"}}}
+{"name": "sound_monitor", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lcos;", "method": "b()V"}}}
+{"name": "sound_checkindex_switch_throw", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lj$/util/Objects;", "method": "checkIndex(II)I"}}}
+{"name": "sound_add_long_2addr", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lj$/util/stream/g;", "method": "applyAsLong(JJ)J"}}}
+{"name": "sound_goto_wide_movefrom", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Laasz;", "method": "c(Ljava/lang/String;JJZIZLandroid/os/Bundle;Lbnnh;)V"}}}
+{"name": "sound_no_params_static", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lcgv;", "method": "M()Landroid/os/Handler;"}}}
+{"name": "provider_default", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lfcg;", "method": "ax(ILjava/lang/Throwable;)V", "mode": "register_provider"}}}
+{"name": "provider_at_index_success", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lpuw;", "method": "c()J", "mode": "register_provider", "at_index": 3}}}
+{"name": "provider_alloc_exhausted", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lpuw;", "method": "c()J", "mode": "register_provider", "at_index": 0, "simulate_alloc": 30}}}
+{"name": "provider_no_free_register", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lhos;", "method": "c(Lhxw;Lhyv;)V", "mode": "register_provider", "at_index": 0, "simulate_alloc": 5}}}
+{"name": "provider_lowest_free_not_4bit", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Laho;", "method": "a(Ljava/lang/String;Layf;Lbmji;Lbmhv;)Ljava/lang/Object;", "mode": "register_provider", "at_index": 55, "simulate_alloc": 30}}}
+{"name": "provider_branch_at_index_zero", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lj$/nio/channels/e;", "method": "a(Lj$/nio/channels/f;)Ljava/nio/channels/CompletionHandler;", "mode": "register_provider", "at_index": 0, "simulate_alloc": 300}}}
+{"name": "provider_outside_control_flow", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lbbos;", "method": "a(I)Lbbos;", "mode": "register_provider", "at_index": 23, "simulate_alloc": 2}}}
+{"name": "provider_at_offset", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Laowa;", "method": "a(Laygi;)I", "mode": "register_provider", "at_offset_code_units": 2}}}
+{"name": "provider_at_offset_and_index", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Laowa;", "method": "a(Laygi;)I", "mode": "register_provider", "at_offset_code_units": 2, "at_index": 1}}}
+{"name": "provider_exclude_and_alloc", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Laasz;", "method": "c(Ljava/lang/String;JJZIZLandroid/os/Bundle;Lbnnh;)V", "mode": "register_provider", "at_index": 0, "exclude_registers": ["v0", "v1", "v2"], "simulate_alloc": 4}}}
+{"name": "provider_alloc_string_number", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Laasz;", "method": "c(Ljava/lang/String;JJZIZLandroid/os/Bundle;Lbnnh;)V", "mode": "register_provider", "simulate_alloc": "3"}}}
+{"name": "provider_try_catch", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lype;", "method": "t(I)V", "mode": "register_provider", "at_index": 0, "simulate_alloc": 2}}}
+{"name": "provider_switch_stops_scan", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lj$/util/stream/a3;", "method": "n()Z", "mode": "register_provider", "at_index": 0}}}
+{"name": "provider_huge_method", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lj$/time/chrono/o;", "method": "b0()[[I", "mode": "register_provider", "at_index": 100, "simulate_alloc": 3}}}
+{"name": "provider_huge_exclude_all_low", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lj$/time/chrono/o;", "method": "b0()[[I", "mode": "register_provider", "at_index": 5, "exclude_registers": ["v0,v1,v2,v3,v4,v5,v6,v7,v8,v9,v10,v11,v12,v13,v14,v15"], "simulate_alloc": 2}}}
+{"name": "provider_wide_alias_regs27", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lhge;", "method": "<init>(Lbmfg;Lamws;Lbmfg;Lbmfg;Lbmfg;Lbmfg;Lbmfg;Lbmfg;Lbmfg;Lbmfg;Lbmfg;Laavf;Lafjz;)V", "mode": "register_provider", "at_index": 3, "simulate_alloc": 3}}}
+{"name": "provider_array_payload_method", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Ldqc;", "method": "<clinit>()V", "mode": "register_provider", "at_index": 2}}}
+{"name": "provider_alloc_zero", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lfcg;", "method": "ax(ILjava/lang/Throwable;)V", "mode": "register_provider", "simulate_alloc": 0}}}
+{"name": "provider_alloc_negative", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lfcg;", "method": "ax(ILjava/lang/Throwable;)V", "mode": "register_provider", "simulate_alloc": -3}}}
+{"name": "provider_alloc_on_sound_mode", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lfcg;", "method": "ax(ILjava/lang/Throwable;)V", "simulate_alloc": 2}}}
+{"name": "provider_alloc_not_integer", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lfcg;", "method": "ax(ILjava/lang/Throwable;)V", "mode": "register_provider", "simulate_alloc": "many"}}}
+{"name": "provider_alloc_over_int", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lfcg;", "method": "ax(ILjava/lang/Throwable;)V", "mode": "register_provider", "simulate_alloc": 3000000000}}}
+{"name": "focus_index_out_of_range", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lfcg;", "method": "ax(ILjava/lang/Throwable;)V", "at_index": 500}}}
+{"name": "focus_index_negative", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lfcg;", "method": "ax(ILjava/lang/Throwable;)V", "at_index": -1}}}
+{"name": "focus_offset_negative", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lfcg;", "method": "ax(ILjava/lang/Throwable;)V", "at_offset_code_units": -2}}}
+{"name": "focus_offset_no_instruction", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lfcg;", "method": "ax(ILjava/lang/Throwable;)V", "at_offset_code_units": 1001}}}
+{"name": "focus_offset_and_index_no_instruction", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lfcg;", "method": "ax(ILjava/lang/Throwable;)V", "at_offset_code_units": 1001, "at_index": 0}}}
+{"name": "focus_index_offset_mismatch", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lfcg;", "method": "ax(ILjava/lang/Throwable;)V", "at_index": 1, "at_offset_code_units": 0}}}
+{"name": "focus_index_offset_agree", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lfcg;", "method": "ax(ILjava/lang/Throwable;)V", "at_index": 0, "at_offset_code_units": 0}}}
+{"name": "focus_index_on_payload", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Latea;", "method": "f(I)I", "at_index": 30}}}
+{"name": "focus_offset_inside_instruction", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Laowa;", "method": "a(Laygi;)I", "at_offset_code_units": 1}}}
+{"name": "focus_index_not_integer", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lfcg;", "method": "ax(ILjava/lang/Throwable;)V", "at_index": "first"}}}
+{"name": "focus_index_float_exact", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lfcg;", "method": "ax(ILjava/lang/Throwable;)V", "at_index": 1.0}}}
+{"name": "focus_index_null_value", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lfcg;", "method": "ax(ILjava/lang/Throwable;)V", "at_index": null}}}
+{"name": "mode_invalid", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lfcg;", "method": "ax(ILjava/lang/Throwable;)V", "mode": "fast"}}}
+{"name": "mode_null_value_defaults_to_sound", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lfcg;", "method": "ax(ILjava/lang/Throwable;)V", "mode": null}}}
+{"name": "mode_not_string", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lfcg;", "method": "ax(ILjava/lang/Throwable;)V", "mode": 3}}}
+{"name": "resolve_class_not_found", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lno/such/Clazz;", "method": "x()V", "mode": "sound"}}}
+{"name": "resolve_method_not_found", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lfcg;", "method": "nope()V", "mode": "sound"}}}
+{"name": "resolve_bare_name_not_signature", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lfcg;", "method": "ax", "mode": "sound"}}}
+{"name": "resolve_embedded_class_method", "request": {"cmd": "registers", "apk": "${YT}", "args": {"method": "Lfcg;->ax(ILjava/lang/Throwable;)V", "mode": "sound"}}}
+{"name": "resolve_dotted_class", "request": {"cmd": "registers", "apk": "${YT}", "args": {"method": "fcg.ax(ILjava/lang/Throwable;)V", "at_index": 0}}}
+{"name": "resolve_method_missing", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lfcg;", "mode": "sound"}}}
+{"name": "resolve_class_method_disagree", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lfcg;", "method": "Lother;->ax(ILjava/lang/Throwable;)V", "mode": "sound"}}}
+{"name": "resolve_abstract_method_new_path", "request": {"cmd": "registers", "apk": "${FIX}", "args": {"class": "Lfix/Abs;", "method": "abs()V", "mode": "sound"}}}
+{"name": "resolve_native_method_new_path", "request": {"cmd": "registers", "apk": "${FIX}", "args": {"class": "Lfix/Abs;", "method": "nat()V", "mode": "register_provider"}}}
+{"name": "resolve_class_ambiguous_new_path", "request": {"cmd": "registers", "apk": "${FIX}", "args": {"class": "Lfix/Dup;", "method": "run(I)V", "mode": "sound"}}}
+{"name": "resolve_apk_missing", "request": {"cmd": "registers", "apk": "/no/such/file.apk", "args": {"class": "Lfcg;", "method": "ax(ILjava/lang/Throwable;)V", "mode": "sound"}}}
+{"name": "resolve_split_bundle_no_dex", "request": {"cmd": "registers", "apk": "${YTMSPLIT}", "args": {"class": "Lfcg;", "method": "ax(ILjava/lang/Throwable;)V", "mode": "sound"}}}
+{"name": "batch_apks_two", "request": {"cmd": "registers", "args": {"apks": ["${YT}", "${YTM}"], "class": "Lfcg;", "method": "ax(ILjava/lang/Throwable;)V", "at_index": 0}}}
+{"name": "fix_sound_no_registers", "request": {"cmd": "registers", "apk": "${FIX}", "args": {"class": "Lfix/Regs;", "method": "none()V"}}}
+{"name": "fix_provider_no_registers", "request": {"cmd": "registers", "apk": "${FIX}", "args": {"class": "Lfix/Regs;", "method": "none()V", "mode": "register_provider"}}}
+{"name": "fix_alias_wide_spans", "request": {"cmd": "registers", "apk": "${FIX}", "args": {"class": "Lfix/Regs;", "method": "alias(Ljava/lang/Object;JI)V"}}}
+{"name": "fix_instance_wide_spans", "request": {"cmd": "registers", "apk": "${FIX}", "args": {"class": "Lfix/Regs;", "method": "inst(JLjava/lang/String;)V", "at_index": 0}}}
+{"name": "fix_types_wide_spans", "request": {"cmd": "registers", "apk": "${FIX}", "args": {"class": "Lfix/Regs;", "method": "types(ZBSCIFJD[ILjava/lang/String;)V"}}}
+{"name": "fix_wide_tail_provider", "request": {"cmd": "registers", "apk": "${FIX}", "args": {"class": "Lfix/Regs;", "method": "wideTail(IJ)V", "mode": "register_provider"}}}
+{"name": "fix_huge_frame_sound", "request": {"cmd": "registers", "apk": "${FIX}", "args": {"class": "Lfix/Regs;", "method": "ComposeBig(IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIJLjava/lang/Object;Landroidx/compose/runtime/Composer;IIIIII)V"}}}
+{"name": "fix_huge_frame_provider", "request": {"cmd": "registers", "apk": "${FIX}", "args": {"class": "Lfix/Regs;", "method": "ComposeBig(IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIJLjava/lang/Object;Landroidx/compose/runtime/Composer;IIIIII)V", "mode": "register_provider", "simulate_alloc": 20}}}
+{"name": "legacy_instance_target_param", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lfcg;", "method": "ax(ILjava/lang/Throwable;)V", "target_param_index": 0}}}
+{"name": "legacy_instance_target_second", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lfcg;", "method": "ax(ILjava/lang/Throwable;)V", "target_param_index": 1, "override_value": "0x1"}}}
+{"name": "legacy_override_only", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lfcg;", "method": "ax(ILjava/lang/Throwable;)V", "override_value": "0x1"}}}
+{"name": "legacy_override_alias_null", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lfcg;", "method": "ax(ILjava/lang/Throwable;)V", "target_param_index": 1, "override": "null"}}}
+{"name": "legacy_override_value_wins_over_alias", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lfcg;", "method": "ax(ILjava/lang/Throwable;)V", "target_param_index": 0, "override_value": "0x5", "override": "0x7"}}}
+{"name": "legacy_override_value_null_falls_to_alias", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lfcg;", "method": "ax(ILjava/lang/Throwable;)V", "target_param_index": 0, "override_value": null, "override": "0x9"}}}
+{"name": "legacy_wide_static_target", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lbhn;", "method": "E(DDD)D", "target_param_index": 1, "override_value": "0x123456789"}}}
+{"name": "legacy_wide_static_big_override", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lbhn;", "method": "E(DDD)D", "target_param_index": 2, "override_value": "-0x8000000000000000"}}}
+{"name": "legacy_wide_instance_target", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lcbm;", "method": "h(J)V", "target_param_index": 0, "override_value": "-1"}}}
+{"name": "legacy_wide_mix_target", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lajcx;", "method": "a(Lajcx;JJ)Lajcx;", "target_param_index": 2}}}
+{"name": "legacy_many_wide_params", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lcwi;", "method": "<init>(Lcwc;JJJJJLjava/util/List;JLayf;Layf;JJ)V", "target_param_index": 10}}}
+{"name": "legacy_many_wide_params_last", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lcwi;", "method": "<init>(Lcwc;JJJJJLjava/util/List;JLayf;Layf;JJ)V", "target_param_index": 14, "override_value": "0x7fffffffffffffff"}}}
+{"name": "legacy_huge_method_no_target", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lj$/time/chrono/o;", "method": "b0()[[I", "override_value": "0x0"}}}
+{"name": "legacy_huge_method_target_out_of_bounds", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lj$/time/chrono/o;", "method": "b0()[[I", "target_param_index": 0}}}
+{"name": "legacy_branch_live", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lecp;", "method": "l()V", "override_value": "0x0"}}}
+{"name": "legacy_alias_prologue_copy", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lafxj;", "method": "<init>(Ljava/lang/String;Lbmp;Lakfs;IZLj$/util/Optional;ZZ)V", "target_param_index": 2}}}
+{"name": "legacy_alias_prologue_target_bool", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lafxj;", "method": "<init>(Ljava/lang/String;Lbmp;Lakfs;IZLj$/util/Optional;ZZ)V", "target_param_index": 4, "override_value": "1"}}}
+{"name": "legacy_try_catch_static", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lcge;", "method": "g(Ljava/lang/String;)V", "target_param_index": 0, "override_value": "null"}}}
+{"name": "legacy_switch_method", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Laowa;", "method": "a(Laygi;)I", "target_param_index": 0, "override_value": "null"}}}
+{"name": "legacy_array_payload_method", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Ldqc;", "method": "<clinit>()V", "override_value": "0"}}}
+{"name": "legacy_regs27_target_mid", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lhge;", "method": "<init>(Lbmfg;Lamws;Lbmfg;Lbmfg;Lbmfg;Lbmfg;Lbmfg;Lbmfg;Lbmfg;Lbmfg;Lbmfg;Laavf;Lafjz;)V", "target_param_index": 6, "override_value": "null"}}}
+{"name": "legacy_goto_wide_target_float_like", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Laasz;", "method": "c(Ljava/lang/String;JJZIZLandroid/os/Bundle;Lbnnh;)V", "target_param_index": 5, "override_value": "0x1"}}}
+{"name": "legacy_monitor", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lcos;", "method": "b()V", "override_value": "0x1"}}}
+{"name": "legacy_ytm_wide", "request": {"cmd": "registers", "apk": "${YTM}", "args": {"class": "Lcjv;", "method": "<init>(Ljava/lang/String;JJJLjava/io/File;)V", "target_param_index": 3}}}
+{"name": "legacy_param_out_of_bounds", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lfcg;", "method": "ax(ILjava/lang/Throwable;)V", "target_param_index": 99}}}
+{"name": "legacy_param_index_negative", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lfcg;", "method": "ax(ILjava/lang/Throwable;)V", "target_param_index": -1}}}
+{"name": "legacy_param_index_not_integer", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lfcg;", "method": "ax(ILjava/lang/Throwable;)V", "target_param_index": "x"}}}
+{"name": "legacy_param_index_null_with_override", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lfcg;", "method": "ax(ILjava/lang/Throwable;)V", "target_param_index": null, "override_value": "0x2"}}}
+{"name": "legacy_override_not_a_literal", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lfcg;", "method": "ax(ILjava/lang/Throwable;)V", "target_param_index": 0, "override_value": "abc"}}}
+{"name": "legacy_override_too_long", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lfcg;", "method": "ax(ILjava/lang/Throwable;)V", "target_param_index": 0, "override_value": "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"}}}
+{"name": "legacy_override_hex_overflow_long", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lfcg;", "method": "ax(ILjava/lang/Throwable;)V", "target_param_index": 0, "override_value": "0x10000000000000000"}}}
+{"name": "legacy_override_plus_sign_uppercase_hex", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lfcg;", "method": "ax(ILjava/lang/Throwable;)V", "target_param_index": 0, "override_value": "+0X0"}}}
+{"name": "legacy_override_bare_0x", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lfcg;", "method": "ax(ILjava/lang/Throwable;)V", "target_param_index": 0, "override_value": "0x"}}}
+{"name": "legacy_override_empty_string", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lfcg;", "method": "ax(ILjava/lang/Throwable;)V", "target_param_index": 0, "override_value": ""}}}
+{"name": "legacy_override_not_string", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lfcg;", "method": "ax(ILjava/lang/Throwable;)V", "target_param_index": 0, "override_value": 5}}}
+{"name": "legacy_override_hex_zero_on_int", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lfcg;", "method": "ax(ILjava/lang/Throwable;)V", "target_param_index": 0, "override_value": "0x0"}}}
+{"name": "legacy_override_null_for_primitive", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lafxj;", "method": "<init>(Ljava/lang/String;Lbmp;Lakfs;IZLj$/util/Optional;ZZ)V", "target_param_index": 3, "override_value": "null"}}}
+{"name": "legacy_override_nonzero_for_reference", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lafxj;", "method": "<init>(Ljava/lang/String;Lbmp;Lakfs;IZLj$/util/Optional;ZZ)V", "target_param_index": 0, "override_value": "1"}}}
+{"name": "legacy_override_boolean_range", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lafxj;", "method": "<init>(Ljava/lang/String;Lbmp;Lakfs;IZLj$/util/Optional;ZZ)V", "target_param_index": 4, "override_value": "2"}}}
+{"name": "legacy_override_int_range", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lafxj;", "method": "<init>(Ljava/lang/String;Lbmp;Lakfs;IZLj$/util/Optional;ZZ)V", "target_param_index": 3, "override_value": "0x80000000"}}}
+{"name": "legacy_timeout_zero", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lfcg;", "method": "ax(ILjava/lang/Throwable;)V", "target_param_index": 0, "timeout_millis": 0}}}
+{"name": "legacy_timeout_too_large", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lfcg;", "method": "ax(ILjava/lang/Throwable;)V", "target_param_index": 0, "timeout_millis": 120001}}}
+{"name": "legacy_timeout_valid", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lfcg;", "method": "ax(ILjava/lang/Throwable;)V", "target_param_index": 0, "timeout_millis": 60000}}}
+{"name": "legacy_timeout_not_integer", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lfcg;", "method": "ax(ILjava/lang/Throwable;)V", "target_param_index": 0, "timeout_millis": "soon"}}}
+{"name": "legacy_class_not_found", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lno/such/Clazz;", "method": "x()V", "target_param_index": 0}}}
+{"name": "legacy_class_invalid_descriptor", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lbad name;", "method": "x()V", "target_param_index": 0}}}
+{"name": "legacy_method_not_found", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lfcg;", "method": "nope()V", "target_param_index": 0}}}
+{"name": "legacy_bare_method_name_invalid", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lfcg;", "method": "ax", "target_param_index": 0}}}
+{"name": "legacy_method_signature_malformed", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lfcg;", "method": "ax(I", "target_param_index": 0}}}
+{"name": "legacy_method_signature_void_param", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lfcg;", "method": "ax(V)V", "target_param_index": 0}}}
+{"name": "legacy_method_signature_key", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lfcg;", "method_signature": "ax(ILjava/lang/Throwable;)V", "target_param_index": 0}}}
+{"name": "legacy_embedded_class", "request": {"cmd": "registers", "apk": "${YT}", "args": {"method": "Lfcg;->ax(ILjava/lang/Throwable;)V", "override_value": "0x1"}}}
+{"name": "legacy_no_method", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lfcg;", "target_param_index": 0}}}
+{"name": "legacy_ambiguous_class", "request": {"cmd": "registers", "apk": "${FIX}", "args": {"class": "Lfix/Dup;", "method": "run(I)V", "target_param_index": 0}}}
+{"name": "legacy_abstract", "request": {"cmd": "registers", "apk": "${FIX}", "args": {"class": "Lfix/Abs;", "method": "abs()V", "target_param_index": 0}}}
+{"name": "legacy_native", "request": {"cmd": "registers", "apk": "${FIX}", "args": {"class": "Lfix/Abs;", "method": "nat()V", "override_value": "0x0"}}}
+{"name": "legacy_analysis_field_switches_to_new_path", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lfcg;", "method": "ax(ILjava/lang/Throwable;)V", "target_param_index": 0, "mode": "sound"}}}
+{"name": "legacy_override_with_liveness_goes_new_path", "request": {"cmd": "registers", "apk": "${YT}", "args": {"class": "Lfcg;", "method": "ax(ILjava/lang/Throwable;)V", "override_value": "0x1", "liveness": false}}}
+{"name": "fix_compose_target_0", "request": {"cmd": "registers", "apk": "${FIX}", "args": {"class": "Lfix/Regs;", "method": "Compose1(ILjava/lang/String;Landroidx/compose/runtime/Composer;II)V", "target_param_index": 0}}}
+{"name": "fix_compose_target_1", "request": {"cmd": "registers", "apk": "${FIX}", "args": {"class": "Lfix/Regs;", "method": "Compose1(ILjava/lang/String;Landroidx/compose/runtime/Composer;II)V", "target_param_index": 1}}}
+{"name": "fix_compose_synthetic_composer", "request": {"cmd": "registers", "apk": "${FIX}", "args": {"class": "Lfix/Regs;", "method": "Compose1(ILjava/lang/String;Landroidx/compose/runtime/Composer;II)V", "target_param_index": 2}}}
+{"name": "fix_compose_synthetic_changed", "request": {"cmd": "registers", "apk": "${FIX}", "args": {"class": "Lfix/Regs;", "method": "Compose1(ILjava/lang/String;Landroidx/compose/runtime/Composer;II)V", "target_param_index": 3}}}
+{"name": "fix_compose_no_target", "request": {"cmd": "registers", "apk": "${FIX}", "args": {"class": "Lfix/Regs;", "method": "Compose1(ILjava/lang/String;Landroidx/compose/runtime/Composer;II)V", "override_value": "0x0"}}}
+{"name": "fix_compose_wide_source_param", "request": {"cmd": "registers", "apk": "${FIX}", "args": {"class": "Lfix/Regs;", "method": "Compose2(IIIJIIIIIIIILandroidx/compose/runtime/Composer;III)V", "target_param_index": 3, "override_value": "0x42"}}}
+{"name": "fix_compose_second_changed_mask", "request": {"cmd": "registers", "apk": "${FIX}", "args": {"class": "Lfix/Regs;", "method": "Compose2(IIIJIIIIIIIILandroidx/compose/runtime/Composer;III)V", "target_param_index": 11}}}
+{"name": "fix_compose_tight_mask_needs_scratch", "request": {"cmd": "registers", "apk": "${FIX}", "args": {"class": "Lfix/Regs;", "method": "ComposeTight(IIIIIIIIIIIIIIIIIIIILandroidx/compose/runtime/Composer;III)V", "target_param_index": 0}}}
+{"name": "fix_compose_tight_last_bit", "request": {"cmd": "registers", "apk": "${FIX}", "args": {"class": "Lfix/Regs;", "method": "ComposeTight(IIIIIIIIIIIIIIIIIIIILandroidx/compose/runtime/Composer;III)V", "target_param_index": 19, "override_value": "0"}}}
+{"name": "fix_compose_big_high_registers", "request": {"cmd": "registers", "apk": "${FIX}", "args": {"class": "Lfix/Regs;", "method": "ComposeBig(IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIJLjava/lang/Object;Landroidx/compose/runtime/Composer;IIIIII)V", "target_param_index": 0}}}
+{"name": "fix_compose_big_wide_high_register", "request": {"cmd": "registers", "apk": "${FIX}", "args": {"class": "Lfix/Regs;", "method": "ComposeBig(IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIJLjava/lang/Object;Landroidx/compose/runtime/Composer;IIIIII)V", "target_param_index": 31, "override_value": "0x7ffffffff"}}}
+{"name": "fix_compose_big_second_mask", "request": {"cmd": "registers", "apk": "${FIX}", "args": {"class": "Lfix/Regs;", "method": "ComposeBig(IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIJLjava/lang/Object;Landroidx/compose/runtime/Composer;IIIIII)V", "target_param_index": 30}}}
+{"name": "fix_compose_big_param_list_truncated", "request": {"cmd": "registers", "apk": "${FIX}", "args": {"class": "Lfix/Regs;", "method": "ComposeBig(IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIJLjava/lang/Object;Landroidx/compose/runtime/Composer;IIIIII)V", "override_value": "0x0"}}}
+{"name": "fix_compose_no_mask", "request": {"cmd": "registers", "apk": "${FIX}", "args": {"class": "Lfix/Regs;", "method": "ComposeNoMask(ILandroidx/compose/runtime/Composer;I)V", "target_param_index": 0}}}
+{"name": "fix_compose_two_composers", "request": {"cmd": "registers", "apk": "${FIX}", "args": {"class": "Lfix/Regs;", "method": "ComposeTwo(Landroidx/compose/runtime/Composer;Landroidx/compose/runtime/Composer;I)V", "target_param_index": 0}}}
+{"name": "fix_compose_bad_trailing", "request": {"cmd": "registers", "apk": "${FIX}", "args": {"class": "Lfix/Regs;", "method": "ComposeBadTrail(ILandroidx/compose/runtime/Composer;Ljava/lang/String;)V", "override_value": "0"}}}
+{"name": "fix_compose_few_changed", "request": {"cmd": "registers", "apk": "${FIX}", "args": {"class": "Lfix/Regs;", "method": "ComposeFewChanged(Landroidx/compose/runtime/Composer;)V", "override_value": "0"}}}
+{"name": "fix_compose_wrong_default_count", "request": {"cmd": "registers", "apk": "${FIX}", "args": {"class": "Lfix/Regs;", "method": "ComposeWrongDefault(ILandroidx/compose/runtime/Composer;III)V", "override_value": "0"}}}
+{"name": "fix_default_target_string", "request": {"cmd": "registers", "apk": "${FIX}", "args": {"class": "Lfix/Regs;", "method": "std$default(ILjava/lang/String;ILjava/lang/Object;)V", "target_param_index": 1}}}
+{"name": "fix_default_target_synthetic_mask", "request": {"cmd": "registers", "apk": "${FIX}", "args": {"class": "Lfix/Regs;", "method": "std$default(ILjava/lang/String;ILjava/lang/Object;)V", "target_param_index": 2}}}
+{"name": "fix_default_marker_synthetic", "request": {"cmd": "registers", "apk": "${FIX}", "args": {"class": "Lfix/Regs;", "method": "std$default(ILjava/lang/String;ILjava/lang/Object;)V", "target_param_index": 3}}}
+{"name": "fix_default_two_masks_high_bit", "request": {"cmd": "registers", "apk": "${FIX}", "args": {"class": "Lfix/Regs;", "method": "std2$default(IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIILjava/lang/Object;)V", "target_param_index": 33}}}
+{"name": "fix_default_two_masks_bit31", "request": {"cmd": "registers", "apk": "${FIX}", "args": {"class": "Lfix/Regs;", "method": "std2$default(IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIILjava/lang/Object;)V", "target_param_index": 31, "override_value": "0x1"}}}
+{"name": "fix_default_tight_mask_register_high", "request": {"cmd": "registers", "apk": "${FIX}", "args": {"class": "Lfix/Regs;", "method": "tight$default(IIIIIIIIIIIIIIIIIIIIILjava/lang/Object;)V", "target_param_index": 2}}}
+{"name": "fix_default_no_object_marker_mask_not_int", "request": {"cmd": "registers", "apk": "${FIX}", "args": {"class": "Lfix/Regs;", "method": "nomask$default(ILjava/lang/String;)V", "override_value": "0"}}}
+{"name": "fix_default_no_trailing_mask", "request": {"cmd": "registers", "apk": "${FIX}", "args": {"class": "Lfix/Regs;", "method": "nomask3$default()V", "override_value": "0"}}}
+{"name": "fix_default_constructor_marker_zero_sources", "request": {"cmd": "registers", "apk": "${FIX}", "args": {"class": "Lfix/Regs;", "method": "ctor(ILkotlin/jvm/internal/DefaultConstructorMarker;)V", "override_value": "0"}}}
+{"name": "fix_default_constructor_marker_target", "request": {"cmd": "registers", "apk": "${FIX}", "args": {"class": "Lfix/Regs;", "method": "ctor2(IILkotlin/jvm/internal/DefaultConstructorMarker;)V", "target_param_index": 0}}}
+{"name": "fix_default_constructor_marker_wide", "request": {"cmd": "registers", "apk": "${FIX}", "args": {"class": "Lfix/Regs;", "method": "ctorWide(JILkotlin/jvm/internal/DefaultConstructorMarker;)V", "target_param_index": 0, "override_value": "0"}}}
+{"name": "fix_default_marker_not_last", "request": {"cmd": "registers", "apk": "${FIX}", "args": {"class": "Lfix/Regs;", "method": "markerMid(Lkotlin/jvm/internal/DefaultConstructorMarker;I)V", "override_value": "0"}}}
+{"name": "fix_default_two_markers", "request": {"cmd": "registers", "apk": "${FIX}", "args": {"class": "Lfix/Regs;", "method": "twoMarkers(Lkotlin/jvm/internal/DefaultConstructorMarker;Lkotlin/jvm/internal/DefaultConstructorMarker;)V", "override_value": "0"}}}
+{"name": "fix_legacy_alias_and_branch", "request": {"cmd": "registers", "apk": "${FIX}", "args": {"class": "Lfix/Regs;", "method": "alias(Ljava/lang/Object;JI)V", "target_param_index": 1}}}
+{"name": "fix_legacy_wide_tail_no_locals", "request": {"cmd": "registers", "apk": "${FIX}", "args": {"class": "Lfix/Regs;", "method": "wideTail(IJ)V", "target_param_index": 1, "override_value": "0x1"}}}
+{"name": "fix_legacy_types_float", "request": {"cmd": "registers", "apk": "${FIX}", "args": {"class": "Lfix/Regs;", "method": "types(ZBSCIFJD[ILjava/lang/String;)V", "target_param_index": 5, "override_value": "0x3f800000"}}}
+{"name": "fix_legacy_types_short_range", "request": {"cmd": "registers", "apk": "${FIX}", "args": {"class": "Lfix/Regs;", "method": "types(ZBSCIFJD[ILjava/lang/String;)V", "target_param_index": 2, "override_value": "40000"}}}
+{"name": "fix_legacy_types_char_negative", "request": {"cmd": "registers", "apk": "${FIX}", "args": {"class": "Lfix/Regs;", "method": "types(ZBSCIFJD[ILjava/lang/String;)V", "target_param_index": 3, "override_value": "-1"}}}
+{"name": "fix_legacy_types_byte_range", "request": {"cmd": "registers", "apk": "${FIX}", "args": {"class": "Lfix/Regs;", "method": "types(ZBSCIFJD[ILjava/lang/String;)V", "target_param_index": 1, "override_value": "200"}}}
+{"name": "fix_legacy_types_array_null", "request": {"cmd": "registers", "apk": "${FIX}", "args": {"class": "Lfix/Regs;", "method": "types(ZBSCIFJD[ILjava/lang/String;)V", "target_param_index": 8, "override_value": "null"}}}
+{"name": "fix_legacy_types_double", "request": {"cmd": "registers", "apk": "${FIX}", "args": {"class": "Lfix/Regs;", "method": "types(ZBSCIFJD[ILjava/lang/String;)V", "target_param_index": 7, "override_value": "0x4000000000000000"}}}
+{"name": "fix_legacy_many_params_compact_truncation", "request": {"cmd": "registers", "apk": "${FIX}", "args": {"class": "Lfix/Regs;", "method": "ManyParams(IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII)V", "override_value": "0x0"}}}
+{"name": "fix_legacy_many_params_last_target", "request": {"cmd": "registers", "apk": "${FIX}", "args": {"class": "Lfix/Regs;", "method": "ManyParams(IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII)V", "target_param_index": 69}}}
+{"name": "fix_legacy_many_params_json_only_detail", "request": {"cmd": "registers", "apk": "${FIX}", "args": {"class": "Lfix/Regs;", "method": "ManyParams(IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII)V", "target_param_index": 5, "override_value": "1"}}}
+{"name": "fix_legacy_no_params_no_locals", "request": {"cmd": "registers", "apk": "${FIX}", "args": {"class": "Lfix/Regs;", "method": "none()V", "override_value": "0"}}}
+{"name": "fix_legacy_instance_wide", "request": {"cmd": "registers", "apk": "${FIX}", "args": {"class": "Lfix/Regs;", "method": "inst(JLjava/lang/String;)V", "target_param_index": 0}}}
