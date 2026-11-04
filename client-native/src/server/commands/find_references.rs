@@ -820,6 +820,33 @@ fn locate(dex: &DexFile, id: RefId, apk: &str) -> Result<Vec<Located>, Failure> 
     .map_err(|error| scan_failed(apk, &error))
 }
 
+/// Every method that invokes exactly `class->name signature` (`signature` is `(params)return`), as
+/// `(entry, method)` pairs. Uses the same per-DEX ref index and exact-id lookup as incoming `xref`;
+/// a reference through a subclass is not followed, matching `xref`.
+pub(super) fn exact_method_callers(
+    loaded: &LoadedApk,
+    class: &str,
+    name: &str,
+    signature: &str,
+    apk: &str,
+) -> Result<Vec<(usize, MethodIdx)>, Failure> {
+    let target = Descriptor {
+        kind: RefKind::Method,
+        defining_class: class.to_string(),
+        name: Some(name.to_string()),
+        signature: Some(signature.to_string()),
+        descriptor: format!("{class}->{name}{signature}"),
+        is_defined_in_apk: true,
+    };
+    let mut callers = Vec::new();
+    for (entry, loaded_entry) in loaded.entries.iter().enumerate() {
+        if let Some(id) = exact_id(&loaded_entry.dex, &target) {
+            callers.extend(locate(&loaded_entry.dex, id, apk)?.into_iter().map(|found| (entry, found.method)));
+        }
+    }
+    Ok(callers)
+}
+
 fn decode_code(
     dex: &DexFile,
     class_idx: usize,

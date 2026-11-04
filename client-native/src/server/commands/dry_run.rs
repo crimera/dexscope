@@ -11,11 +11,13 @@
 //! larger than the loaded DEX files is kept in memory.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use reseam_dex::{ClassSkeleton, DexError, DexFile, FieldIdx, MethodHeader, MethodIdx, StringIdx, TypeIdx};
 use serde_json::{Map, Value, json};
 
+use super::disambiguate::{self, Features};
+use super::find_references;
 use super::opcodes::{self, Format, OpcodeInfo, ReferenceKind};
 use crate::server::Ctx;
 use crate::server::apk::{self, ClassRef, LoadedApk};
@@ -80,6 +82,10 @@ struct Request {
     parameters: Option<Vec<String>>,
     strings: Option<Vec<String>>,
     filters: Option<Vec<FilterInput>>,
+    /// Method descriptors that must each invoke the candidate (`called_by`).
+    called_by: Vec<String>,
+    /// `hints` or `explain`: attach a disambiguation report to ambiguous results.
+    report: bool,
     limit: i32,
 }
 
@@ -101,9 +107,33 @@ struct NormalizedFilter {
     location: Location,
 }
 
+/// A `called_by` descriptor split into the caller's class and `name(params)return`.
+struct CallerRef {
+    raw: String,
+    class: String,
+    signature: String,
+}
+
 struct Normalized {
     access_mask: Option<u32>,
     filters: Vec<NormalizedFilter>,
+    callers: Vec<CallerRef>,
+}
+
+fn parse_caller(raw: &str) -> Result<CallerRef, Failure> {
+    let bad = || invalid(format!("called_by entry '{raw}' must be a method descriptor like 'Lpkg/Cls;->name(params)ret'."));
+    let text = normalize_type_descriptor(raw.split("->").next().unwrap_or_default());
+    let (_, member) = raw.split_once("->").ok_or_else(bad)?;
+    let class = text;
+    let open = member.find('(').ok_or_else(bad)?;
+    let close = member.rfind(')').ok_or_else(bad)?;
+    if open == 0 || close < open || !class.starts_with('L') || !is_type_descriptor(&class, false) {
+        return Err(bad());
+    }
+    if !is_type_descriptor(&member[close + 1..], true) {
+        return Err(bad());
+    }
+    Ok(CallerRef { raw: raw.to_string(), class, signature: member.to_string() })
 }
 
 fn invalid(message: impl Into<String>) -> Failure {
@@ -469,6 +499,7 @@ fn normalize_request(request: &Request) -> Result<Normalized, Failure> {
         && request.parameters.is_none()
         && strings_empty
         && filters_empty
+        && request.called_by.is_empty()
     {
         return Err(invalid("At least one fingerprint field must be provided."));
     }
@@ -522,7 +553,8 @@ fn normalize_request(request: &Request) -> Result<Normalized, Failure> {
             return Err(invalid("filters must contain at least one instruction filter when provided."));
         }
     }
-    Ok(Normalized { access_mask, filters })
+    let callers = request.called_by.iter().map(|raw| parse_caller(raw)).collect::<Result<Vec<_>, _>>()?;
+    Ok(Normalized { access_mask, filters, callers })
 }
 
 // ----------------------------------------------------------------------------
@@ -1359,6 +1391,8 @@ struct ApkResult {
     match_count: usize,
     matches: Vec<StoredMatch>,
     diagnostics: Option<Diagnostics>,
+    /// Only with `hints` or `explain`, and only for ambiguous results.
+    disambiguation: Option<disambiguate::Report>,
 }
 
 fn fingerprint_check_count(request: &Request) -> usize {
@@ -1370,6 +1404,7 @@ fn fingerprint_check_count(request: &Request) -> usize {
         request.parameters.is_some(),
         request.strings.is_some(),
         request.filters.is_some(),
+        !request.called_by.is_empty(),
     ]
     .iter()
     .filter(|present| **present)
@@ -1442,6 +1477,106 @@ fn build_diagnostics(
     }
 }
 
+// ----------------------------------------------------------------------------
+// called_by and the disambiguation report
+// ----------------------------------------------------------------------------
+
+/// A candidate kept for the report: enough to re-walk its code later.
+struct Kept {
+    class: ClassRef,
+    descriptor: String,
+    row: MethodRow,
+}
+
+/// The method texts a caller invokes, scanned directly from the caller's own code. `None` when the APK has no
+/// such method. Several definitions of the class are merged.
+fn invoked_by(loaded: &LoadedApk, caller: &CallerRef) -> Result<Option<HashSet<String>>, Failure> {
+    let mut found = None;
+    let mut instructions = Vec::new();
+    for class in loaded.find_classes(&caller.class) {
+        let dex = loaded.dex(*class);
+        let Some(skeleton) = skeleton_of(dex, class.index)? else {
+            continue;
+        };
+        let scope = Scope { dex, buf: raw_buffer(dex)? };
+        for row in method_rows(dex, &skeleton) {
+            if row.signature != caller.signature {
+                continue;
+            }
+            let calls: &mut HashSet<String> = found.get_or_insert_with(HashSet::new);
+            if row.header.code_off != 0 && walk_code(scope.buf, row.header.code_off, &mut instructions).is_ok() {
+                calls.extend(instructions.iter().filter_map(|located| method_operand(&scope, located)));
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Why a candidate that passed every other constraint fails `called_by`, or `None` when it passes.
+fn called_by_failure(
+    loaded: &LoadedApk,
+    callers: &[CallerRef],
+    cache: &mut HashMap<String, Option<HashSet<String>>>,
+    target: &str,
+) -> Result<Option<String>, Failure> {
+    for caller in callers {
+        if !cache.contains_key(&caller.raw) {
+            cache.insert(caller.raw.clone(), invoked_by(loaded, caller)?);
+        }
+        match &cache[&caller.raw] {
+            None => return Ok(Some(format!("Caller '{}' was not found in the APK.", caller.raw))),
+            Some(calls) if !calls.contains(target) => {
+                return Ok(Some(format!("Caller '{}' does not invoke '{target}'.", caller.raw)));
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(None)
+}
+
+/// The features of one candidate: its constants, calls, field accesses, and direct callers.
+fn candidate_features(loaded: &LoadedApk, apk: &str, kept: &Kept) -> Result<Features, Failure> {
+    let dex = loaded.dex(kept.class);
+    let scope = Scope { dex, buf: raw_buffer(dex)? };
+    let id = format!("{}->{}", kept.descriptor, kept.row.signature);
+    let mut features = Features {
+        id: id.clone(),
+        class: kept.descriptor.clone(),
+        name: kept.row.name.clone(),
+        return_type: kept.row.return_type.clone(),
+        parameters: kept.row.parameters.clone(),
+        access: method_access_names(kept.row.header.access_flags.bits()).into_iter().map(String::from).collect(),
+        ..Features::default()
+    };
+    let mut instructions = Vec::new();
+    if kept.row.header.code_off != 0 && walk_code(scope.buf, kept.row.header.code_off, &mut instructions).is_ok() {
+        for located in &instructions {
+            if let Some(text) = const_string(&scope, located) {
+                features.strings.insert(text);
+            } else if let Some(text) = method_operand(&scope, located) {
+                features.calls.insert(text);
+            } else if let Some(text) = field_operand(&scope, located) {
+                let name = located.info.name;
+                if name.starts_with("IPUT") || name.starts_with("SPUT") {
+                    features.writes.insert(text);
+                } else {
+                    features.reads.insert(text);
+                }
+            }
+        }
+    }
+    let signature = kept.row.signature.strip_prefix(kept.row.name.as_str()).unwrap_or_default();
+    for (entry, method) in
+        find_references::exact_method_callers(loaded, &kept.descriptor, &kept.row.name, signature, apk)?
+    {
+        let text = method_text(&loaded.entries[entry].dex, method.0);
+        if text != id {
+            features.callers.insert(text);
+        }
+    }
+    Ok(features)
+}
+
 /// `evaluateApk`: one APK's candidates, in pool order, tallied into matches and diagnostics.
 fn evaluate_apk(ctx: &Ctx, apk: &str, request: &Request, normalized: &Normalized) -> Result<ApkResult, Failure> {
     let loaded = ctx.repo.load(apk)?;
@@ -1455,6 +1590,10 @@ fn evaluate_apk(ctx: &Ctx, apk: &str, request: &Request, normalized: &Normalized
     let mut tally = Tally::default();
     let mut instructions = Vec::new();
     let mut candidate_count = 0usize;
+    let mut caller_cache: HashMap<String, Option<HashSet<String>>> = HashMap::new();
+    let mut kept: Vec<Kept> = Vec::new();
+    let mut matched_classes: HashSet<String> = HashSet::new();
+    let mut matched_names: HashSet<String> = HashSet::new();
     for (descriptor, class) in &classes {
         if !select_class(descriptor, request.defining_class.as_deref()) {
             continue;
@@ -1473,7 +1612,33 @@ fn evaluate_apk(ctx: &Ctx, apk: &str, request: &Request, normalized: &Normalized
             candidate_count += 1;
             match evaluate_candidate(request, normalized, &scope, descriptor, &row, &mut instructions) {
                 Verdict::Match { access, code_units, matched } => {
+                    if !normalized.callers.is_empty() {
+                        let target = format!("{descriptor}->{}", row.signature);
+                        if let Some(detail) = called_by_failure(&loaded, &normalized.callers, &mut caller_cache, &target)? {
+                            *tally.rejections.entry("CALLED_BY_MISMATCH").or_insert(0) += 1;
+                            tally.offer_failure(Diagnostic {
+                                class: descriptor.clone(),
+                                method: row.signature.clone(),
+                                checks_passed: fingerprint_check_count(request).saturating_sub(1),
+                                failed_check: Some("called_by".to_string()),
+                                reason: "CALLED_BY_MISMATCH",
+                                detail,
+                            });
+                            continue;
+                        }
+                    }
                     tally.match_count += 1;
+                    if request.report {
+                        matched_classes.insert(descriptor.clone());
+                        matched_names.insert(row.name.clone());
+                        if kept.len() <= disambiguate::MAX_CANDIDATES {
+                            kept.push(Kept {
+                                class: *class,
+                                descriptor: descriptor.clone(),
+                                row: method_row(dex, row.header),
+                            });
+                        }
+                    }
                     if tally.matches.len() < limit {
                         let mut filters = Vec::with_capacity(matched.len());
                         for (filter_index, located) in &matched {
@@ -1529,12 +1694,30 @@ fn evaluate_apk(ctx: &Ctx, apk: &str, request: &Request, normalized: &Normalized
             request,
         ))
     };
+    let disambiguation = if request.report && tally.match_count > 1 {
+        if tally.match_count > disambiguate::MAX_CANDIDATES {
+            Some(disambiguate::Report::TooMany {
+                matches: tally.match_count,
+                classes: matched_classes.len(),
+                names: matched_names.len(),
+            })
+        } else {
+            let features = kept
+                .iter()
+                .map(|candidate| candidate_features(&loaded, apk, candidate))
+                .collect::<Result<Vec<_>, _>>()?;
+            Some(disambiguate::analyze(&features))
+        }
+    } else {
+        None
+    };
     Ok(ApkResult {
         apk: apk.to_string(),
         cardinality,
         match_count: tally.match_count,
         matches: tally.matches,
         diagnostics,
+        disambiguation,
     })
 }
 
@@ -1596,13 +1779,17 @@ fn structured_result(result: &ApkResult) -> Value {
             "recovery": diagnostics.recovery,
         })
     });
-    json!({
+    let mut value = json!({
         "apk": result.apk,
         "cardinality": result.cardinality,
         "match_count": result.match_count,
         "matches": matches,
         "diagnostics": diagnostics,
-    })
+    });
+    if let (Some(report), Value::Object(map)) = (&result.disambiguation, &mut value) {
+        map.insert("disambiguation".to_string(), disambiguate::to_json(report));
+    }
+    value
 }
 
 fn compact_result(result: &ApkResult) -> String {
@@ -1613,6 +1800,10 @@ fn compact_result(result: &ApkResult) -> String {
     if let Some(diagnostics) = &result.diagnostics {
         text.push_str("\n  ");
         text.push_str(&diagnostics.summary);
+    }
+    if let Some(report) = &result.disambiguation {
+        text.push('\n');
+        text.push_str(&disambiguate::render_compact(report));
     }
     text
 }
@@ -1631,6 +1822,19 @@ fn compact_table(results: &[ApkResult]) -> String {
 
 /// `dispatchDryRunFingerprint`. Takes its own `apks` list, so it runs through `commands::lookup_whole`.
 pub fn dry_run_fingerprint(ctx: &Ctx, args: &Args) -> CommandResult {
+    let outcome = run(ctx, args);
+    // The JVM daemon does not know `called_by`, so a request carrying it is never forwarded.
+    match outcome {
+        Err(failure) if failure.is_forward() && args.contains("called_by") => Err(Failure::new(
+            "NATIVE_ONLY_ARGUMENT",
+            "called_by cannot be answered natively for this APK or fingerprint, and the JVM daemon does not support it.",
+            "Remove called_by (--called-by) and filter the result by caller with xref instead.",
+        )),
+        other => other,
+    }
+}
+
+fn run(ctx: &Ctx, args: &Args) -> CommandResult {
     let filters = parse_filters(args)?;
     let apks = if args.contains("apks") {
         args.string_list("apks")?
@@ -1648,6 +1852,8 @@ pub fn dry_run_fingerprint(ctx: &Ctx, args: &Args) -> CommandResult {
         .optional_string_list("parameters")?
         .map(|list| list.iter().map(|value| normalize_type_descriptor(value)).collect());
     let strings = args.optional_string_list("strings")?;
+    let called_by = args.optional_string_list("called_by")?.unwrap_or_default();
+    let report = args.boolean("hints", false)? || args.boolean("explain", false)?;
     let limit = args.int("limit", DEFAULT_LIMIT)?;
     let request = Request {
         apks,
@@ -1658,6 +1864,8 @@ pub fn dry_run_fingerprint(ctx: &Ctx, args: &Args) -> CommandResult {
         parameters,
         strings,
         filters,
+        called_by,
+        report,
         limit,
     };
 
