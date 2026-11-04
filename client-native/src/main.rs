@@ -2056,7 +2056,14 @@ fn build_request(command: &str, tokens: &[String], json: bool) -> Result<serde_j
             match subcommand.as_str() {
                 "stats" | "list" => {
                     let cmd_name = format!("index_{}", subcommand);
-                    Ok(make_request(&cmd_name, vec![], serde_json::Map::new(), json))
+                    let opts = parse_options(sub_tokens, &["--apk"], &[])?;
+                    let mut args = serde_json::Map::new();
+                    if subcommand == "stats" {
+                        if let Some(apk) = opts.value("--apk") {
+                            args.insert("apk".to_string(), serde_json::json!(normalize_apk_path(apk)?));
+                        }
+                    }
+                    Ok(make_request(&cmd_name, vec![], args, json))
                 }
                 "verify" => {
                     let opts = parse_options(sub_tokens, &["--apk", "--scope"], &[])?;

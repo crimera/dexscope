@@ -11,6 +11,7 @@
 pub mod apk;
 pub mod commands;
 pub mod handles;
+pub mod index;
 pub mod proxy;
 #[allow(dead_code)]
 pub mod wire;
@@ -526,13 +527,21 @@ fn dispatch_line(ctx: &Ctx, line: &str, request: Option<&Request>) -> (String, b
             }
             Ok(DispatchResult::new(json!({"status": "CACHE_CLEARED"}), "CACHE_CLEARED"))
         }
+        name if index::is_index_command(name) => run_guarded(|| index::run(ctx, name, &request.args)),
         _ => match commands::lookup_whole(&command) {
             Some(op) => run_whole(ctx, request, op),
             None => match commands::lookup(&command) {
                 Some(op) => run_native(ctx, request, op),
-                None => {
+                None if proxy::NOT_YET_NATIVE.contains(&command.as_str())
+                    || proxy::JVM_ONLY.contains(&command.as_str()) =>
+                {
                     return (forward_or_unavailable(ctx, line, &request.id, request.format), false);
                 }
+                None => Err(Failure::new(
+                    "UNKNOWN_COMMAND",
+                    format!("Unsupported command '{}'.", request.command),
+                    "Use an analysis command, verify_method, verify_class, index_stats, index_list, index_verify, index_gc, index_prewarm, trim_cache, ping, or shutdown.",
+                )),
             },
         },
     };
@@ -581,9 +590,15 @@ fn encode(request: &Request, outcome: wire::CommandResult) -> String {
 }
 
 fn forward_or_unavailable(ctx: &Ctx, line: &str, id: &Value, format: Format) -> String {
-    ctx.jvm
-        .forward(line)
-        .unwrap_or_else(|message| jvm_unavailable(id, format, &message))
+    ctx.jvm.forward(line).unwrap_or_else(|message| {
+        let is_jadx = wire::parse_request(line).is_some_and(|r| wire::canonical_command(&r.command) == "jadx");
+        let message = if is_jadx && message.starts_with(proxy::NO_JVM_PREFIX) {
+            "jadx needs Java: install a JDK and dexscope-server (or set DEXSCOPE_SERVER_BIN)".to_string()
+        } else {
+            message
+        };
+        jvm_unavailable(id, format, &message)
+    })
 }
 
 fn jvm_unavailable(id: &Value, format: Format, message: &str) -> String {
