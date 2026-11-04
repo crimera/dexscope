@@ -5,10 +5,12 @@ pub mod anchors;
 pub mod cfg;
 pub mod check_stability;
 pub mod ctor_fields;
+pub mod disambiguate;
 pub mod disasm;
 pub mod dry_run;
 pub mod enum_constants;
 pub mod find_references;
+pub mod find_text;
 pub mod grep_insns;
 pub mod inspect_class;
 pub mod inspect_method;
@@ -26,6 +28,7 @@ pub fn lookup(command: &str) -> Option<Op> {
         "ctor_fields" => Some(ctor_fields::ctor_fields),
         "enum" => Some(enum_constants::enum_constants),
         "find_references" => Some(find_references::find_references),
+        "find_text" => Some(find_text::find_text),
         "grep_insns" => Some(grep_insns::grep_insns),
         "inspect_class" => Some(inspect_class::inspect_class),
         "inspect_method" => Some(inspect_method::inspect_method),

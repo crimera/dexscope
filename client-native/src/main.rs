@@ -44,15 +44,22 @@ Commands:
   diff APK1 APK2 METHOD              (compare original vs patched methods)
   anchors APK (--string TEXT|--method METHOD|--int VALUE|--type CLASS) [--limit N] [--cursor N] [--table]
   anchors [--apk APK ...] (--string TEXT|--method METHOD|--int VALUE|--type CLASS) [--limit N] [--cursor N]
+  find APK "TEXT" [--exact] [--limit N]
+       UI text to code: matching @string resources, the XML that uses them, and the methods
+       that load those ids (or const-string the text). Default is a case-insensitive substring;
+       --exact is case-sensitive equality. --limit caps resource hits (default 20).
+  find [--apk APK ...] "TEXT" [--exact] [--limit N]
   xref APK TARGET [--direction in|out] [--kind method|field|type|all|string]
        [--opcode OPCODE[,OPCODE...]] [--package PREFIX] [--offset OFFSET] [--limit N]
+       [--depth N]   (caller tree, 2-6 levels with entry labels; method/field targets, direction in)
   xref [--apk APK ...] TARGET [--direction in|out] [--kind method|field|type|all|string]
        [--opcode OPCODE[,OPCODE...]] [--package PREFIX] [--offset OFFSET] [--limit N]
   check-stability TARGET APK [APK ...] [--kind string|type|method|integer]
   dry-run APK [APK ...] [--class CLASS] [--name NAME] [--return TYPE]
            [--param TYPE ...] [--string TEXT ...] [--access FLAG ...]
            [--opcode OPCODE ...] [--call METHOD ...] [--field FIELD ...]
-           [--filter KEY=VALUE,... ...] [--fingerprint JSON|FILE] [--limit N] [--table]
+           [--called-by METHOD ...] [--filter KEY=VALUE,... ...] [--fingerprint JSON|FILE]
+           [--limit N] [--table] [--explain]
   registers APK METHOD [--param INDEX] [--value OVERRIDE]
            [--mode register_provider|sound] [--at-index N] [--at-offset OFFSET]
            [--exclude-registers vN,vM] [--simulate-alloc K] [--liveness]
@@ -1166,11 +1173,22 @@ fn main() {
         exit(server::run(tokens));
     }
 
+    let raw_args = match server::handles::resolve_args(raw_args, &socket_paths()) {
+        Ok(args) => args,
+        Err(error) => {
+            eprintln!("dexscope: {}", error);
+            exit(2);
+        }
+    };
+
     let mut json_output = false;
+    let mut hints = env::var("DEXSCOPE_HINTS").map(|v| v.trim() != "0").unwrap_or(true);
     let mut filtered_args = Vec::new();
     for arg in raw_args {
         if arg == "--json" {
             json_output = true;
+        } else if arg == "--no-hints" {
+            hints = false;
         } else if arg == "--version" || arg == "-V" {
             println!("dexscope {}", VERSION);
             exit(0);
@@ -1230,7 +1248,16 @@ fn main() {
 
     let req_res = build_request(&command, &request_tokens, json_output);
     let req = match req_res {
-        Ok(r) => r,
+        Ok(mut r) => {
+            if hints && !json_output && output_file.is_none() && !matches!(command.as_str(), "smali" | "jadx") {
+                if let Some(args) = r.get_mut("args").and_then(|a| a.as_object_mut()) {
+                    if args.get("type").and_then(|t| t.as_str()) != Some("xml") {
+                        args.insert("hints".to_string(), serde_json::json!(true));
+                    }
+                }
+            }
+            r
+        }
         Err(e) => {
             eprintln!("dexscope: {}", e);
             exit(2);
@@ -1697,10 +1724,27 @@ fn build_request(command: &str, tokens: &[String], json: bool) -> Result<serde_j
             }
             Ok(make_request("search_anchors", apks, args, json))
         }
+        "find" => {
+            let opts = parse_options(tokens, &["--limit", "--apk", "--apks"], &["--exact"])?;
+            let (apks, pos) = resolve_apks(&opts, 2)?;
+            if pos.len() != 1 {
+                return Err("find requires APK and TEXT (quote text that contains spaces)".to_string());
+            }
+            let mut args = serde_json::Map::new();
+            args.insert("text".to_string(), serde_json::json!(pos[0]));
+            if opts.flag("--exact") {
+                args.insert("exact".to_string(), serde_json::json!(true));
+            }
+            if let Some(l) = opts.value("--limit") {
+                let limit_num = l.parse::<i64>().map_err(|_| "find --limit requires an integer".to_string())?;
+                args.insert("limit".to_string(), serde_json::json!(limit_num));
+            }
+            Ok(make_request("find_text", apks, args, json))
+        }
         "xref" => {
             let opts = parse_options(
                 tokens,
-                &["--direction", "--kind", "--opcode", "--package", "--offset", "--limit", "--apk", "--apks"],
+                &["--direction", "--kind", "--opcode", "--package", "--offset", "--limit", "--depth", "--apk", "--apks"],
                 &["--table"],
             )?;
             let (apks, pos) = resolve_apks(&opts, 2)?;
@@ -1731,6 +1775,17 @@ fn build_request(command: &str, tokens: &[String], json: bool) -> Result<serde_j
                 if let Ok(limit_num) = l.parse::<i64>() {
                     args.insert("limit".to_string(), serde_json::json!(limit_num));
                 }
+            }
+            if let Some(d) = opts.value("--depth") {
+                let depth = d
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|n| (1..=6).contains(n))
+                    .ok_or_else(|| format!("invalid --depth '{}', must be an integer from 1 to 6", d))?;
+                if depth > 1 && direction == "outgoing" {
+                    return Err("--depth greater than 1 is only available with --direction in".to_string());
+                }
+                args.insert("depth".to_string(), serde_json::json!(depth));
             }
             if opts.flag("--table") {
                 args.insert("table".to_string(), serde_json::json!(true));
