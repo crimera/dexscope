@@ -16,9 +16,12 @@ use reseam_apk::axml::{AxmlAttribute, AxmlDocument, AxmlEvent};
 use reseam_apk::ResValue;
 use serde_json::{Value, json};
 
+mod xml;
+
 use crate::server::Ctx;
 use crate::server::apk;
 use crate::server::wire::{Args, CommandResult, DispatchResult, Failure};
+use xml::{Resources, Value as XmlValue, format_value};
 
 const ANDROID_NS: &str = "http://schemas.android.com/apk/res/android";
 const ANDROID_PREFIX: &str = "android";
@@ -78,6 +81,8 @@ struct Manifest {
     min_sdk_version: Option<i32>,
     target_sdk_version: Option<i32>,
     components: Vec<Component>,
+    /// The serialized document, for `--xml`.
+    xml: Option<String>,
 }
 
 /// One attribute, reduced to the fields the ARSCLib accessors read.
@@ -113,13 +118,10 @@ pub fn manifest(_ctx: &Ctx, args: &Args) -> CommandResult {
     let action = args.optional_string(&["action", "action_filter", "actionFilter"])?;
     let scheme = args.optional_string(&["scheme", "scheme_filter", "schemeFilter"])?;
     let query = args.optional_string(&["query"])?;
-    if target == Target::Xml {
-        // The ARSCLib XML serializer is not ported, so the JVM daemon answers `--xml`.
-        return Err(Failure::forward_to_jvm());
-    }
 
     let path = apk::resolve(&apk)?;
-    let mut manifest = read_manifest(&path, &apk)?;
+    let resources = Resources::new(&path);
+    let mut manifest = read_manifest(&path, &apk, &resources, target == Target::Xml)?;
     let selection = Selection {
         target,
         action: action.as_deref(),
@@ -127,6 +129,11 @@ pub fn manifest(_ctx: &Ctx, args: &Args) -> CommandResult {
         query: query.as_deref(),
     };
     let components = select(std::mem::take(&mut manifest.components), &selection);
+    if let Some(xml) = manifest.xml.take() {
+        let mut structured = structured_output(&apk, &manifest, &components);
+        structured["xml"] = json!(xml);
+        return Ok(DispatchResult::new(structured, xml));
+    }
     let compact = compact_output(&manifest, &components);
     let structured = structured_output(&apk, &manifest, &components);
     Ok(DispatchResult::new(structured, compact))
@@ -163,11 +170,12 @@ fn manifest_failure(apk: &str, detail: &str) -> Failure {
 }
 
 /// Reads and interprets the manifest the way `InspectManifest.inspectLocked` does.
-fn read_manifest(path: &Path, apk: &str) -> Result<Manifest, Failure> {
-    let Some(bytes) = read_manifest_entry(path)? else {
+fn read_manifest(path: &Path, apk: &str, resources: &Resources, want_xml: bool) -> Result<Manifest, Failure> {
+    let Some(bytes) = read_manifest_entry(path, apk)? else {
         return Err(manifest_failure(apk, "AndroidManifest.xml is missing from the APK."));
     };
-    let document = AxmlDocument::parse(&bytes).map_err(|_| Failure::forward_to_jvm())?;
+    let document = AxmlDocument::parse(&bytes)
+        .map_err(|e| manifest_failure(apk, &axml_failure_detail(&bytes, &e.to_string())))?;
     let roots = build_tree(&document);
     let manifest = roots
         .iter()
@@ -178,11 +186,23 @@ fn read_manifest(path: &Path, apk: &str) -> Result<Manifest, Failure> {
         .and_then(Attribute::string_value)
         .ok_or_else(|| manifest_failure(apk, "AndroidManifest.xml does not declare a package name."))?;
 
+    // ARSCLib serializes the document for every target, which fails without a resource
+    // table. The table is only read for `--xml`, and for components whose attributes are
+    // resource references.
+    if want_xml {
+        resources.load().map_err(|e| manifest_failure(apk, &e))?;
+    } else {
+        resources.exists().map_err(|e| manifest_failure(apk, &e))?;
+    }
     let components = match manifest.element("application") {
-        Some(application) => extract_components(&package_name, application)?,
+        Some(application) => extract_components(&package_name, application, resources)?,
         None => Vec::new(),
     };
     Ok(Manifest {
+        xml: want_xml
+            .then(|| xml::serialize(&document, resources))
+            .transpose()
+            .map_err(|e| manifest_failure(apk, &e))?,
         version_code: manifest
             .attribute_by_resource_id(ID_VERSION_CODE)
             .and_then(Attribute::decimal_value),
@@ -202,18 +222,42 @@ fn read_manifest(path: &Path, apk: &str) -> Result<Manifest, Failure> {
     })
 }
 
-/// Reads only the manifest entry. `None` means the APK has no such entry.
-fn read_manifest_entry(path: &Path) -> Result<Option<Vec<u8>>, Failure> {
-    let file = File::open(path).map_err(|_| Failure::forward_to_jvm())?;
-    let mut archive = zip::ZipArchive::new(file).map_err(|_| Failure::forward_to_jvm())?;
+/// Reads only the manifest entry. `None` means the APK has no such entry. ARSCLib reports an
+/// archive without an end record as "Failed to find end record"; the zip crate's other failures
+/// have no ARSCLib text to match, so they carry the zip crate's own message.
+fn read_manifest_entry(path: &Path, apk: &str) -> Result<Option<Vec<u8>>, Failure> {
+    let file = File::open(path).map_err(|e| manifest_failure(apk, &e.to_string()))?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|e| {
+        let detail = match e {
+            zip::result::ZipError::InvalidArchive(_) | zip::result::ZipError::UnsupportedArchive(_) => {
+                "Failed to find end record".to_string()
+            }
+            other => other.to_string(),
+        };
+        manifest_failure(apk, &detail)
+    })?;
     let mut entry = match archive.by_name(MANIFEST_ENTRY) {
         Ok(entry) => entry,
         Err(zip::result::ZipError::FileNotFound) => return Ok(None),
-        Err(_) => return Err(Failure::forward_to_jvm()),
+        Err(e) => return Err(manifest_failure(apk, &e.to_string())),
     };
     let mut bytes = Vec::new();
-    entry.read_to_end(&mut bytes).map_err(|_| Failure::forward_to_jvm())?;
+    entry.read_to_end(&mut bytes).map_err(|e| manifest_failure(apk, &e.to_string()))?;
     Ok(Some(bytes))
+}
+
+/// The text ARSCLib's `IOException` carries for the malformed manifests it rejects at the
+/// chunk header; anything else keeps reseam-apk's own message.
+fn axml_failure_detail(bytes: &[u8], reseam: &str) -> String {
+    if bytes.is_empty() {
+        return "java.io.IOException: Not bin xml: BlockReader: Finished: 0".to_string();
+    }
+    if let Some(size) = bytes.get(4..8).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        && size as usize > bytes.len()
+    {
+        return format!("java.io.IOException: Higher chunk size: {size}, available = {}", bytes.len());
+    }
+    reseam.to_string()
 }
 
 /// Builds the element tree from the document's event stream. Namespace prefixes are tracked
@@ -334,11 +378,8 @@ impl Element {
     }
 
     /// `InspectManifest.attributeValue`: the raw string, else the decoded value, when non-blank.
-    fn attribute_value(&self, name: &str) -> Result<Option<String>, Failure> {
-        match self.attribute(name) {
-            Some(attribute) => attribute.value_or_decoded(),
-            None => Ok(None),
-        }
+    fn attribute_value(&self, name: &str, resources: &Resources) -> Option<String> {
+        self.attribute(name).and_then(|attribute| attribute.value_or_decoded(resources))
     }
 }
 
@@ -354,21 +395,16 @@ impl Attribute {
     }
 
     /// `getValueString`, falling back to `decodeValue` when the raw string is blank or missing.
-    /// The fallback is only reproduced for string values. Reference and other typed values
-    /// are decoded through ARSCLib's resource table, so those answers come from the JVM daemon.
-    fn value_or_decoded(&self) -> Result<Option<String>, Failure> {
+    fn value_or_decoded(&self, resources: &Resources) -> Option<String> {
         if let Some(raw) = self.raw.as_deref().filter(|raw| !raw.trim().is_empty()) {
-            return Ok(Some(raw.to_string()));
+            return Some(raw.to_string());
         }
-        if self.kind == ResValue::STRING {
-            let decoded = self.typed.clone().unwrap_or_default();
-            return Ok((!decoded.trim().is_empty()).then_some(decoded));
-        }
-        Err(Failure::forward_to_jvm())
+        let value = XmlValue { kind: self.kind, data: self.data, attr_id: self.name_id, string: self.typed.as_deref() };
+        format_value(&value, resources).ok().filter(|decoded| !decoded.trim().is_empty())
     }
 }
 
-fn extract_components(package: &str, application: &Element) -> Result<Vec<Component>, Failure> {
+fn extract_components(package: &str, application: &Element, resources: &Resources) -> Result<Vec<Component>, Failure> {
     let mut components = Vec::new();
     for element in &application.children {
         let kind = match element.name.as_str() {
@@ -378,25 +414,25 @@ fn extract_components(package: &str, application: &Element) -> Result<Vec<Compon
             "receiver" => "receiver",
             _ => continue,
         };
-        let Some(raw_name) = element.attribute_value("name")? else {
+        let Some(raw_name) = element.attribute_value("name", resources) else {
             continue;
         };
         let target_activity = if kind == "activity-alias" {
             element
-                .attribute_value("targetActivity")?
+                .attribute_value("targetActivity", resources)
                 .map(|target| full_class_name(package, &target))
         } else {
             None
         };
         let filters = element
             .children_named("intent-filter")
-            .map(extract_filter)
+            .map(|filter| extract_filter(filter, resources))
             .collect::<Result<Vec<_>, _>>()?;
         components.push(Component {
             kind,
             name: full_class_name(package, &raw_name),
             exported: element.attribute("exported").map(|attribute| attribute.data != 0),
-            permission: element.attribute_value("permission")?,
+            permission: element.attribute_value("permission", resources),
             filters,
             target_activity,
         });
@@ -404,19 +440,19 @@ fn extract_components(package: &str, application: &Element) -> Result<Vec<Compon
     Ok(components)
 }
 
-fn extract_filter(element: &Element) -> Result<Filter, Failure> {
+fn extract_filter(element: &Element, resources: &Resources) -> Result<Filter, Failure> {
     let mut filter = Filter::default();
     for child in element.children_named("action") {
-        add_unique(&mut filter.actions, child.attribute_value("name")?);
+        add_unique(&mut filter.actions, child.attribute_value("name", resources));
     }
     for child in element.children_named("category") {
-        add_unique(&mut filter.categories, child.attribute_value("name")?);
+        add_unique(&mut filter.categories, child.attribute_value("name", resources));
     }
     for child in element.children_named("data") {
-        add_unique(&mut filter.schemes, child.attribute_value("scheme")?);
-        add_unique(&mut filter.hosts, child.attribute_value("host")?);
-        add_unique(&mut filter.path_prefixes, child.attribute_value("pathPrefix")?);
-        add_unique(&mut filter.mime_types, child.attribute_value("mimeType")?);
+        add_unique(&mut filter.schemes, child.attribute_value("scheme", resources));
+        add_unique(&mut filter.hosts, child.attribute_value("host", resources));
+        add_unique(&mut filter.path_prefixes, child.attribute_value("pathPrefix", resources));
+        add_unique(&mut filter.mime_types, child.attribute_value("mimeType", resources));
     }
     Ok(filter)
 }
