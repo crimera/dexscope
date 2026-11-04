@@ -1166,11 +1166,22 @@ fn main() {
         exit(server::run(tokens));
     }
 
+    let raw_args = match server::handles::resolve_args(raw_args, &socket_paths()) {
+        Ok(args) => args,
+        Err(error) => {
+            eprintln!("dexscope: {}", error);
+            exit(2);
+        }
+    };
+
     let mut json_output = false;
+    let mut hints = env::var("DEXSCOPE_HINTS").map(|v| v.trim() != "0").unwrap_or(true);
     let mut filtered_args = Vec::new();
     for arg in raw_args {
         if arg == "--json" {
             json_output = true;
+        } else if arg == "--no-hints" {
+            hints = false;
         } else if arg == "--version" || arg == "-V" {
             println!("dexscope {}", VERSION);
             exit(0);
@@ -1230,7 +1241,16 @@ fn main() {
 
     let req_res = build_request(&command, &request_tokens, json_output);
     let req = match req_res {
-        Ok(r) => r,
+        Ok(mut r) => {
+            if hints && !json_output && output_file.is_none() && !matches!(command.as_str(), "smali" | "jadx") {
+                if let Some(args) = r.get_mut("args").and_then(|a| a.as_object_mut()) {
+                    if args.get("type").and_then(|t| t.as_str()) != Some("xml") {
+                        args.insert("hints".to_string(), serde_json::json!(true));
+                    }
+                }
+            }
+            r
+        }
         Err(e) => {
             eprintln!("dexscope: {}", e);
             exit(2);
