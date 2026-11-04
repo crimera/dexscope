@@ -153,7 +153,12 @@ def run_case(case, fmt, apks, jvm_socket, native_socket):
     request["format"] = fmt
     payload = json.dumps(request, ensure_ascii=False).encode("utf-8")
     jvm_raw, jvm_time = send(jvm_socket, payload)
-    jvm_raw = apply_normalize(jvm_raw, case.get("normalize", []))
+    # ${JVM_SOCK} and ${NAT_SOCK} in normalize pairs stand for this run's sockets (see DSP_SOCK_PREFIX).
+    sockets = {"${JVM_SOCK}": jvm_socket, "${NAT_SOCK}": native_socket}
+    pairs = [
+        [sockets.get(old, old), sockets.get(new, new)] for old, new in case.get("normalize", [])
+    ]
+    jvm_raw = apply_normalize(jvm_raw, pairs)
     native_raw, native_time = send(native_socket, payload)
     return jvm_raw, native_raw, jvm_time, native_time
 
