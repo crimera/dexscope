@@ -1,0 +1,51 @@
+{"name":"gi_basic","request":{"cmd":"grep_insns","args":{"package":"com/google/android/libraries/families/","pattern":"invoke-super"},"apk":"${YT}"}}
+{"name":"gi_package_prefix_alias","request":{"cmd":"grep_insns","args":{"package_prefix":"com/google/android/libraries/families/","pattern":"const-string"},"apk":"${YT}"}}
+{"name":"gi_package_descriptor_form","request":{"cmd":"grep_insns","args":{"package":"Lcom/google/android/libraries/families/","pattern":"const-string","limit":5},"apk":"${YT}"}}
+{"name":"gi_package_dotted","request":{"cmd":"grep_insns","args":{"package":"com.google.android.libraries.families","pattern":"const-string","limit":5},"apk":"${YT}"}}
+{"name":"gi_package_class_prefix","request":{"cmd":"grep_insns","args":{"package":"Lcom/google/android/libraries/families/FamilyActivity","pattern":"packed-switch"},"apk":"${YT}"}}
+{"name":"gi_limit_truncated","request":{"cmd":"grep_insns","args":{"package":"com/google/android/libraries/families/","pattern":"move","limit":7},"apk":"${YT}"}}
+{"name":"gi_limit_exact","request":{"cmd":"grep_insns","args":{"package":"com/google/android/libraries/families/","pattern":"packed-switch-payload","limit":1},"apk":"${YT}"}}
+{"name":"gi_no_match","request":{"cmd":"grep_insns","args":{"package":"com/google/android/libraries/families/","pattern":"zzz-never-matches"},"apk":"${YT}"}}
+{"name":"gi_case_insensitive","request":{"cmd":"grep_insns","args":{"package":"com/google/android/libraries/families/","pattern":"INVOKE-STATIC","limit":5},"apk":"${YT}"}}
+{"name":"gi_class_filter","request":{"cmd":"grep_insns","args":{"package":"com/google/android/apps/youtube/app/common/","class_filter":"bottomui","pattern":"const-wide","limit":20},"apk":"${YT}"}}
+{"name":"gi_class_filter_case","request":{"cmd":"grep_insns","args":{"package":"com/google/android/apps/youtube/app/common/","class_filter":"BottomUIContainer","pattern":"array-payload"},"apk":"${YT}"}}
+{"name":"gi_method_name","request":{"cmd":"grep_insns","args":{"package":"com/google/android/libraries/families/","method_name":"onCreate","pattern":"invoke"},"apk":"${YT}"}}
+{"name":"gi_method_name_clinit","request":{"cmd":"grep_insns","args":{"package":"com/google/android/libraries/families/","method_name":"<clinit>","pattern":"sput|sget"},"apk":"${YT}"}}
+{"name":"gi_method_name_no_match","request":{"cmd":"grep_insns","args":{"package":"com/google/android/libraries/families/","method_name":"nosuch","pattern":"invoke"},"apk":"${YT}"}}
+{"name":"gi_label_text","request":{"cmd":"grep_insns","args":{"package":"com/google/android/libraries/families/","pattern":"^:cond_0","limit":6},"apk":"${YT}"}}
+{"name":"gi_label_multiline","request":{"cmd":"grep_insns","args":{"package":"com/google/android/libraries/families/","pattern":":pswitch_[0-9]\\n\\[","limit":4},"apk":"${YT}"}}
+{"name":"gi_array_payload","request":{"cmd":"grep_insns","args":{"package":"com/google/android/apps/youtube/app/common/ui/bottomui/","pattern":"array-payload \\(width","limit":10},"apk":"${YT}"}}
+{"name":"gi_sparse_payload","request":{"cmd":"grep_insns","args":{"package":"com/google/android/apps/youtube/app/extensions/reel/creation/","pattern":"sparse-switch-payload","limit":5},"apk":"${YT}"}}
+{"name":"gi_wide_literal","request":{"cmd":"grep_insns","args":{"package":"com/google/android/apps/youtube/app/common/rendering/","pattern":"const-wide(/high16)? ","limit":10},"apk":"${YT}"}}
+{"name":"gi_const_wide_32","request":{"cmd":"grep_insns","args":{"package":"com/google/android/apps/youtube/app/common/notification/","pattern":"const-wide/32","limit":5},"apk":"${YT}"}}
+{"name":"gi_string_escapes","request":{"cmd":"grep_insns","args":{"package":"com/google/android/apps/youtube/app/","pattern":"const-string[^\\n]*\\\\(n|t|u[0-9a-f]{4})","limit":12},"apk":"${YT}"}}
+{"name":"gi_range_invoke","request":{"cmd":"grep_insns","args":{"package":"com/google/android/apps/youtube/app/application/","pattern":"/range ","limit":8},"apk":"${YT}"}}
+{"name":"gi_empty_register_list","request":{"cmd":"grep_insns","args":{"package":"com/google/android/apps/youtube/app/application/","pattern":"invoke-static , ","limit":5},"apk":"${YT}"}}
+{"name":"gi_filled_new_array","request":{"cmd":"grep_insns","args":{"package":"com/google/android/apps/youtube/app/application/","pattern":"filled-new-array","limit":5},"apk":"${YT}"}}
+{"name":"gi_monitor","request":{"cmd":"grep_insns","args":{"package":"com/google/android/apps/youtube/app/common/devicecapabilities/","pattern":"monitor-","limit":6},"apk":"${YT}"}}
+{"name":"gi_instruction_index","request":{"cmd":"grep_insns","args":{"package":"com/google/android/libraries/families/","pattern":"\\(1[0-9]\\) return","limit":6},"apk":"${YT}"}}
+{"name":"gi_allow_broad_short","request":{"cmd":"grep_insns","args":{"package":"Lisa;","pattern":"return","limit":3,"allow_broad":true},"apk":"${YT}"}}
+{"name":"gi_allow_broad_two_letters","request":{"cmd":"grep_insns","args":{"package":"co","pattern":"monitor-enter","limit":3,"allow_broad":true},"apk":"${YT}"}}
+{"name":"gi_ytm","request":{"cmd":"grep_insns","args":{"package":"com/google/android/apps/youtube/music/activities/","pattern":"invoke-super","limit":10},"apk":"${YTM}"}}
+{"name":"gi_multi_apk","request":{"cmd":"grep_insns","args":{"package":"com/google/android/libraries/families/","pattern":"invoke-super","limit":2,"apks":["${YT}","${YTM}"]}}}
+{"name":"gi_multi_apk_table","request":{"cmd":"grep_insns","args":{"package":"com/google/android/libraries/families/","pattern":"invoke-super","limit":2,"table":true,"apks":["${YT}","${YTM}"]}}}
+{"name":"gi_ytmsplit_no_dex","request":{"cmd":"grep_insns","args":{"package":"com/google/android/libraries/families/","pattern":"return"},"apk":"${YTMSPLIT}"}}
+{"name":"gi_big_scan_all","request":{"cmd":"grep_insns","args":{"package":"com/google/android/apps/youtube/app/watchwhile/","pattern":"^","limit":10000},"apk":"${YT}"}}
+{"name":"gi_class_filter_no_match","request":{"cmd":"grep_insns","args":{"package":"com/google/android/libraries/families/","class_filter":"nonexistent","pattern":"return"},"apk":"${YT}"}}
+{"name":"gi_err_broad_short","request":{"cmd":"grep_insns","args":{"package":"co","pattern":"return"},"apk":"${YT}"}}
+{"name":"gi_err_broad_single_segment","request":{"cmd":"grep_insns","args":{"package":"com","pattern":"return"},"apk":"${YT}"}}
+{"name":"gi_err_broad_descriptor","request":{"cmd":"grep_insns","args":{"package":"Lcom;","pattern":"return"},"apk":"${YT}"}}
+{"name":"gi_err_empty_prefix","request":{"cmd":"grep_insns","args":{"package":"L/;","pattern":"return"},"apk":"${YT}"}}
+{"name":"gi_err_missing_package","request":{"cmd":"grep_insns","args":{"pattern":"return"},"apk":"${YT}"}}
+{"name":"gi_err_missing_pattern","request":{"cmd":"grep_insns","args":{"package":"com/google/android/libraries/families/"},"apk":"${YT}"}}
+{"name":"gi_err_blank_pattern","request":{"cmd":"grep_insns","args":{"package":"com/google/android/libraries/families/","pattern":"  "},"apk":"${YT}"}}
+{"name":"gi_err_limit_zero","request":{"cmd":"grep_insns","args":{"package":"com/google/android/libraries/families/","pattern":"return","limit":0},"apk":"${YT}"}}
+{"name":"gi_err_limit_too_big","request":{"cmd":"grep_insns","args":{"package":"com/google/android/libraries/families/","pattern":"return","limit":10001},"apk":"${YT}"}}
+{"name":"gi_err_limit_type","request":{"cmd":"grep_insns","args":{"package":"com/google/android/libraries/families/","pattern":"return","limit":"ten"},"apk":"${YT}"}}
+{"name":"gi_err_bad_allow_broad","request":{"cmd":"grep_insns","args":{"package":"com/google/android/libraries/families/","pattern":"return","allow_broad":"yes"},"apk":"${YT}"}}
+{"name":"gi_err_blank_class_filter","request":{"cmd":"grep_insns","args":{"package":"com/google/android/libraries/families/","pattern":"return","class_filter":""},"apk":"${YT}"}}
+{"name":"gi_err_blank_method_name","request":{"cmd":"grep_insns","args":{"package":"com/google/android/libraries/families/","pattern":"return","method_name":" "},"apk":"${YT}"}}
+{"name":"gi_err_bad_regex","request":{"cmd":"grep_insns","args":{"package":"com/google/android/libraries/families/","pattern":"(unclosed"},"apk":"${YT}"}}
+{"name":"gi_err_bad_regex_class","request":{"cmd":"grep_insns","args":{"package":"com/google/android/libraries/families/","pattern":"[a-"},"apk":"${YT}"}}
+{"name":"gi_err_missing_apk","request":{"cmd":"grep_insns","args":{"package":"com/google/android/libraries/families/","pattern":"return"}}}
+{"name":"gi_command_alias","request":{"cmd":"grep-insns","args":{"package":"com/google/android/libraries/families/","pattern":"invoke-super","limit":2},"apk":"${YT}"}}

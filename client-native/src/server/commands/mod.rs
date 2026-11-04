@@ -3,9 +3,12 @@ use super::{Ctx, wire::{Args, CommandResult}};
 pub mod anchor_index;
 pub mod anchors;
 pub mod check_stability;
+pub mod disasm;
 pub mod dry_run;
 pub mod find_references;
+pub mod grep_insns;
 pub mod inspect_class;
+pub mod inspect_method;
 pub mod manifest;
 pub mod opcodes;
 pub mod search_classes;
@@ -17,7 +20,9 @@ pub fn lookup(command: &str) -> Option<Op> {
     match command {
         // Native handlers are registered here as each command is ported.
         "find_references" => Some(find_references::find_references),
+        "grep_insns" => Some(grep_insns::grep_insns),
         "inspect_class" => Some(inspect_class::inspect_class),
+        "inspect_method" => Some(inspect_method::inspect_method),
         "manifest" => Some(manifest::manifest),
         "search_anchors" => Some(anchors::search_anchors),
         "search_classes" => Some(search_classes::search_classes),
