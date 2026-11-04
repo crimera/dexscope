@@ -1,0 +1,29 @@
+{"name": "ctor_simple_two_objects", "request": {"cmd": "ctor_fields", "apk": "${YT}", "args": {"class": "Landroidx/activity/result/IntentSenderRequest;"}}}
+{"name": "ctor_four_params_with_ints", "request": {"cmd": "ctor_fields", "apk": "${YT}", "args": {"class": "Lcom/google/android/apps/youtube/app/common/ui/bottomui/YouTubeSnackbar;"}}}
+{"name": "ctor_wide_params", "request": {"cmd": "ctor_fields", "apk": "${YT}", "args": {"class": "Lcom/google/android/apps/youtube/app/extensions/reel/creation/shorts/effects/$AutoValue_VisualRemixPlayerState;"}}}
+{"name": "ctor_two_constructors", "request": {"cmd": "ctor_fields", "apk": "${YT}", "args": {"class": "Lcom/google/android/apps/youtube/app/common/ui/navigation/PaneBackStack$BackStackEntry;"}}}
+{"name": "ctor_three_constructors", "request": {"cmd": "ctor_fields", "apk": "${YT}", "args": {"class": "Lcom/google/android/apps/youtube/app/common/player/overlay/InlineTimeBarWrapper;"}}}
+{"name": "ctor_big_branchy_string", "request": {"cmd": "ctor_fields", "apk": "${YT}", "args": {"class": "Labbn;"}}}
+{"name": "ctor_view_with_attrs", "request": {"cmd": "ctor_fields", "apk": "${YT}", "args": {"class": "Lcom/google/android/apps/youtube/app/common/tutorial/ClingView;"}}}
+{"name": "ctor_view_three_args", "request": {"cmd": "ctor_fields", "apk": "${YT}", "args": {"class": "Lcom/google/android/apps/youtube/app/extensions/reel/creation/shorts/edit/timeline/AudioTrackView;"}}}
+{"name": "ctor_six_provider_params", "request": {"cmd": "ctor_fields", "apk": "${YT}", "args": {"class": "Lcom/google/android/apps/youtube/app/extensions/blocks/YoutubeActivityContainer;"}}}
+{"name": "ctor_many_params_with_float", "request": {"cmd": "ctor_fields", "apk": "${YT}", "args": {"class": "Laabc;"}}}
+{"name": "ctor_desugared_with_long", "request": {"cmd": "ctor_fields", "apk": "${YT}", "args": {"class": "Lj$/desugar/sun/nio/fs/c;"}}}
+{"name": "ctor_player_ad_big", "request": {"cmd": "ctor_fields", "apk": "${YT}", "args": {"class": "Laacr;"}}}
+{"name": "ctor_obfuscated_two_ctors", "request": {"cmd": "ctor_fields", "apk": "${YT}", "args": {"class": "Labbi;"}}}
+{"name": "ctor_obfuscated_two_ctors_b", "request": {"cmd": "ctor_fields", "apk": "${YT}", "args": {"class": "Labcb;"}}}
+{"name": "ctor_enum_class", "request": {"cmd": "ctor_fields", "apk": "${YT}", "args": {"class": "Laacw;"}}}
+{"name": "ctor_named_enum", "request": {"cmd": "ctor_fields", "apk": "${YT}", "args": {"class": "Lcom/google/android/libraries/elements/interfaces/AlignItems;"}}}
+{"name": "ctor_ytm_class", "request": {"cmd": "ctor_fields", "apk": "${YTM}", "args": {"class": "Laabc;"}}}
+{"name": "ctor_annotation_no_constructors", "request": {"cmd": "ctor_fields", "apk": "${YT}", "args": {"class": "Landroidx/annotation/Keep;"}}}
+{"name": "ctor_class_not_found", "request": {"cmd": "ctor_fields", "apk": "${YT}", "args": {"class": "Lcom/example/Missing;"}}}
+{"name": "ctor_alias_class_descriptor", "request": {"cmd": "ctor_fields", "apk": "${YT}", "args": {"class_descriptor": "Landroidx/activity/result/IntentSenderRequest;"}}}
+{"name": "ctor_alias_descriptor", "request": {"cmd": "ctor_fields", "apk": "${YT}", "args": {"descriptor": "Landroidx/activity/result/IntentSenderRequest;"}}}
+{"name": "ctor_dotted_name", "request": {"cmd": "ctor_fields", "apk": "${YT}", "args": {"class": "androidx.activity.result.IntentSenderRequest"}}}
+{"name": "ctor_missing_class", "request": {"cmd": "ctor_fields", "apk": "${YT}", "args": {}}}
+{"name": "ctor_blank_class", "request": {"cmd": "ctor_fields", "apk": "${YT}", "args": {"class": ""}}}
+{"name": "ctor_class_not_string", "request": {"cmd": "ctor_fields", "apk": "${YT}", "args": {"class": ["x"]}}}
+{"name": "ctor_command_alias_dash", "request": {"cmd": "ctor-fields", "apk": "${YT}", "args": {"class": "Landroidx/activity/result/IntentSenderRequest;"}}}
+{"name": "ctor_multi_apk", "request": {"cmd": "ctor_fields", "args": {"apks": ["${YT}", "${YTM}"], "class": "Laabc;"}}}
+{"name": "ctor_multi_apk_table", "request": {"cmd": "ctor_fields", "args": {"apks": ["${YT}", "${YTM}"], "table": true, "class": "Landroidx/activity/result/IntentSenderRequest;"}}}
+{"name": "ctor_split_bundle_no_dex", "request": {"cmd": "ctor_fields", "apk": "${YTMSPLIT}", "args": {"class": "Landroidx/activity/result/IntentSenderRequest;"}}}

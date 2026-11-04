@@ -2,13 +2,17 @@ use super::{Ctx, wire::{Args, CommandResult}};
 
 pub mod anchor_index;
 pub mod anchors;
+pub mod cfg;
 pub mod check_stability;
+pub mod ctor_fields;
 pub mod dry_run;
+pub mod enum_constants;
 pub mod find_references;
 pub mod inspect_class;
 pub mod manifest;
 pub mod opcodes;
 pub mod search_classes;
+pub mod trace_arg;
 
 pub type Op = fn(&Ctx, &Args) -> CommandResult;
 
@@ -16,11 +20,14 @@ pub type Op = fn(&Ctx, &Args) -> CommandResult;
 pub fn lookup(command: &str) -> Option<Op> {
     match command {
         // Native handlers are registered here as each command is ported.
+        "ctor_fields" => Some(ctor_fields::ctor_fields),
+        "enum" => Some(enum_constants::enum_constants),
         "find_references" => Some(find_references::find_references),
         "inspect_class" => Some(inspect_class::inspect_class),
         "manifest" => Some(manifest::manifest),
         "search_anchors" => Some(anchors::search_anchors),
         "search_classes" => Some(search_classes::search_classes),
+        "trace_arg" => Some(trace_arg::trace_arg),
         _ => None,
     }
 }
