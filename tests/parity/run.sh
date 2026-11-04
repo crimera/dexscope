@@ -27,8 +27,9 @@ YTM_APK=/Volumes/realme/Dev/morphe/downloads/youtube-music-8.51.51.apk
 # youtube-music-8.47.56.apk is a split bundle with no DEX in the outer archive, so it answers NO_DEX.
 # Cases that test that error row use ${YTMSPLIT}; ${YTM} is a full APK with classes*.dex.
 YTMSPLIT_APK=/Volumes/realme/Dev/morphe/downloads/youtube-music-8.47.56.apk
-# No FIX fixture: no small APK exists as a file (cli-smoke-fixture/ is empty and
-# src/test builds its APKs at runtime), so no case uses ${FIX}.
+# FIX is a tiny generated APK (see fixtures/make-fixture.sh) with Compose, Kotlin $default, wide-parameter and
+# huge-frame methods that the YouTube APKs lack; the analyze_registers cases use it.
+FIX_APK="$HERE/fixtures/registers.apk"
 
 PING='{"id":"1","cmd":"ping"}'
 SHUTDOWN='{"id":"1","cmd":"shutdown"}'
@@ -52,7 +53,7 @@ rpc() {
   python3 -I -c "$RPC_SRC" "$1" "$2" "$3"
 }
 
-for path in "$YT_APK" "$YTM_APK" "$YTMSPLIT_APK"; do
+for path in "$YT_APK" "$YTM_APK" "$YTMSPLIT_APK" "$FIX_APK"; do
   if [ ! -f "$path" ]; then
     echo "missing APK: $path" >&2
     exit 1
@@ -191,7 +192,7 @@ if [ "$ready" -ne 1 ]; then
 fi
 
 PARITY_ARGS=(--jvm-socket "$JVM_SOCK" --native-socket "$NAT_SOCK" --apk "YT=$YT_APK" --apk "YTM=$YTM_APK" \
-  --apk "YTMSPLIT=$YTMSPLIT_APK")
+  --apk "YTMSPLIT=$YTMSPLIT_APK" --apk "FIX=$FIX_APK")
 HAS_CASES=0
 for arg in "$@"; do
   case "$arg" in

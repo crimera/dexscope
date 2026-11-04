@@ -1,5 +1,6 @@
 use super::{Ctx, wire::{Args, CommandResult}};
 
+pub mod analyze_registers;
 pub mod anchor_index;
 pub mod anchors;
 pub mod cfg;
@@ -28,6 +29,7 @@ pub type Op = fn(&Ctx, &Args) -> CommandResult;
 pub fn lookup(command: &str) -> Option<Op> {
     match command {
         // Native handlers are registered here as each command is ported.
+        "analyze_registers" => Some(analyze_registers::analyze_registers),
         "ctor_fields" => Some(ctor_fields::ctor_fields),
         "enum" => Some(enum_constants::enum_constants),
         "find_references" => Some(find_references::find_references),
