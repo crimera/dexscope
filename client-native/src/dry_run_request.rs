@@ -19,9 +19,9 @@ use crate::server::wire::safe_message;
 /// Value options of `dry-run`, as `DexscopeClient.kt` declares them.
 pub(crate) const VALUE_OPTIONS: &[&str] = &[
     "--class", "--name", "--return", "--param", "--string", "--access", "--opcode", "--call", "--field", "--literal",
-    "--filter", "--fingerprint", "--limit", "--apk", "--apks",
+    "--filter", "--fingerprint", "--limit", "--apk", "--apks", "--called-by",
 ];
-pub(crate) const FLAG_OPTIONS: &[&str] = &["--table"];
+pub(crate) const FLAG_OPTIONS: &[&str] = &["--table", "--explain"];
 
 const MAX_CLI_TOKENS: usize = 256;
 const MAX_CLI_TOKEN_LENGTH: usize = 16 * 1024;
@@ -315,6 +315,13 @@ pub(crate) fn fingerprint_args(tokens: &[String], opts: &OptionBag) -> Result<Ma
     }
     if opts.flag("--table") {
         args.insert("table".to_string(), json!(true));
+    }
+    let called_by = opts.all_values("--called-by");
+    if !called_by.is_empty() {
+        args.insert("called_by".to_string(), json!(called_by));
+    }
+    if opts.flag("--explain") {
+        args.insert("explain".to_string(), json!(true));
     }
     Ok(args)
 }

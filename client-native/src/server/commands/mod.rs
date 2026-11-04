@@ -3,6 +3,7 @@ use super::{Ctx, wire::{Args, CommandResult}};
 pub mod anchor_index;
 pub mod anchors;
 pub mod check_stability;
+pub mod disambiguate;
 pub mod dry_run;
 pub mod find_references;
 pub mod inspect_class;
