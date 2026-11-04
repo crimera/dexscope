@@ -4,6 +4,7 @@ pub mod anchor_index;
 pub mod anchors;
 pub mod check_stability;
 pub mod disasm;
+pub mod diff_methods;
 pub mod dry_run;
 pub mod find_references;
 pub mod grep_insns;
@@ -12,6 +13,8 @@ pub mod inspect_method;
 pub mod manifest;
 pub mod opcodes;
 pub mod search_classes;
+pub mod stack;
+pub mod verify_hook;
 
 pub type Op = fn(&Ctx, &Args) -> CommandResult;
 
@@ -26,6 +29,8 @@ pub fn lookup(command: &str) -> Option<Op> {
         "manifest" => Some(manifest::manifest),
         "search_anchors" => Some(anchors::search_anchors),
         "search_classes" => Some(search_classes::search_classes),
+        "stack" => Some(stack::stack),
+        "verify_hook" => Some(verify_hook::verify_hook),
         _ => None,
     }
 }
@@ -35,6 +40,7 @@ pub fn lookup(command: &str) -> Option<Op> {
 pub fn lookup_whole(command: &str) -> Option<Op> {
     match command {
         "check_anchor_stability" => Some(check_stability::check_anchor_stability),
+        "diff_methods" => Some(diff_methods::diff_methods),
         "dry_run_fingerprint" => Some(dry_run::dry_run_fingerprint),
         _ => None,
     }

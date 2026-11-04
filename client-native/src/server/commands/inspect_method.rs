@@ -58,6 +58,29 @@ fn invalid(code: &str, message: &str, recovery: &str) -> Failure {
     Failure::new(code, message, recovery)
 }
 
+/// The DEX file and bytecode-bearing method `InspectMethod.inspect` resolves for `class_descriptor` and
+/// `method_signature`, with the same failures. Shared by the commands that reuse it (`stack`, `verify_hook`).
+pub(crate) fn locate_method<'a>(
+    loaded: &'a crate::server::apk::LoadedApk,
+    apk: &str,
+    class_descriptor: &str,
+    method_signature: &str,
+) -> Result<(&'a reseam_dex::DexFile, super::disasm::MethodEntry), Failure> {
+    let class = resolve_class(loaded, class_descriptor, apk)?;
+    let dex = loaded.dex(class);
+    let entry = resolve_method(dex, class.index, class_descriptor, method_signature)?;
+    if !entry.has_bytecode() {
+        return Err(invalid(
+            "METHOD_NO_IMPLEMENTATION",
+            &format!(
+                "Method '{method_signature}' in class '{class_descriptor}' has no inspectable bytecode implementation."
+            ),
+            "Choose a concrete, non-native method with a DEX code item.",
+        ));
+    }
+    Ok((dex, entry))
+}
+
 /// `inspect_method`. Reads the arguments in the order `dispatchInspectMethod` does.
 pub fn inspect_method(ctx: &Ctx, args: &Args) -> CommandResult {
     let (class_descriptor, method_signature) = split_method_arguments(args, None, &["method_signature", "method"])?;
