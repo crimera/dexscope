@@ -46,6 +46,7 @@ Commands:
   anchors [--apk APK ...] (--string TEXT|--method METHOD|--int VALUE|--type CLASS) [--limit N] [--cursor N]
   xref APK TARGET [--direction in|out] [--kind method|field|type|all|string]
        [--opcode OPCODE[,OPCODE...]] [--package PREFIX] [--offset OFFSET] [--limit N]
+       [--depth N]   (caller tree, 2-6 levels with entry labels; method/field targets, direction in)
   xref [--apk APK ...] TARGET [--direction in|out] [--kind method|field|type|all|string]
        [--opcode OPCODE[,OPCODE...]] [--package PREFIX] [--offset OFFSET] [--limit N]
   check-stability TARGET APK [APK ...] [--kind string|type|method|integer]
@@ -1700,7 +1701,7 @@ fn build_request(command: &str, tokens: &[String], json: bool) -> Result<serde_j
         "xref" => {
             let opts = parse_options(
                 tokens,
-                &["--direction", "--kind", "--opcode", "--package", "--offset", "--limit", "--apk", "--apks"],
+                &["--direction", "--kind", "--opcode", "--package", "--offset", "--limit", "--depth", "--apk", "--apks"],
                 &["--table"],
             )?;
             let (apks, pos) = resolve_apks(&opts, 2)?;
@@ -1731,6 +1732,17 @@ fn build_request(command: &str, tokens: &[String], json: bool) -> Result<serde_j
                 if let Ok(limit_num) = l.parse::<i64>() {
                     args.insert("limit".to_string(), serde_json::json!(limit_num));
                 }
+            }
+            if let Some(d) = opts.value("--depth") {
+                let depth = d
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|n| (1..=6).contains(n))
+                    .ok_or_else(|| format!("invalid --depth '{}', must be an integer from 1 to 6", d))?;
+                if depth > 1 && direction == "outgoing" {
+                    return Err("--depth greater than 1 is only available with --direction in".to_string());
+                }
+                args.insert("depth".to_string(), serde_json::json!(depth));
             }
             if opts.flag("--table") {
                 args.insert("table".to_string(), serde_json::json!(true));

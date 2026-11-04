@@ -26,6 +26,8 @@ use crate::server::Ctx;
 use crate::server::apk::{ClassRef, LoadedApk};
 use crate::server::wire::{Args, CommandResult, DispatchResult, Failure, compact_no_matches, safe_message};
 
+mod callers;
+
 const DEFAULT_OFFSET: i32 = 0;
 const DEFAULT_LIMIT: i32 = 25;
 const MAX_LIMIT: i32 = 500;
@@ -135,9 +137,17 @@ struct Descriptor {
 /// `FindReferences.find` do, then answers from the in-memory path.
 pub fn find_references(ctx: &Ctx, args: &Args) -> CommandResult {
     if args.optional_string(&["kind"])?.is_some_and(|kind| kind.eq_ignore_ascii_case("string")) {
+        if args.int("depth", 1)? > 1 {
+            return Err(Failure::invalid_argument("--depth is not available with --kind string."));
+        }
         return string_lookup(ctx, args);
     }
     let mut request = parse_request(args)?;
+    let depth = parse_depth(args, &request)?;
+    if depth >= 2 {
+        // The tree has its own default limit; an explicit `limit` is still clamped by `validate`.
+        request.limit = i64::from(args.optional_int("limit")?.unwrap_or(callers::DEFAULT_LIMIT));
+    }
     validate(&mut request)?;
     let table = args.boolean("table", false)?;
 
@@ -151,6 +161,14 @@ pub fn find_references(ctx: &Ctx, args: &Args) -> CommandResult {
         None => parse_descriptor(&request.target, request.kind)?,
     };
     let resolution = resolve(&loaded, parsed, request.direction, &request.apk)?;
+    if depth >= 2 {
+        if resolution.target.kind == RefKind::Type || resolution.target.signature.is_none() {
+            return Err(Failure::invalid_argument(
+                "--depth needs a full method descriptor (Lcls;->name(params)ret) or a field descriptor target.",
+            ));
+        }
+        return callers::callers_tree(&loaded, &resolution.target, depth as usize, request.limit as usize);
+    }
     let filter = OpcodeFilter::parse(&request.opcode_filter)?;
     if api20_hazard(&loaded) {
         return Err(Failure::forward_to_jvm());
@@ -160,6 +178,27 @@ pub fn find_references(ctx: &Ctx, args: &Args) -> CommandResult {
         Direction::Outgoing => outgoing_page(&loaded, &resolution, &request, &filter)?,
     };
     respond(&request, &resolution.target, window, table)
+}
+
+/// The `depth` argument: 1 keeps the one-level listing; 2..=6 asks for a caller tree.
+fn parse_depth(args: &Args, request: &Request) -> Result<i32, Failure> {
+    let depth = args.int("depth", 1)?;
+    if !(1..=callers::MAX_DEPTH).contains(&depth) {
+        return Err(Failure::invalid_argument(format!("depth must be between 1 and {}.", callers::MAX_DEPTH)));
+    }
+    if depth >= 2 {
+        if request.direction == Direction::Outgoing {
+            return Err(Failure::new(
+                "INVALID_ARGUMENT",
+                "--depth greater than 1 is only available with --direction in (callers).",
+                "Drop --depth, or use --direction in.",
+            ));
+        }
+        if matches!(request.kind, Kind::Type | Kind::All) {
+            return Err(Failure::invalid_argument("--depth needs a method or field target (--kind method|field)."));
+        }
+    }
+    Ok(depth)
 }
 
 /// The `kind=string` branch of `dispatchFindReferences`: search_anchors' STRING search, with the target as
