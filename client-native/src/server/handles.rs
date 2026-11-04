@@ -187,7 +187,9 @@ fn annotate_line(
     for (start, end, kind) in spans {
         out.push_str(&line[cursor..start]);
         cursor = end;
-        if !tagged_before(&line[..start]) {
+        // A quoted descriptor is a copy-pasteable argument (e.g. `--called-by 'L..;->m()V'`); tagging it would break the paste.
+        let quoted = line[..start].ends_with(['\'', '"']);
+        if !quoted && !tagged_before(&line[..start]) {
             if let Some(n) = inner.handle(&line[start..end], fresh) {
                 out.push_str(&format!("@{n} "));
                 first.get_or_insert((kind, n));
@@ -209,6 +211,13 @@ mod tests {
         let t = Table::in_memory();
         let out = t.annotate(&format!("  caller {M} at +4"));
         assert_eq!(out, format!("  caller @1 {M} at +4\nnext: inspect-method @1 | xref @1 --depth 3"));
+    }
+
+    #[test]
+    fn quoted_descriptors_stay_pasteable() {
+        let t = Table::in_memory();
+        let out = t.annotate(&format!("to pick {M}: --called-by '{M}'"));
+        assert_eq!(out, format!("to pick @1 {M}: --called-by '{M}'\nnext: inspect-method @1 | xref @1 --depth 3"));
     }
 
     #[test]
