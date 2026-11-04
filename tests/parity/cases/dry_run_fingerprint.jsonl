@@ -1,0 +1,45 @@
+{"name": "dry_run_name_return_params", "request": {"cmd": "dry_run_fingerprint", "apk": "${YT}", "args": {"name": "onCreate", "return_type": "V", "parameters": ["Landroid/os/Bundle;"], "limit": 3}}}
+{"name": "dry_run_name_table", "request": {"cmd": "dry_run_fingerprint", "apk": "${YT}", "args": {"name": "onCreate", "return_type": "V", "parameters": ["Landroid/os/Bundle;"], "table": true}}}
+{"name": "dry_run_defining_class_exact", "request": {"cmd": "dry_run_fingerprint", "apk": "${YT}", "args": {"defining_class": "Laexf;", "name": "onCreate", "limit": 5}}}
+{"name": "dry_run_defining_class_prefix", "request": {"cmd": "dry_run_fingerprint", "apk": "${YT}", "args": {"defining_class": "Lcom/google/android/apps/youtube/app/watchwhile/", "name": "onCreate", "limit": 4}}}
+{"name": "dry_run_defining_class_dotted", "request": {"cmd": "dry_run_fingerprint", "apk": "${YT}", "args": {"defining_class": "com.google.android.apps.youtube.app.watchwhile.MainActivity", "limit": 3}}}
+{"name": "dry_run_return_any_object", "request": {"cmd": "dry_run_fingerprint", "apk": "${YT}", "args": {"return_type": "L", "parameters": ["I"], "limit": 3}}}
+{"name": "dry_run_return_array_and_wildcards", "request": {"cmd": "dry_run_fingerprint", "apk": "${YT}", "args": {"return_type": "[B", "parameters": ["*", "?"], "limit": 2}}}
+{"name": "dry_run_access_flags_static_final", "request": {"cmd": "dry_run_fingerprint", "apk": "${YT}", "args": {"access_flags": ["public", "static", "final"], "return_type": "Ljava/lang/String;", "limit": 2}}}
+{"name": "dry_run_access_flags_declared_sync", "request": {"cmd": "dry_run_fingerprint", "apk": "${YT}", "args": {"access_flags": ["declared-synchronized"], "limit": 2}}}
+{"name": "dry_run_access_flags_declared_sync_underscore", "request": {"cmd": "dry_run_fingerprint", "apk": "${YT}", "args": {"access_flags": ["declared_synchronized"], "limit": 2}}}
+{"name": "dry_run_access_flags_declared_sync_mixed_case", "request": {"cmd": "dry_run_fingerprint", "apk": "${YT}", "args": {"access_flags": ["DECLARED-SYNCHRONIZED", "public"], "limit": 2}}}
+{"name": "dry_run_access_flags_declared_sync_mismatch", "request": {"cmd": "dry_run_fingerprint", "apk": "${YT}", "args": {"access_flags": ["declared-synchronized", "static"], "limit": 2}}}
+{"name": "dry_run_strings_contains", "request": {"cmd": "dry_run_fingerprint", "apk": "${YT}", "args": {"strings": ["Failed to load"], "limit": 2}}}
+{"name": "dry_run_strings_sequence_missing", "request": {"cmd": "dry_run_fingerprint", "apk": "${YT}", "args": {"name": "onCreate", "strings": ["zzzmissing", "Failed"], "limit": 2}}}
+{"name": "dry_run_filter_opcode_only", "request": {"cmd": "dry_run_fingerprint", "apk": "${YT}", "args": {"filters": [{"opcode": "invoke-static"}], "limit": 2}}}
+{"name": "dry_run_filter_string_exact", "request": {"cmd": "dry_run_fingerprint", "apk": "${YT}", "args": {"filters": [{"string": "Failed to load"}], "limit": 2}}}
+{"name": "dry_run_filter_method_call", "request": {"cmd": "dry_run_fingerprint", "apk": "${YT}", "args": {"filters": [{"method_call": "->toString()"}], "limit": 2}}}
+{"name": "dry_run_filter_field_access", "request": {"cmd": "dry_run_fingerprint", "apk": "${YT}", "args": {"filters": [{"field_access": "Ljava/lang/System;->out"}], "limit": 2}}}
+{"name": "dry_run_filter_literal_resource_hex", "request": {"cmd": "dry_run_fingerprint", "apk": "${YT}", "args": {"filters": [{"opcode": "const", "literal": "0x7f1402dc"}], "limit": 3}}}
+{"name": "dry_run_filter_literal_negative", "request": {"cmd": "dry_run_fingerprint", "apk": "${YT}", "args": {"filters": [{"literal": -1}], "limit": 2}}}
+{"name": "dry_run_filter_literal_wide_decimal", "request": {"cmd": "dry_run_fingerprint", "apk": "${YT}", "args": {"filters": [{"opcode": "const-wide", "literal": 2}], "limit": 2}}}
+{"name": "dry_run_filter_literal_whole_float", "request": {"cmd": "dry_run_fingerprint", "apk": "${YT}", "args": {"filters": [{"literal": 1.0}], "limit": 2}}}
+{"name": "dry_run_filter_sequence_immediately", "request": {"cmd": "dry_run_fingerprint", "apk": "${YT}", "args": {"name": "onCreate", "filters": [{"opcode": "invoke-super"}, {"opcode": "return-void", "location": "immediately"}], "limit": 2}}}
+{"name": "dry_run_filter_sequence_within", "request": {"cmd": "dry_run_fingerprint", "apk": "${YT}", "args": {"filters": [{"opcode": "const-string"}, {"opcode": "invoke-static", "location": "within:3"}], "limit": 2}}}
+{"name": "dry_run_filter_sequence_first", "request": {"cmd": "dry_run_fingerprint", "apk": "${YT}", "args": {"filters": [{"opcode": "const-string", "location": "first"}, {"opcode": "return-object"}], "limit": 2}}}
+{"name": "dry_run_filter_range_invoke", "request": {"cmd": "dry_run_fingerprint", "apk": "${YT}", "args": {"filters": [{"opcode": "invoke-virtual/range"}], "limit": 2}}}
+{"name": "dry_run_filter_payload_opcodes", "request": {"cmd": "dry_run_fingerprint", "apk": "${YT}", "args": {"filters": [{"opcode": "packed-switch"}, {"opcode": "packed-switch-payload", "location": "within:4"}], "limit": 3}}}
+{"name": "dry_run_filter_array_payload", "request": {"cmd": "dry_run_fingerprint", "apk": "${YT}", "args": {"filters": [{"opcode": "fill-array-data"}], "limit": 3}}}
+{"name": "dry_run_filter_odex_opcode_name", "request": {"cmd": "dry_run_fingerprint", "apk": "${YT}", "args": {"filters": [{"opcode": "iget-volatile"}], "limit": 3}}}
+{"name": "dry_run_filter_type_ops", "request": {"cmd": "dry_run_fingerprint", "apk": "${YT}", "args": {"filters": [{"opcode": "new-instance"}, {"opcode": "check-cast", "location": "within:6"}], "limit": 2}}}
+{"name": "dry_run_filter_no_match", "request": {"cmd": "dry_run_fingerprint", "apk": "${YT}", "args": {"filters": [{"opcode": "packed-switch"}, {"method_call": "->nonexistentMethodXyz()"}], "limit": 2}}}
+{"name": "dry_run_combined_all_fields", "request": {"cmd": "dry_run_fingerprint", "apk": "${YT}", "args": {"name": "onCreate", "return_type": "V", "parameters": ["Landroid/os/Bundle;"], "access_flags": ["protected"], "filters": [{"opcode": "invoke-super", "method_call": "->onCreate(Landroid/os/Bundle;)V"}], "limit": 3}}}
+{"name": "dry_run_limit_one", "request": {"cmd": "dry_run_fingerprint", "apk": "${YT}", "args": {"name": "onCreate", "return_type": "V", "limit": 1}}}
+{"name": "dry_run_limit_max", "request": {"cmd": "dry_run_fingerprint", "apk": "${YT}", "args": {"name": "onCreate", "limit": 100}}}
+{"name": "dry_run_multi_apk_duplicate_table", "request": {"cmd": "dry_run_fingerprint", "apk": "${YT}", "args": {"apks": ["${YT}", "${YT}"], "name": "onCreate", "parameters": ["Landroid/os/Bundle;"], "table": true}}}
+{"name": "dry_run_multi_apk_with_ytm", "request": {"cmd": "dry_run_fingerprint", "apk": "${YT}", "args": {"apks": ["${YT}", "${YTM}"], "name": "onCreate", "limit": 1}}}
+{"name": "dry_run_err_unknown_opcode", "request": {"cmd": "dry_run_fingerprint", "apk": "${YT}", "args": {"filters": [{"opcode": "not-an-op"}]}}}
+{"name": "dry_run_err_first_not_first", "request": {"cmd": "dry_run_fingerprint", "apk": "${YT}", "args": {"filters": [{"opcode": "nop"}, {"opcode": "nop", "location": "first"}]}}}
+{"name": "dry_run_err_literal_invalid", "request": {"cmd": "dry_run_fingerprint", "apk": "${YT}", "args": {"filters": [{"literal": "abc"}]}}}
+{"name": "dry_run_err_location_negative", "request": {"cmd": "dry_run_fingerprint", "apk": "${YT}", "args": {"filters": [{"opcode": "nop"}, {"opcode": "nop", "location": "within:-1"}]}}}
+{"name": "dry_run_err_limit_zero", "request": {"cmd": "dry_run_fingerprint", "apk": "${YT}", "args": {"name": "onCreate", "limit": 0}}}
+{"name": "dry_run_err_no_fields", "request": {"cmd": "dry_run_fingerprint", "apk": "${YT}", "args": {}}}
+{"name": "dry_run_err_bad_access_flag", "request": {"cmd": "dry_run_fingerprint", "apk": "${YT}", "args": {"access_flags": ["sparkle"]}}}
+{"name": "dry_run_err_nonexistent_apk", "request": {"cmd": "dry_run_fingerprint", "apk": "/nonexistent/dry-run-missing.apk", "args": {"name": "onCreate"}}}
+{"name": "dry_run_escape_control_characters", "request": {"cmd": "dry_run_fingerprint", "apk": "${YT}", "args": {"name": "on\u0001\u001fCr\tea\"t\b\fé/\\x\\u001f", "limit": 1}}}

@@ -8,6 +8,7 @@ import app.dexscope.analysis.compactNoMatches
 import app.dexscope.analysis.DexAnalysisFailure
 import app.dexscope.analysis.DexRepository
 import app.dexscope.analysis.DiffMethods
+import app.dexscope.analysis.DumpClassSmali
 import app.dexscope.analysis.DeobfuscateStackTrace
 import app.dexscope.analysis.DryRunFingerprint
 import app.dexscope.analysis.ConstructorFields
@@ -156,6 +157,7 @@ class DaemonServer(
     private val diffMethods = DiffMethods(dexRepository, dryRunFingerprint)
     private val searchClasses = SearchClasses(dexRepository)
     private val inspectClass = InspectClass(dexRepository)
+    private val dumpClassSmali = DumpClassSmali(dexRepository)
     private val inspectManifest = InspectManifest(dexRepository)
     private val inspectMethod = InspectMethod(dexRepository)
     private val verifyHook = VerifyHook(inspectMethod)
@@ -586,7 +588,7 @@ class DaemonServer(
                 FailureInfo(
                     code = "RESPONSE_TOO_LARGE",
                     message = "The response exceeds the maximum of $MAX_RESPONSE_BYTES bytes.",
-                    recovery = "Request a narrower result or use a smaller limit.",
+                    recovery = "The result exceeded the maximum supported response size. For class output, inspect one method with inspect-method if that is sufficient.",
                     status = 413,
                     retryable = false,
                     diagnostics = null,
@@ -852,6 +854,7 @@ class DaemonServer(
         return when (command) {
             "search_classes" -> dispatchForApks(args, ::dispatchSearchClasses)
             "inspect_class" -> dispatchForApks(args, ::dispatchInspectClass)
+            "smali" -> dispatchSmali(args)
             "manifest" -> dispatchForApks(args, ::dispatchManifest)
             "inspect_method" -> dispatchForApks(
                 Arguments(args.asMutableMap().apply {
@@ -1143,6 +1146,24 @@ class DaemonServer(
         val compact = (response as? InspectClass.Inspection)?.let(::compactInspectClass)
             ?: mapper.writeValueAsString(response.toStructuredContent())
         return DispatchResult(response.toStructuredContent(), compact)
+    }
+
+    private fun dispatchSmali(args: Arguments): DispatchResult {
+        val apks = requestedApks(args)
+        if (apks.size != 1) {
+            throw DaemonFailure(
+                code = "INVALID_ARGUMENT",
+                message = "smali requires exactly one APK.",
+                recovery = "Provide one APK path, either positionally or with --apk.",
+            )
+        }
+        val response = dumpClassSmali.dump(
+            DumpClassSmali.Request(
+                apk = apks.single(),
+                classDescriptor = classDescriptorArgument(args),
+            ),
+        )
+        return DispatchResult(response.toStructuredContent(), response.smali)
     }
 
     private fun dispatchManifest(args: Arguments): DispatchResult {
@@ -3144,7 +3165,7 @@ class DaemonServer(
         private const val MAX_BATCH_APKS = 10
         private const val MAX_DIAGNOSTIC_LENGTH = 500
         private const val MAX_COMPACT_REGISTER_LIST = 64
-        private const val MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+        private const val MAX_RESPONSE_BYTES = 64 * 1024 * 1024
         private const val MAX_RESPONSE_CHARS = (MAX_RESPONSE_BYTES - 1) / 4
 
         @JvmStatic

@@ -1,0 +1,20 @@
+{"name": "check_stability_single_stable_string", "request": {"cmd": "check_anchor_stability", "apk": "${YT}", "args": {"apks": ["${YT}"], "kind": "STRING", "anchor": "MainActivity"}}}
+{"name": "check_stability_partial_match", "request": {"cmd": "check_anchor_stability", "apk": "${YT}", "args": {"apks": ["${YT}", "${YTM}"], "kind": "STRING", "anchor": "MainActivity"}}}
+{"name": "check_stability_single_resource_id", "request": {"cmd": "check_anchor_stability", "apk": "${YT}", "args": {"apks": ["${YT}"], "kind": "resource_id", "anchor": "0x7f1402dc"}}}
+{"name": "check_stability_ambiguous_method_prefix", "request": {"cmd": "check_anchor_stability", "apk": "${YT}", "args": {"apks": ["${YT}"], "kind": "METHOD", "anchor": "->append(Ljava/lang/String;)"}}}
+{"name": "check_stability_ambiguous_type", "request": {"cmd": "check_anchor_stability", "apk": "${YT}", "args": {"apks": ["${YT}"], "kind": "TYPE", "anchor": "Ljava/lang/String;"}}}
+{"name": "check_stability_not_found_string", "request": {"cmd": "check_anchor_stability", "apk": "${YT}", "args": {"apks": ["${YT}"], "kind": "STRING", "anchor": "zzz-no-such-anchor-zzz"}}}
+{"name": "check_stability_not_found_with_package", "request": {"cmd": "check_anchor_stability", "apk": "${YT}", "args": {"apks": ["${YT}"], "kind": "STRING", "anchor": "zzz-no-such-anchor-zzz", "package_filter": "Lcom/google/"}}}
+{"name": "check_stability_package_filter_stable", "request": {"cmd": "check_anchor_stability", "apk": "${YT}", "args": {"apks": ["${YT}"], "kind": "STRING", "anchor": "MainActivity", "package_filter": "Lcom/google/android/apps/youtube/app/watchwhile/"}}}
+{"name": "check_stability_bad_package_filter", "request": {"cmd": "check_anchor_stability", "apk": "${YT}", "args": {"apks": ["${YT}"], "kind": "STRING", "anchor": "MainActivity", "package_filter": "L/"}}}
+{"name": "check_stability_fallback_to_apk", "request": {"cmd": "check_anchor_stability", "apk": "${YT}", "args": {"apks": [], "kind": "STRING", "anchor": "zzz-no-such-anchor-zzz"}}}
+{"name": "check_stability_no_apk", "request": {"cmd": "check_anchor_stability", "args": {"kind": "STRING", "anchor": "x"}}}
+{"name": "check_stability_duplicate_apks", "request": {"cmd": "check_anchor_stability", "apk": "${YT}", "args": {"apks": ["${YT}", "${YT}"], "kind": "STRING", "anchor": "MainActivity"}}}
+{"name": "check_stability_blank_entry", "request": {"cmd": "check_anchor_stability", "apk": "${YT}", "args": {"apks": ["${YT}", ""], "kind": "STRING", "anchor": "MainActivity"}}}
+{"name": "check_stability_too_many_apks", "request": {"cmd": "check_anchor_stability", "apk": "${YT}", "args": {"apks": ["/a/1.apk", "/a/2.apk", "/a/3.apk", "/a/4.apk", "/a/5.apk", "/a/6.apk", "/a/7.apk", "/a/8.apk", "/a/9.apk", "/a/10.apk", "/a/11.apk"], "kind": "STRING", "anchor": "x"}}}
+{"name": "check_stability_invalid_kind", "request": {"cmd": "check_anchor_stability", "apk": "${YT}", "args": {"apks": ["${YT}"], "kind": "id", "anchor": "x"}}}
+{"name": "check_stability_missing_anchor", "request": {"cmd": "check_anchor_stability", "apk": "${YT}", "args": {"apks": ["${YT}"], "kind": "STRING"}}}
+{"name": "check_stability_invalid_integer", "request": {"cmd": "check_anchor_stability", "apk": "${YT}", "args": {"apks": ["${YT}"], "kind": "INTEGER", "anchor": "zz"}}}
+{"name": "check_stability_table_ignored", "request": {"cmd": "check_anchor_stability", "apk": "${YT}", "args": {"apks": ["${YT}"], "kind": "STRING", "anchor": "MainActivity", "table": true}}}
+{"name": "check_stability_multi_apk_no_dex", "request": {"cmd": "check_anchor_stability", "apk": "${YT}", "args": {"apks": ["${YT}", "${YTMSPLIT}"], "kind": "STRING", "anchor": "youtube"}}}
+{"name": "check_stability_apk_not_found", "request": {"cmd": "check_anchor_stability", "apk": "/no/such/dir/missing.apk", "args": {"apks": ["/no/such/dir/missing.apk"], "kind": "STRING", "anchor": "x"}}}

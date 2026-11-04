@@ -107,7 +107,16 @@ dexscope search-classes /data/sample_1.2.3.apk --implements Runnable | head -n 2
 # Inspect class declaration & member list
 dexscope inspect-class /data/sample_1.2.3.apk com.example.models.Item \
   | grep -E '^(\[methods\]|.*render|.*copy)' | head -n 20
+
+# Dump a complete class disassembly to a standalone smali file
+dexscope smali /data/sample_1.2.3.apk 'Lcom/example/models/Item;' > Item.smali
+# `dump-class` is an alias; --color auto highlights only when stdout is a terminal
+dexscope dump-class /data/sample_1.2.3.apk 'Lcom/example/models/Item;' --color always
 ```
+
+`--color auto|always|never` defaults to terminal-only highlighting, so redirected
+or piped output remains valid, uncolored smali. JSON output is always uncolored;
+`--color always` cannot be combined with `--json`.
 
 ### 2. Instant AndroidManifest Inspection (ARSCLib)
 ```bash

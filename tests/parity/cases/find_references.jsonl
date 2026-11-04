@@ -1,0 +1,49 @@
+{"name": "xref_incoming_method_default", "request": {"cmd": "find_references", "apk": "${YT}", "args": {"target": "Ljava/lang/String;->length()I"}}}
+{"name": "xref_incoming_method_fanin_limited", "request": {"cmd": "find_references", "apk": "${YT}", "args": {"target": "Ljava/lang/String;->length()I", "limit": 5}}}
+{"name": "xref_incoming_method_paged", "request": {"cmd": "find_references", "apk": "${YT}", "args": {"target": "Ljava/lang/String;->length()I", "offset": 1000, "limit": 7}}}
+{"name": "xref_incoming_method_limit_clamped", "request": {"cmd": "find_references", "apk": "${YT}", "args": {"target": "Ljava/lang/String;->length()I", "limit": 900}}}
+{"name": "xref_incoming_method_prefix_overloads", "request": {"cmd": "find_references", "apk": "${YT}", "args": {"target": "Lcom/google/android/apps/youtube/app/watchwhile/MainActivity;-><init>", "kind": "method", "limit": 10}}}
+{"name": "xref_incoming_method_auto_kind", "request": {"cmd": "find_references", "apk": "${YT}", "args": {"target": "Lcom/google/android/apps/youtube/app/watchwhile/MainActivity;->dispatchKeyEvent(Landroid/view/KeyEvent;)Z", "limit": 10}}}
+{"name": "xref_incoming_field", "request": {"cmd": "find_references", "apk": "${YT}", "args": {"target": "Landroid/os/Build$VERSION;->SDK_INT:I", "limit": 5}}}
+{"name": "xref_incoming_field_read_family", "request": {"cmd": "find_references", "apk": "${YT}", "args": {"target": "Landroid/os/Build$VERSION;->SDK_INT:I", "opcode_filter": ["FIELD_READ"], "limit": 5}}}
+{"name": "xref_incoming_field_opcode_list", "request": {"cmd": "find_references", "apk": "${YT}", "args": {"target": "Landroid/os/Build$VERSION;->SDK_INT:I", "opcode_filter": ["SGET", "SGET_OBJECT"], "limit": 5}}}
+{"name": "xref_incoming_type", "request": {"cmd": "find_references", "apk": "${YT}", "args": {"target": "Lcom/google/android/apps/youtube/app/watchwhile/MainActivity;", "kind": "type", "limit": 5}}}
+{"name": "xref_incoming_type_all", "request": {"cmd": "find_references", "apk": "${YT}", "args": {"target": "Lcom/google/android/apps/youtube/app/watchwhile/MainActivity;", "kind": "all", "limit": 10}}}
+{"name": "xref_incoming_type_array", "request": {"cmd": "find_references", "apk": "${YT}", "args": {"target": "[Ljava/lang/String;", "kind": "type", "limit": 3}}}
+{"name": "xref_incoming_opcode_single", "request": {"cmd": "find_references", "apk": "${YT}", "args": {"target": "Ljava/lang/String;->length()I", "opcode_filter": ["INVOKE_VIRTUAL"], "limit": 5}}}
+{"name": "xref_incoming_opcode_family", "request": {"cmd": "find_references", "apk": "${YT}", "args": {"target": "Ljava/lang/String;->length()I", "opcode_filter": ["INVOKE"], "limit": 5}}}
+{"name": "xref_incoming_opcode_normalized", "request": {"cmd": "find_references", "apk": "${YT}", "args": {"target": "Ljava/lang/String;->length()I", "opcode_filter": ["invoke-virtual"], "limit": 5}}}
+{"name": "xref_incoming_package_filter", "request": {"cmd": "find_references", "apk": "${YT}", "args": {"target": "Ljava/lang/String;->length()I", "package_filter": "Lcom/google/android/apps/youtube/", "limit": 5}}}
+{"name": "xref_incoming_package_filter_internal", "request": {"cmd": "find_references", "apk": "${YT}", "args": {"target": "Ljava/lang/String;->length()I", "package_filter": "com/google/android/gms/", "limit": 5}}}
+{"name": "xref_incoming_no_matches", "request": {"cmd": "find_references", "apk": "${YT}", "args": {"target": "Ljava/lang/String;->length()I", "package_filter": "Lzz/no/such/package/", "limit": 5}}}
+{"name": "xref_incoming_table", "request": {"cmd": "find_references", "apk": "${YT}", "args": {"target": "Ljava/lang/String;->length()I", "limit": 3, "table": true}}}
+{"name": "xref_incoming_table_no_matches", "request": {"cmd": "find_references", "apk": "${YT}", "args": {"target": "Ljava/lang/String;->length()I", "package_filter": "Lzz/no/such/package/", "table": true}}}
+{"name": "xref_incoming_undefined_external_target", "request": {"cmd": "find_references", "apk": "${YT}", "args": {"target": "Lcom/example/missing/Gone;->m()V", "limit": 3}}}
+{"name": "xref_outgoing_method", "request": {"cmd": "find_references", "apk": "${YT}", "args": {"target": "Lcom/google/android/apps/youtube/app/watchwhile/MainActivity;->dispatchKeyEvent(Landroid/view/KeyEvent;)Z", "direction": "outgoing", "limit": 10}}}
+{"name": "xref_outgoing_method_opcode_filter", "request": {"cmd": "find_references", "apk": "${YT}", "args": {"target": "Lcom/google/android/apps/youtube/app/watchwhile/MainActivity;->dispatchKeyEvent(Landroid/view/KeyEvent;)Z", "direction": "outgoing", "opcode_filter": ["INVOKE"], "limit": 10}}}
+{"name": "xref_outgoing_method_prefix", "request": {"cmd": "find_references", "apk": "${YT}", "args": {"target": "Lcom/google/android/apps/youtube/app/watchwhile/MainActivity;-><init>", "direction": "outgoing", "limit": 10}}}
+{"name": "xref_outgoing_method_not_found", "request": {"cmd": "find_references", "apk": "${YT}", "args": {"target": "Lcom/google/android/apps/youtube/app/watchwhile/MainActivity;->noSuchMethod", "direction": "outgoing"}}}
+{"name": "xref_outgoing_class", "request": {"cmd": "find_references", "apk": "${YT}", "args": {"target": "Lcom/google/android/apps/youtube/app/watchwhile/MainActivity;", "kind": "type", "direction": "outgoing", "limit": 10}}}
+{"name": "xref_outgoing_class_package_filter", "request": {"cmd": "find_references", "apk": "${YT}", "args": {"target": "Lcom/google/android/apps/youtube/app/watchwhile/MainActivity;", "kind": "type", "direction": "outgoing", "package_filter": "Ljava/lang/", "limit": 5}}}
+{"name": "xref_outgoing_undefined_target", "request": {"cmd": "find_references", "apk": "${YT}", "args": {"target": "Ljava/lang/String;", "kind": "type", "direction": "outgoing"}}}
+{"name": "xref_outgoing_field_invalid", "request": {"cmd": "find_references", "apk": "${YT}", "args": {"target": "Landroid/os/Build$VERSION;->SDK_INT:I", "direction": "outgoing"}}}
+{"name": "xref_invalid_target_descriptor", "request": {"cmd": "find_references", "apk": "${YT}", "args": {"target": "Lcom/x/Y;->m("}}}
+{"name": "xref_invalid_kind", "request": {"cmd": "find_references", "apk": "${YT}", "args": {"target": "Ljava/lang/String;->length()I", "kind": "bogus"}}}
+{"name": "xref_kind_mismatch", "request": {"cmd": "find_references", "apk": "${YT}", "args": {"target": "Ljava/lang/String;->length()I", "kind": "field"}}}
+{"name": "xref_invalid_direction", "request": {"cmd": "find_references", "apk": "${YT}", "args": {"target": "Ljava/lang/String;->length()I", "direction": "sideways"}}}
+{"name": "xref_invalid_opcode_filter", "request": {"cmd": "find_references", "apk": "${YT}", "args": {"target": "Ljava/lang/String;->length()I", "opcode_filter": ["NOT_AN_OPCODE"]}}}
+{"name": "xref_bad_package_filter", "request": {"cmd": "find_references", "apk": "${YT}", "args": {"target": "Ljava/lang/String;->length()I", "package_filter": "com x/"}}}
+{"name": "xref_limit_zero", "request": {"cmd": "find_references", "apk": "${YT}", "args": {"target": "Ljava/lang/String;->length()I", "limit": 0}}}
+{"name": "xref_offset_negative", "request": {"cmd": "find_references", "apk": "${YT}", "args": {"target": "Ljava/lang/String;->length()I", "offset": -1}}}
+{"name": "xref_nonexistent_apk", "request": {"cmd": "find_references", "apk": "/nonexistent/none.apk", "args": {"target": "Ljava/lang/String;->length()I"}}}
+{"name": "xref_multi_apk", "request": {"cmd": "find_references", "args": {"apks": ["${YT}", "${YTM}"], "target": "Ljava/lang/String;->length()I", "limit": 3}}}
+{"name": "xref_multi_apk_table", "request": {"cmd": "find_references", "args": {"apks": ["${YT}", "${YTM}"], "target": "Ljava/lang/String;->length()I", "limit": 3, "table": true}}}
+{"name": "xref_kind_string_no_match", "request": {"cmd": "find_references", "apk": "${YT}", "args": {"target": "Failed to", "kind": "string", "limit": 3}}}
+{"name": "xref_kind_string_outgoing_invalid", "request": {"cmd": "find_references", "apk": "${YT}", "args": {"target": "Failed to", "kind": "string", "direction": "outgoing"}}}
+{"name": "xref_kind_string_matches", "request": {"cmd": "find_references", "apk": "${YT}", "args": {"target": "Content-Type", "kind": "string", "limit": 3}}}
+{"name": "xref_kind_string_offset_page", "request": {"cmd": "find_references", "apk": "${YT}", "args": {"target": "Content-Type", "kind": "string", "limit": 2, "offset": 2}}}
+{"name": "xref_kind_string_offset_past_end", "request": {"cmd": "find_references", "apk": "${YT}", "args": {"target": "Content-Type", "kind": "string", "offset": 100000000}}}
+{"name": "xref_kind_string_package_filter", "request": {"cmd": "find_references", "apk": "${YT}", "args": {"target": "Content-Type", "kind": "string", "package_filter": "Lab", "limit": 5}}}
+{"name": "xref_kind_string_table", "request": {"cmd": "find_references", "apk": "${YT}", "args": {"target": "Content-Type", "kind": "string", "limit": 2, "table": true}}}
+{"name": "xref_alias_command", "request": {"cmd": "xref", "apk": "${YT}", "args": {"target": "Ljava/lang/String;->length()I", "limit": 3}}}
+{"name": "xref_incoming_opcode_smali_spelling", "request": {"cmd": "find_references", "apk": "${YT}", "args": {"target": "Ljava/lang/String;->length()I", "opcode_filter": ["invoke-virtual/range"], "limit": 5}}}

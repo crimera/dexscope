@@ -1,18 +1,22 @@
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{IsTerminal, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{exit, Command, Stdio};
 use std::time::{Duration, Instant};
 
+mod dry_run_request;
+mod server;
+
 const VERSION: &str = "0.1.0";
-const DEFAULT_FALLBACK_SOCKET: &str = "/tmp/dexscope.sock";
+const DEFAULT_FALLBACK_SOCKET_NAME: &str = "dexscope.sock";
 const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 120;
 const DEFAULT_STARTUP_TIMEOUT_SECS: u64 = 25;
 const MAX_STACK_TEXT_CHARS: usize = 16 * 1024;
+const MAX_DAEMON_RESPONSE_BYTES: usize = server::wire::MAX_RESPONSE_BYTES;
 
 fn print_usage() {
     println!(
@@ -25,6 +29,9 @@ Commands:
                  [--implements INTERFACE] [--limit N] [--table]
   inspect-class APK CLASS [--methods|--fields] [--filter TEXT] [--limit N]
   inspect-class [--apk APK ...] CLASS [--methods|--fields] [--filter TEXT] [--limit N] [--table]
+  smali APK CLASS [--color auto|always|never] (alias: dump-class)
+  smali --apk APK CLASS [--color auto|always|never]
+      auto (default) highlights only on a terminal; redirected output remains plain smali
   manifest APK [--activities|--services|--receivers|--schemes|--package|--xml] [--table]
            [--action ACTION] [--scheme SCHEME] [--query TEXT]
   manifest [--apk APK ...] [--activities|--services|--receivers|--schemes|--package|--xml]
@@ -114,19 +121,6 @@ fn canonicalize_class_descriptor(raw: &str) -> String {
     let body = body.replace('\\', "/").replace('.', "/");
     let trimmed_body = body.trim_matches('/');
     format!("L{};", trimmed_body)
-}
-
-fn canonicalize_class_selector(raw: &str) -> String {
-    let value = raw.trim();
-    if value.ends_with('/') || value.ends_with('.') || value.ends_with("/*") {
-        let body = value
-            .trim_end_matches('*')
-            .trim_start_matches('L')
-            .replace('.', "/");
-        let trimmed = body.trim_matches('/');
-        return format!("L{}/", trimmed);
-    }
-    canonicalize_class_descriptor(value)
 }
 
 fn canonicalize_method_signature(raw: &str) -> String {
@@ -223,9 +217,10 @@ fn socket_paths() -> Vec<PathBuf> {
         }
     }
     let user = env::var("USER").unwrap_or_else(|_| "default".to_string());
+    let dir = server::socket_dir();
     vec![
-        PathBuf::from(format!("/tmp/dexscope-{}.sock", user)),
-        PathBuf::from(DEFAULT_FALLBACK_SOCKET),
+        dir.join(format!("dexscope-{}.sock", user)),
+        dir.join(DEFAULT_FALLBACK_SOCKET_NAME),
     ]
 }
 
@@ -234,6 +229,23 @@ struct OptionBag {
     values: HashMap<String, String>,
     repeated_values: HashMap<String, Vec<String>>,
     flags: HashSet<String>,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum SmaliColorMode {
+    Auto,
+    Always,
+    Never,
+}
+
+impl SmaliColorMode {
+    fn should_color(self, stdout_is_terminal: bool) -> bool {
+        match self {
+            Self::Auto => stdout_is_terminal,
+            Self::Always => true,
+            Self::Never => false,
+        }
+    }
 }
 
 impl OptionBag {
@@ -349,6 +361,299 @@ fn is_signed_number(s: &str) -> bool {
     } else {
         rest.parse::<i64>().is_ok()
     }
+}
+
+fn parse_smali_color_mode(tokens: &[String], json: bool) -> Result<SmaliColorMode, String> {
+    let options = parse_options(tokens, &["--apk", "--apks", "--color"], &[])?;
+    let values = options.all_values("--color");
+    if values.len() > 1 {
+        return Err("option '--color' may only be provided once".to_string());
+    }
+    let mode = match values.first().map(|value| value.to_lowercase()).as_deref() {
+        None | Some("auto") => SmaliColorMode::Auto,
+        Some("always") => SmaliColorMode::Always,
+        Some("never") => SmaliColorMode::Never,
+        _ => return Err("--color must be auto, always, or never".to_string()),
+    };
+    if json && mode == SmaliColorMode::Always {
+        return Err("--color always cannot be combined with --json".to_string());
+    }
+    Ok(mode)
+}
+
+fn highlight_smali(source: &str) -> String {
+    const RESET: &str = "\x1b[0m";
+    const DIRECTIVE: &str = "\x1b[36m";
+    const OPCODE: &str = "\x1b[32m";
+    const STRING: &str = "\x1b[33m";
+    const DESCRIPTOR: &str = "\x1b[35m";
+    const REGISTER: &str = "\x1b[34m";
+    const LABEL: &str = "\x1b[96m";
+    const NUMBER: &str = "\x1b[31m";
+    const COMMENT: &str = "\x1b[90m";
+
+    if source.is_empty() {
+        return source.to_string();
+    }
+    let chars: Vec<char> = source.chars().collect();
+    let mut output = String::with_capacity(source.len() + source.len() / 4);
+    let mut in_method = false;
+    let mut line_start = 0;
+    while line_start < chars.len() {
+        let newline = chars[line_start..].iter().position(|character| *character == '\n')
+            .map(|offset| line_start + offset);
+        let line_end = newline.unwrap_or(chars.len());
+        let mut first_start = line_start;
+        while first_start < line_end && chars[first_start].is_whitespace() {
+            first_start += 1;
+        }
+        let mut first_end = first_start;
+        while first_end < line_end && !chars[first_end].is_whitespace() {
+            first_end += 1;
+        }
+        let first_token: String = chars[first_start..first_end].iter().collect();
+        let method_end = first_token == ".end" && next_word_chars(&chars, first_end, line_end) == "method";
+        let opcode_range = if in_method
+            && first_start < first_end
+            && !first_token.starts_with('.')
+            && !first_token.starts_with(':')
+            && !first_token.starts_with('#')
+        {
+            Some((first_start, first_end))
+        } else {
+            None
+        };
+
+        let mut index = line_start;
+        while index < line_end {
+            if let Some((opcode_start, opcode_end)) = opcode_range {
+                if index == opcode_start {
+                    append_colored_chars(&mut output, &chars, opcode_start, opcode_end, OPCODE, RESET);
+                    index = opcode_end;
+                    continue;
+                }
+            }
+            let character = chars[index];
+            if character == '#' {
+                append_colored_chars(&mut output, &chars, index, line_end, COMMENT, RESET);
+                break;
+            }
+            if character == '"' || character == '\'' {
+                let token_end = quoted_end_chars(&chars, index, line_end, character);
+                append_colored_chars(&mut output, &chars, index, token_end, STRING, RESET);
+                index = token_end;
+                continue;
+            }
+            if character == '.' && index + 1 < line_end && chars[index + 1].is_alphabetic() {
+                let token_end = identifier_end_chars(&chars, index + 1, line_end, true);
+                append_colored_chars(&mut output, &chars, index, token_end, DIRECTIVE, RESET);
+                index = token_end;
+                continue;
+            }
+            if character == ':' && index + 1 < line_end && is_label_char(chars[index + 1]) {
+                let token_end = label_end_chars(&chars, index + 1, line_end);
+                append_colored_chars(&mut output, &chars, index, token_end, LABEL, RESET);
+                index = token_end;
+                continue;
+            }
+            if character == '[' || character == 'L' {
+                if let Some(token_end) = descriptor_end_chars(&chars, index, line_end) {
+                    append_colored_chars(&mut output, &chars, index, token_end, DESCRIPTOR, RESET);
+                    index = token_end;
+                    continue;
+                }
+            }
+            if (character == 'v' || character == 'p')
+                && (index == line_start || !is_identifier_char(chars[index - 1]))
+            {
+                if let Some(token_end) = register_end_chars(&chars, index, line_end) {
+                    append_colored_chars(&mut output, &chars, index, token_end, REGISTER, RESET);
+                    index = token_end;
+                    continue;
+                }
+            }
+            if character.is_ascii_digit()
+                || ((character == '-' || character == '+') && index + 1 < line_end && chars[index + 1].is_ascii_digit())
+                || (character == '.' && index + 1 < line_end && chars[index + 1].is_ascii_digit())
+            {
+                if let Some(token_end) = number_end_chars(&chars, index, line_end) {
+                    append_colored_chars(&mut output, &chars, index, token_end, NUMBER, RESET);
+                    index = token_end;
+                    continue;
+                }
+            }
+            output.push(character);
+            index += 1;
+        }
+        if let Some(newline) = newline {
+            output.push(chars[newline]);
+        }
+        if first_token == ".method" {
+            in_method = true;
+        }
+        if method_end {
+            in_method = false;
+        }
+        if newline.is_none() {
+            break;
+        }
+        line_start = line_end + 1;
+    }
+    output
+}
+
+fn append_colored_chars(output: &mut String, source: &[char], start: usize, end: usize, color: &str, reset: &str) {
+    output.push_str(color);
+    output.extend(source[start..end].iter().copied());
+    output.push_str(reset);
+}
+
+fn next_word_chars(source: &[char], start: usize, end: usize) -> String {
+    let mut index = start;
+    while index < end && source[index].is_whitespace() {
+        index += 1;
+    }
+    let word_start = index;
+    while index < end && !source[index].is_whitespace() {
+        index += 1;
+    }
+    source[word_start..index].iter().copied().collect()
+}
+
+fn quoted_end_chars(source: &[char], start: usize, end: usize, quote: char) -> usize {
+    let mut index = start + 1;
+    let mut escaped = false;
+    while index < end {
+        let character = source[index];
+        if !escaped && character == quote {
+            return index + 1;
+        }
+        escaped = !escaped && character == '\\';
+        if character != '\\' {
+            escaped = false;
+        }
+        index += 1;
+    }
+    end
+}
+
+fn descriptor_end_chars(source: &[char], start: usize, end: usize) -> Option<usize> {
+    let mut index = start;
+    while index < end && source[index] == '[' {
+        index += 1;
+    }
+    if index >= end {
+        return None;
+    }
+    if "VZBSCIJFD".contains(source[index]) {
+        return Some(index + 1);
+    }
+    if source[index] != 'L' {
+        return None;
+    }
+    index += 1;
+    let type_start = index;
+    while index < end && source[index] != ';' && !source[index].is_whitespace() {
+        index += 1;
+    }
+    if index > type_start && index < end && source[index] == ';' {
+        Some(index + 1)
+    } else {
+        None
+    }
+}
+
+fn register_end_chars(source: &[char], start: usize, end: usize) -> Option<usize> {
+    let mut index = start + 1;
+    if index >= end || !source[index].is_ascii_digit() {
+        return None;
+    }
+    while index < end && source[index].is_ascii_digit() {
+        index += 1;
+    }
+    if index < end && is_identifier_char(source[index]) {
+        return None;
+    }
+    Some(index)
+}
+
+fn number_end_chars(source: &[char], start: usize, end: usize) -> Option<usize> {
+    let mut index = start;
+    if source[index] == '-' || source[index] == '+' {
+        index += 1;
+    }
+    if index + 1 < end && source[index] == '0' && (source[index + 1] == 'x' || source[index + 1] == 'X') {
+        index += 2;
+        let digits_start = index;
+        while index < end && source[index].is_ascii_hexdigit() {
+            index += 1;
+        }
+        if index == digits_start {
+            return None;
+        }
+        if index < end && (source[index] == 'L' || source[index] == 'l') {
+            index += 1;
+        }
+        return if index == end || !is_identifier_char(source[index]) { Some(index) } else { None };
+    }
+    let integer_start = index;
+    while index < end && source[index].is_ascii_digit() {
+        index += 1;
+    }
+    let mut has_digits = index > integer_start;
+    if index < end && source[index] == '.' {
+        index += 1;
+        let fraction_start = index;
+        while index < end && source[index].is_ascii_digit() {
+            index += 1;
+        }
+        has_digits |= index > fraction_start;
+    }
+    if !has_digits {
+        return None;
+    }
+    if index < end && (source[index] == 'e' || source[index] == 'E') {
+        let exponent = index;
+        index += 1;
+        if index < end && (source[index] == '-' || source[index] == '+') {
+            index += 1;
+        }
+        let exponent_start = index;
+        while index < end && source[index].is_ascii_digit() {
+            index += 1;
+        }
+        if index == exponent_start {
+            index = exponent;
+        }
+    }
+    if index < end && "fFdDlL".contains(source[index]) {
+        index += 1;
+    }
+    if index == end || !is_identifier_char(source[index]) { Some(index) } else { None }
+}
+
+fn label_end_chars(source: &[char], start: usize, end: usize) -> usize {
+    let mut index = start;
+    while index < end && is_label_char(source[index]) {
+        index += 1;
+    }
+    index
+}
+
+fn identifier_end_chars(source: &[char], start: usize, end: usize, allow_hyphen: bool) -> usize {
+    let mut index = start;
+    while index < end && (is_identifier_char(source[index]) || (allow_hyphen && source[index] == '-')) {
+        index += 1;
+    }
+    index
+}
+
+fn is_identifier_char(character: char) -> bool {
+    character.is_alphanumeric() || character == '_' || character == '$'
+}
+
+fn is_label_char(character: char) -> bool {
+    is_identifier_char(character) || character == '-' || character == '.'
 }
 
 fn collect_apk_options(opts: &OptionBag) -> Result<Vec<String>, String> {
@@ -527,7 +832,15 @@ fn read_socket(path: &Path, request: &serde_json::Value, timeout: Duration) -> R
     stream.shutdown(Shutdown::Write).ok();
 
     let mut res = Vec::new();
-    stream.read_to_end(&mut res).map_err(|e| e.to_string())?;
+    stream
+        .take(MAX_DAEMON_RESPONSE_BYTES as u64 + 1)
+        .read_to_end(&mut res)
+        .map_err(|e| e.to_string())?;
+    if res.len() > MAX_DAEMON_RESPONSE_BYTES {
+        return Err(format!(
+            "daemon response exceeds the maximum supported wire size of {MAX_DAEMON_RESPONSE_BYTES} bytes"
+        ));
+    }
     let text = String::from_utf8(res).map_err(|e| format!("non-UTF8 daemon output: {}", e))?;
     if text.trim().is_empty() {
         return Err("daemon returned empty response".to_string());
@@ -539,7 +852,7 @@ fn socket_is_live(path: &Path) -> bool {
     UnixStream::connect(path).is_ok()
 }
 
-fn get_server_command() -> Option<Command> {
+pub(crate) fn get_server_command() -> Option<Command> {
     if let Ok(bin) = env::var("DEXSCOPE_SERVER_BIN") {
         let p = PathBuf::from(bin.trim());
         if p.is_file() {
@@ -571,15 +884,19 @@ fn get_server_command() -> Option<Command> {
 }
 
 fn spawn_daemon() -> Result<(), String> {
-    let mut cmd = get_server_command()
-        .ok_or_else(|| "cannot locate dexscope-server executable or cached jar to auto-start daemon".to_string())?;
+    let exe = env::current_exe()
+        .map_err(|e| format!("cannot locate dexscope executable to auto-start daemon: {}", e))?;
     let sock = socket_paths()[0].clone();
+    let log = server::open_dexscope_log("daemon.log")
+        .map(Stdio::from)
+        .unwrap_or_else(|_| Stdio::null());
+    let mut cmd = Command::new(exe);
     cmd.arg("server")
         .arg("--socket")
         .arg(&sock)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(log);
 
     #[cfg(unix)]
     {
@@ -842,8 +1159,11 @@ fn main() {
             print_server_usage();
             exit(0);
         }
-        run_server_passthrough(tokens);
-        return;
+        if env::var("DEXSCOPE_JVM_SERVER").as_deref() == Ok("1") {
+            run_server_passthrough(tokens);
+            return;
+        }
+        exit(server::run(tokens));
     }
 
     let mut json_output = false;
@@ -867,7 +1187,10 @@ fn main() {
         exit(0);
     }
 
-    let command = filtered_args[0].to_lowercase().replace('_', "-");
+    let command = match filtered_args[0].to_lowercase().replace('_', "-").as_str() {
+        "dump-class" => "smali".to_string(),
+        canonical => canonical.to_string(),
+    };
     let tokens = &filtered_args[1..];
 
     if command == "daemon" {
@@ -877,6 +1200,18 @@ fn main() {
         }
         return;
     }
+
+    let smali_color_mode = if command == "smali" {
+        match parse_smali_color_mode(tokens, json_output) {
+            Ok(mode) => mode,
+            Err(error) => {
+                eprintln!("dexscope: {}", error);
+                exit(2);
+            }
+        }
+    } else {
+        SmaliColorMode::Never
+    };
 
     let (mut request_tokens, output_file) = if command == "inspect-method" {
         match extract_output_file(tokens) {
@@ -921,8 +1256,16 @@ fn main() {
                     }
                     eprintln!("dexscope: wrote full inspect-method listing to {}", path.display());
                 } else {
-                    print!("{}", resp.body);
-                    if !resp.body.ends_with('\n') {
+                    let output = if command == "smali"
+                        && !json_output
+                        && smali_color_mode.should_color(std::io::stdout().is_terminal())
+                    {
+                        highlight_smali(&resp.body)
+                    } else {
+                        resp.body.clone()
+                    };
+                    print!("{}", output);
+                    if !output.ends_with('\n') {
                         println!();
                     }
                 }
@@ -1110,6 +1453,22 @@ fn build_request(command: &str, tokens: &[String], json: bool) -> Result<serde_j
                 args.insert("table".to_string(), serde_json::json!(true));
             }
             Ok(make_request("inspect_class", apks, args, json))
+        }
+        "smali" => {
+            let opts = parse_options(tokens, &["--apk", "--apks", "--color"], &[])?;
+            let (apks, pos) = resolve_apks(&opts, 2)?;
+            if apks.len() != 1 {
+                return Err("smali accepts exactly one APK".to_string());
+            }
+            if pos.len() != 1 {
+                return Err("smali requires exactly one class".to_string());
+            }
+            let mut args = serde_json::Map::new();
+            args.insert(
+                "class".to_string(),
+                serde_json::json!(canonicalize_class_descriptor(&pos[0])),
+            );
+            Ok(make_request("smali", apks, args, json))
         }
         "manifest" => {
             let opts = parse_options(
@@ -1397,61 +1756,26 @@ fn build_request(command: &str, tokens: &[String], json: bool) -> Result<serde_j
             Ok(make_request("check_anchor_stability", vec![], args, json))
         }
         "dry-run" => {
-            let opts = parse_options(
-                tokens,
-                &[
-                    "--class", "--name", "--return", "--param", "--string", "--access",
-                    "--opcode", "--call", "--field", "--literal", "--filter", "--fingerprint",
-                    "--limit", "--apk", "--apks",
-                ],
-                &["--table"],
-            )?;
+            dry_run_request::check_token_limits(tokens)?;
+            let opts = parse_options(tokens, dry_run_request::VALUE_OPTIONS, dry_run_request::FLAG_OPTIONS)?;
+            dry_run_request::reject_repeated_flag(tokens, "--table")?;
             let apk_opts = collect_apk_options(&opts)?;
             let apks = if apk_opts.is_empty() {
                 if opts.positionals.is_empty() {
                     return Err("dry-run requires at least one APK".to_string());
                 }
-                opts.positionals
-                    .iter()
-                    .map(|a| normalize_apk_path(a))
-                    .collect::<Result<Vec<_>, _>>()?
+                opts.positionals.clone()
             } else {
-                apk_opts
-                    .iter()
-                    .map(|a| normalize_apk_path(a))
-                    .collect::<Result<Vec<_>, _>>()?
-            };
-            let mut args = serde_json::Map::new();
-            if let Some(c) = opts.value("--class") {
-                args.insert("defining_class".to_string(), serde_json::json!(canonicalize_class_selector(c)));
-            }
-            if let Some(n) = opts.value("--name") {
-                args.insert("name".to_string(), serde_json::json!(n));
-            }
-            if let Some(r) = opts.value("--return") {
-                args.insert("return_type".to_string(), serde_json::json!(canonicalize_class_descriptor(r)));
-            }
-            let params = opts.all_values("--param");
-            if !params.is_empty() {
-                let p_types: Vec<String> = params.iter().map(|p| canonicalize_class_descriptor(p)).collect();
-                args.insert("parameters".to_string(), serde_json::json!(p_types));
-            }
-            let strings = opts.all_values("--string");
-            if !strings.is_empty() {
-                args.insert("strings".to_string(), serde_json::json!(strings));
-            }
-            let access = opts.all_values("--access");
-            if !access.is_empty() {
-                args.insert("access_flags".to_string(), serde_json::json!(access));
-            }
-            if let Some(l) = opts.value("--limit") {
-                if let Ok(limit_num) = l.parse::<i64>() {
-                    args.insert("limit".to_string(), serde_json::json!(limit_num));
+                if !opts.positionals.is_empty() {
+                    return Err("dry-run takes APKs either positionally or with --apk, not both".to_string());
                 }
-            }
-            if opts.flag("--table") {
-                args.insert("table".to_string(), serde_json::json!(true));
-            }
+                apk_opts
+            };
+            let mut args = dry_run_request::fingerprint_args(tokens, &opts)?;
+            let apks = apks
+                .iter()
+                .map(|a| normalize_apk_path(a))
+                .collect::<Result<Vec<_>, _>>()?;
             args.insert("apks".to_string(), serde_json::json!(apks));
             Ok(make_request("dry_run_fingerprint", vec![], args, json))
         }

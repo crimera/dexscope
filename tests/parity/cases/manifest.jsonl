@@ -1,0 +1,24 @@
+{"name": "manifest_default", "request": {"cmd": "manifest", "apk": "${YT}"}}
+{"name": "manifest_all_explicit", "request": {"cmd": "manifest", "apk": "${YT}", "args": {"type": "all"}}}
+{"name": "manifest_activities", "request": {"cmd": "manifest", "apk": "${YT}", "args": {"type": "activities"}}}
+{"name": "manifest_services", "request": {"cmd": "manifest", "apk": "${YT}", "args": {"type": "services"}}}
+{"name": "manifest_receivers", "request": {"cmd": "manifest", "apk": "${YT}", "args": {"type": "receivers"}}}
+{"name": "manifest_schemes", "request": {"cmd": "manifest", "apk": "${YT}", "args": {"type": "schemes"}}}
+{"name": "manifest_package", "request": {"cmd": "manifest", "apk": "${YT}", "args": {"type": "package"}}}
+{"name": "manifest_action_view_https", "request": {"cmd": "manifest", "apk": "${YT}", "args": {"type": "activities", "action": "android.intent.action.VIEW", "scheme": "https"}}}
+{"name": "manifest_schemes_https", "request": {"cmd": "manifest", "apk": "${YT}", "args": {"type": "schemes", "scheme": "https"}}}
+{"name": "manifest_scheme_case_insensitive", "request": {"cmd": "manifest", "apk": "${YT}", "args": {"type": "activities", "scheme": "HTTPS"}}}
+{"name": "manifest_query", "request": {"cmd": "manifest", "apk": "${YT}", "args": {"query": "youtube"}}}
+{"name": "manifest_query_no_match", "request": {"cmd": "manifest", "apk": "${YT}", "args": {"query": "zzz_no_such_component"}}}
+{"name": "manifest_query_with_action", "request": {"cmd": "manifest", "apk": "${YT}", "args": {"type": "activities", "query": "oauth", "action": "android.intent.action.VIEW"}}}
+{"name": "manifest_table", "request": {"cmd": "manifest", "apk": "${YT}", "args": {"type": "services", "table": true}}}
+{"name": "manifest_multi_apk_package", "request": {"cmd": "manifest", "args": {"apks": ["${YT}", "${YTM}"], "type": "package"}}}
+{"name": "manifest_multi_apk_activities_table", "request": {"cmd": "manifest", "args": {"apks": ["${YT}", "${YTM}"], "type": "activities", "table": true}}}
+{"name": "manifest_ytm_default", "request": {"cmd": "manifest", "apk": "${YTM}"}}
+{"name": "manifest_ytm_receivers", "request": {"cmd": "manifest", "apk": "${YTM}", "args": {"type": "receivers"}}}
+{"name": "manifest_ytm_services", "request": {"cmd": "manifest", "apk": "${YTM}", "args": {"type": "services"}}}
+{"name": "manifest_ytm_schemes_https", "request": {"cmd": "manifest", "apk": "${YTM}", "args": {"type": "schemes", "scheme": "https"}}}
+{"name": "manifest_nonexistent_apk", "request": {"cmd": "manifest", "apk": "/nonexistent/dexscope-manifest-case.apk"}}
+{"name": "manifest_non_apk_file", "request": {"cmd": "manifest", "apk": "/etc/hosts"}}
+{"name": "manifest_invalid_type", "request": {"cmd": "manifest", "apk": "${YT}", "args": {"type": "bogus"}}}
+{"name": "manifest_xml_flag", "request": {"cmd": "manifest", "apk": "${YT}", "args": {"xml": true}}}

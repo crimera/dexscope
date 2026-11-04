@@ -29,8 +29,9 @@ dependencies {
     implementation("io.modelcontextprotocol.sdk:mcp-json-jackson2")
     implementation("com.networknt:json-schema-validator:2.0.4")
 
-    // Dalvik bytecode analysis (dexlib2 directly; Jadx supplies baksmali at runtime)
+    // Dalvik bytecode analysis and complete class disassembly
     implementation(libs.smali.dexlib2)
+    implementation(libs.smali.baksmali)
     constraints {
         // Jadx 1.5.0 requests 3.0.5; keep its smali modules on one official release.
         implementation(libs.smali.baksmali)

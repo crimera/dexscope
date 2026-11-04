@@ -1,0 +1,25 @@
+{"name": "search_classes_contains", "request": {"cmd": "search_classes", "apk": "${YT}", "args": {"query": "MainActivity", "limit": 6}}}
+{"name": "search_classes_contains_dotted", "request": {"cmd": "search_classes", "apk": "${YT}", "args": {"query": "youtube.app.watchwhile", "limit": 5}}}
+{"name": "search_classes_prefix", "request": {"cmd": "search_classes", "apk": "${YT}", "args": {"query": "Lcom/google/android/apps/youtube/app/watchwhile/", "match_mode": "prefix", "limit": 5}}}
+{"name": "search_classes_exact_java_name", "request": {"cmd": "search_classes", "apk": "${YT}", "args": {"query": "com.google.android.apps.youtube.app.watchwhile.MainActivity", "match_mode": "exact"}}}
+{"name": "search_classes_exact_descriptor", "request": {"cmd": "search_classes", "apk": "${YT}", "args": {"query": "Lcom/google/android/apps/youtube/app/watchwhile/MainActivity;", "match_mode": "exact"}}}
+{"name": "search_classes_regex", "request": {"cmd": "search_classes", "apk": "${YT}", "args": {"query": "watchwhile/[A-Za-z]*Activity;?$", "match_mode": "regex", "limit": 10}}}
+{"name": "search_classes_regex_invalid", "request": {"cmd": "search_classes", "apk": "${YT}", "args": {"query": "([unclosed", "match_mode": "regex"}}}
+{"name": "search_classes_package_filter", "request": {"cmd": "search_classes", "apk": "${YT}", "args": {"package_filter": "com.google.android.libraries.families", "limit": 5}}}
+{"name": "search_classes_package_and_query", "request": {"cmd": "search_classes", "apk": "${YT}", "args": {"query": "Activity", "package_filter": "/com/google/android/libraries/", "limit": 5}}}
+{"name": "search_classes_package_filter_blank_prefix", "request": {"cmd": "search_classes", "apk": "${YT}", "args": {"package_filter": "/"}}}
+{"name": "search_classes_superclass", "request": {"cmd": "search_classes", "apk": "${YT}", "args": {"superclass": "android.app.Activity", "limit": 5}}}
+{"name": "search_classes_superclass_invalid", "request": {"cmd": "search_classes", "apk": "${YT}", "args": {"superclass": "android app Activity"}}}
+{"name": "search_classes_implements_interface", "request": {"cmd": "search_classes", "apk": "${YT}", "args": {"implements_interface": "Landroid/content/DialogInterface$OnCancelListener;", "limit": 5}}}
+{"name": "search_classes_inner_classes_excluded", "request": {"cmd": "search_classes", "apk": "${YT}", "args": {"query": "ExternalSyntheticApiModelOutline", "include_inner_classes": false, "limit": 5}}}
+{"name": "search_classes_inner_classes_included", "request": {"cmd": "search_classes", "apk": "${YT}", "args": {"query": "ExternalSyntheticApiModelOutline", "include_inner_classes": true, "limit": 5}}}
+{"name": "search_classes_pagination_first", "request": {"cmd": "search_classes", "apk": "${YT}", "args": {"superclass": "android.app.Activity", "limit": 2, "offset": 0}}}
+{"name": "search_classes_pagination_second", "request": {"cmd": "search_classes", "apk": "${YT}", "args": {"superclass": "android.app.Activity", "limit": 2, "offset": 2}}}
+{"name": "search_classes_offset_past_end", "request": {"cmd": "search_classes", "apk": "${YT}", "args": {"superclass": "android.app.Activity", "limit": 3, "offset": 100000}}}
+{"name": "search_classes_limit_out_of_range", "request": {"cmd": "search_classes", "apk": "${YT}", "args": {"query": "MainActivity", "limit": 101}}}
+{"name": "search_classes_table", "request": {"cmd": "search_classes", "apk": "${YT}", "args": {"query": "watchwhile", "limit": 3, "table": true}}}
+{"name": "search_classes_missing_filters", "request": {"cmd": "search_classes", "apk": "${YT}", "args": {"limit": 5}}}
+{"name": "search_classes_multi_apk", "request": {"cmd": "search_classes", "args": {"apks": ["${YT}", "${YTM}"], "query": "MainActivity", "limit": 3}}}
+{"name": "search_classes_duplicate_apk_pair", "request": {"cmd": "search_classes", "args": {"apks": ["${YT}", "${YT}"], "query": "MainActivity"}}}
+{"name": "search_classes_nonexistent_apk", "request": {"cmd": "search_classes", "apk": "/Volumes/realme/Dev/apk-analysis/does-not-exist.apk", "args": {"query": "MainActivity"}}}
+{"name": "search_classes_apk_in_args", "request": {"cmd": "search_classes", "args": {"apk": "${YT}", "query": "FamilyActivity", "limit": 3}}}

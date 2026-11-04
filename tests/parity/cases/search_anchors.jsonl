@@ -1,0 +1,26 @@
+{"name": "search_anchors_string_first_page", "request": {"cmd": "search_anchors", "apk": "${YT}", "args": {"string": "Content-Type", "limit": 3}}}
+{"name": "search_anchors_string_no_matches", "request": {"cmd": "search_anchors", "apk": "${YT}", "args": {"string": "zzz-no-such-string-zzz"}}}
+{"name": "search_anchors_string_cursor_page", "request": {"cmd": "search_anchors", "apk": "${YT}", "args": {"string": "Content-Type", "limit": 2, "cursor": 2}}}
+{"name": "search_anchors_string_kind_and_query", "request": {"cmd": "search_anchors", "apk": "${YT}", "args": {"kind": "string", "query": "Content-Type", "limit": 2}}}
+{"name": "search_anchors_string_package_filter", "request": {"cmd": "search_anchors", "apk": "${YT}", "args": {"string": "Content-Type", "package_filter": "Lcom/google/", "limit": 25}}}
+{"name": "search_anchors_string_table", "request": {"cmd": "search_anchors", "apk": "${YT}", "args": {"string": "Content-Type", "limit": 2, "table": true}}}
+{"name": "search_anchors_method_exact", "request": {"cmd": "search_anchors", "apk": "${YT}", "args": {"method": "Ljava/lang/Object;-><init>()V", "limit": 5}}}
+{"name": "search_anchors_method_class_prefix", "request": {"cmd": "search_anchors", "apk": "${YT}", "args": {"method": "Ljava/lang/StringBuilder;->append", "limit": 3}}}
+{"name": "search_anchors_method_call_target", "request": {"cmd": "search_anchors", "apk": "${YT}", "args": {"method": "->append(Ljava/lang/String;)", "limit": 3, "cursor": 1}}}
+{"name": "search_anchors_method_package_filter", "request": {"cmd": "search_anchors", "apk": "${YT}", "args": {"method": "Ljava/lang/String;->", "package_filter": "Lcom/google/android/apps/youtube/", "limit": 10}}}
+{"name": "search_anchors_type_plain", "request": {"cmd": "search_anchors", "apk": "${YT}", "args": {"type": "Ljava/lang/String;", "limit": 3, "cursor": 5}}}
+{"name": "search_anchors_type_array_order", "request": {"cmd": "search_anchors", "apk": "${YT}", "args": {"type": "[Ljava/lang/String;", "limit": 100}}}
+{"name": "search_anchors_int_resource_id_hex", "request": {"cmd": "search_anchors", "apk": "${YT}", "args": {"kind": "integer", "anchor": "0x7f1402dc", "limit": 5}}}
+{"name": "search_anchors_int_negative_wide", "request": {"cmd": "search_anchors", "apk": "${YT}", "args": {"kind": "integer", "anchor": "-1", "limit": 5, "cursor": 2}}}
+{"name": "search_anchors_int_array_payload", "request": {"cmd": "search_anchors", "apk": "${YT}", "args": {"kind": "integer", "anchor": "0x10000", "limit": 100}}}
+{"name": "search_anchors_int_decimal_32bit", "request": {"cmd": "search_anchors", "apk": "${YT}", "args": {"integer": 3000000000, "limit": 4}}}
+{"name": "search_anchors_int_invalid", "request": {"cmd": "search_anchors", "apk": "${YT}", "args": {"kind": "integer", "anchor": "zz"}}}
+{"name": "search_anchors_int_missing", "request": {"cmd": "search_anchors", "apk": "${YT}", "args": {"kind": "integer"}}}
+{"name": "search_anchors_kind_invalid", "request": {"cmd": "search_anchors", "apk": "${YT}", "args": {"kind": "class", "string": "x"}}}
+{"name": "search_anchors_limit_out_of_range", "request": {"cmd": "search_anchors", "apk": "${YT}", "args": {"string": "Content-Type", "limit": 101}}}
+{"name": "search_anchors_cursor_past_end", "request": {"cmd": "search_anchors", "apk": "${YT}", "args": {"string": "Content-Type", "cursor": 100000000}}}
+{"name": "search_anchors_cursor_negative", "request": {"cmd": "search_anchors", "apk": "${YT}", "args": {"string": "Content-Type", "cursor": -1}}}
+{"name": "search_anchors_multi_apk_batch", "request": {"cmd": "search_anchors", "args": {"apks": ["${YT}", "${YTM}"], "string": "Content-Type", "limit": 2}}}
+{"name": "search_anchors_multi_apk_table", "request": {"cmd": "search_anchors", "args": {"apks": ["${YT}", "${YTM}"], "integer": "0x10000", "limit": 2, "table": true}}}
+{"name": "search_anchors_multi_apk_no_dex_table", "request": {"cmd": "search_anchors", "args": {"apks": ["${YT}", "${YTMSPLIT}"], "string": "Content-Type", "limit": 2, "table": true}}}
+{"name": "search_anchors_apk_not_found", "request": {"cmd": "search_anchors", "apk": "/no/such/dir/missing.apk", "args": {"string": "x"}}}

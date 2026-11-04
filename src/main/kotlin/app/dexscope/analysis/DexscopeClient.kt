@@ -49,7 +49,7 @@ object DexscopeClient {
     private const val DEFAULT_LOG_LINES = 200
     private const val MAX_LOG_LINES = 2_000
     private const val MAX_DAEMON_LOG_BYTES = 512L * 1024L
-    private const val MAX_DAEMON_RESPONSE_BYTES = 8L * 1024L * 1024L
+    private const val MAX_DAEMON_RESPONSE_BYTES = 64L * 1024L * 1024L
     private const val DEFAULT_MAX_HEAP = "3g"
     private const val MAX_DIAGNOSTIC_LENGTH = 500
     private const val MAX_CLI_TOKENS = 256
@@ -277,6 +277,7 @@ object DexscopeClient {
     }
 
     private fun runAnalysis(command: String, tokens: List<String>, json: Boolean): Int {
+        val smaliColorMode = if (command == "smali") parseSmaliColorMode(tokens, json) else SmaliColorMode.NEVER
         val (requestTokens, outputFile) = if (command == "inspect-method") extractOutputFile(tokens) else tokens to null
         val effectiveTokens = if (outputFile == null || "--all" in requestTokens) requestTokens else requestTokens + "--all"
         val request = buildAnalysisRequest(command, effectiveTokens, json)
@@ -284,7 +285,15 @@ object DexscopeClient {
         val response = request(request, transportTimeoutMillis = timeout)
         if (response.ok) {
             if (outputFile == null) {
-                emit(response.body)
+                val output = if (
+                    command == "smali" && !json &&
+                    SmaliSyntaxHighlighter.shouldColor(smaliColorMode, System.console() != null)
+                ) {
+                    SmaliSyntaxHighlighter.highlight(response.body)
+                } else {
+                    response.body
+                }
+                emit(output)
             } else {
                 try {
                     Files.writeString(outputFile, response.body)
@@ -303,6 +312,20 @@ object DexscopeClient {
         }
         if (json) emit(response.body) else System.err.println("dexscope: ${response.errorDetail}")
         return 1
+    }
+
+    private fun parseSmaliColorMode(tokens: List<String>, json: Boolean): SmaliColorMode {
+        val options = parseOptions(tokens, setOf("--apk", "--apks", "--color"))
+        val mode = when (options.value("--color")?.lowercase()) {
+            null, "auto" -> SmaliColorMode.AUTO
+            "always" -> SmaliColorMode.ALWAYS
+            "never" -> SmaliColorMode.NEVER
+            else -> throw CliError("--color must be auto, always, or never")
+        }
+        if (json && mode == SmaliColorMode.ALWAYS) {
+            throw CliError("--color always cannot be combined with --json")
+        }
+        return mode
     }
 
     private fun extractOutputFile(tokens: List<String>): Pair<List<String>, Path?> {
@@ -486,6 +509,21 @@ object DexscopeClient {
                     "inspect_class",
                     if (apkOptions.isEmpty()) listOf(positional[0]) else apkOptions,
                     args,
+                )
+            }
+            "smali" -> {
+                val options = parseOptions(tokens, setOf("--apk", "--apks", "--color"))
+                val apkOptions = collectApkOptions(options)
+                if (apkOptions.size > 1) throw CliError("smali accepts exactly one APK")
+                val positional = if (apkOptions.isEmpty()) {
+                    requireExactly(options.positionals, 2, "smali requires APK and class")
+                } else {
+                    requireExactly(options.positionals, 1, "smali requires CLASS when --apk is used")
+                }
+                requestWithApks(
+                    "smali",
+                    if (apkOptions.isEmpty()) listOf(positional[0]) else apkOptions,
+                    linkedMapOf("class" to canonicalizeClassDescriptor(positional.last())),
                 )
             }
             "manifest" -> {
@@ -1217,7 +1255,7 @@ object DexscopeClient {
                         if (count < 0) break
                         if (count > 0) {
                             if (output.size().toLong() + count > MAX_DAEMON_RESPONSE_BYTES) {
-                                throw TransportError("daemon response exceeds the maximum supported wire size")
+                                throw TransportError("daemon response exceeds the maximum supported wire size of $MAX_DAEMON_RESPONSE_BYTES bytes")
                             }
                             output.write(readBuffer.array(), 0, count)
                         }
@@ -1505,6 +1543,7 @@ object DexscopeClient {
     private fun canonicalCliCommand(value: String): String = when (value.lowercase().replace('_', '-')) {
         "search-classes" -> "search-classes"
         "inspect-class" -> "inspect-class"
+        "dump-class", "smali" -> "smali"
         "inspect-method" -> "inspect-method"
         "check-stability" -> "check-stability"
         "dry-run", "dry-run-fingerprint" -> "dry-run"
@@ -2102,6 +2141,9 @@ Commands:
                  [--implements INTERFACE] [--limit N] [--table]
   inspect-class APK CLASS [--methods|--fields] [--filter TEXT] [--limit N]
   inspect-class [--apk APK ...] CLASS [--methods|--fields] [--filter TEXT] [--limit N] [--table]
+  smali APK CLASS [--color auto|always|never] (alias: dump-class)
+  smali --apk APK CLASS [--color auto|always|never]
+      auto (default) highlights only on a terminal; redirected output remains plain smali
   manifest APK [--activities|--services|--receivers|--schemes|--package|--xml] [--table]
            [--action ACTION] [--scheme SCHEME] [--query TEXT]
   manifest [--apk APK ...] [--activities|--services|--receivers|--schemes|--package|--xml]

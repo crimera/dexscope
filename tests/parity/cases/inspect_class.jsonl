@@ -1,0 +1,22 @@
+{"name": "inspect_class_full", "request": {"cmd": "inspect_class", "apk": "${YT}", "args": {"class": "Lcom/google/android/libraries/families/FamilyActivity;"}}}
+{"name": "inspect_class_methods_only", "request": {"cmd": "inspect_class", "apk": "${YT}", "args": {"class": "Lcom/google/android/libraries/families/FamilyActivity;", "include_fields": false}}}
+{"name": "inspect_class_fields_only", "request": {"cmd": "inspect_class", "apk": "${YT}", "args": {"class": "Lcom/google/android/libraries/families/FamilyActivity;", "include_methods": false}}}
+{"name": "inspect_class_neither_members", "request": {"cmd": "inspect_class", "apk": "${YT}", "args": {"class": "Lcom/google/android/libraries/families/FamilyActivity;", "include_fields": false, "include_methods": false}}}
+{"name": "inspect_class_member_filter", "request": {"cmd": "inspect_class", "apk": "${YT}", "args": {"class": "Lcom/google/android/apps/youtube/app/watchwhile/MainActivity;", "member_filter": "^a"}}}
+{"name": "inspect_class_member_filter_no_match", "request": {"cmd": "inspect_class", "apk": "${YT}", "args": {"class": "Lcom/google/android/apps/youtube/app/watchwhile/MainActivity;", "member_filter": "zzz_no_such_member"}}}
+{"name": "inspect_class_member_filter_invalid", "request": {"cmd": "inspect_class", "apk": "${YT}", "args": {"class": "Lcom/google/android/apps/youtube/app/watchwhile/MainActivity;", "member_filter": "(["}}}
+{"name": "inspect_class_limit_offset", "request": {"cmd": "inspect_class", "apk": "${YT}", "args": {"class": "Lcom/google/android/apps/youtube/app/watchwhile/MainActivity;", "include_fields": false, "limit": 3, "offset": 2}}}
+{"name": "inspect_class_last_page", "request": {"cmd": "inspect_class", "apk": "${YT}", "args": {"class": "Lcom/google/android/apps/youtube/app/watchwhile/MainActivity;", "limit": 10, "offset": 60}}}
+{"name": "inspect_class_offset_past_end", "request": {"cmd": "inspect_class", "apk": "${YT}", "args": {"class": "Lcom/google/android/apps/youtube/app/watchwhile/MainActivity;", "limit": 5, "offset": 500}}}
+{"name": "inspect_class_limit_out_of_range", "request": {"cmd": "inspect_class", "apk": "${YT}", "args": {"class": "Lcom/google/android/apps/youtube/app/watchwhile/MainActivity;", "limit": 0}}}
+{"name": "inspect_class_unknown", "request": {"cmd": "inspect_class", "apk": "${YT}", "args": {"class": "Lcom/example/DoesNotExist;"}}}
+{"name": "inspect_class_dotted_name", "request": {"cmd": "inspect_class", "apk": "${YT}", "args": {"class": "com.google.android.libraries.families.FamilyActivity"}}}
+{"name": "inspect_class_no_l_prefix_or_semicolon", "request": {"cmd": "inspect_class", "apk": "${YT}", "args": {"class": "com/google/android/libraries/families/FamilyActivity"}}}
+{"name": "inspect_class_missing_semicolon", "request": {"cmd": "inspect_class", "apk": "${YT}", "args": {"class": "Lcom/google/android/libraries/families/FamilyActivity"}}}
+{"name": "inspect_class_invalid_descriptor", "request": {"cmd": "inspect_class", "apk": "${YT}", "args": {"class": "Lcom/google/android/libraries/families/Family Activity;"}}}
+{"name": "inspect_class_descriptor_key", "request": {"cmd": "inspect_class", "apk": "${YT}", "args": {"class_descriptor": "Lcom/google/android/libraries/families/FamilyActivity;"}}}
+{"name": "inspect_class_missing_class", "request": {"cmd": "inspect_class", "apk": "${YT}", "args": {"include_methods": true}}}
+{"name": "inspect_class_multi_apk", "request": {"cmd": "inspect_class", "args": {"apks": ["${YT}", "${YTM}"], "class": "Lcom/google/android/apps/youtube/app/watchwhile/MainActivity;", "include_fields": false, "limit": 3}}}
+{"name": "inspect_class_table", "request": {"cmd": "inspect_class", "apk": "${YT}", "args": {"class": "Lcom/google/android/libraries/families/FamilyActivity;", "table": true}}}
+{"name": "inspect_class_declared_synchronized_method", "request": {"cmd": "inspect_class", "apk": "${YT}", "args": {"class": "Laabd;"}}}
+{"name": "inspect_class_nonexistent_apk", "request": {"cmd": "inspect_class", "apk": "/Volumes/realme/Dev/apk-analysis/does-not-exist.apk", "args": {"class": "Lcom/google/android/libraries/families/FamilyActivity;"}}}

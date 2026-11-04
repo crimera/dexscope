@@ -1,0 +1,18 @@
+Dexscope NOTICE
+
+Dexscope is licensed under the GNU Affero General Public License, version 3
+or later. See LICENSE.
+
+Dexscope uses code from Reseam (https://github.com/Reseam/reseam), which is
+licensed under the GNU Affero General Public License, version 3 or later,
+with additional terms under section 7. As those terms require, Dexscope
+preserves the following attribution:
+
+    Copyright (C) 2026 Cossale and Reseam contributors
+
+Dexscope is a modified and separate work. It is not Reseam, is not presented
+as Reseam, and is not endorsed by the Reseam project. "Reseam" and its logos
+are trademarks of their owners; this license grants no rights to use them.
+
+Source files that contain code taken or adapted from Reseam keep Reseam's
+copyright notice in their headers, alongside any Dexscope notice.
