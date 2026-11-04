@@ -44,6 +44,11 @@ Commands:
   diff APK1 APK2 METHOD              (compare original vs patched methods)
   anchors APK (--string TEXT|--method METHOD|--int VALUE|--type CLASS) [--limit N] [--cursor N] [--table]
   anchors [--apk APK ...] (--string TEXT|--method METHOD|--int VALUE|--type CLASS) [--limit N] [--cursor N]
+  find APK "TEXT" [--exact] [--limit N]
+       UI text to code: matching @string resources, the XML that uses them, and the methods
+       that load those ids (or const-string the text). Default is a case-insensitive substring;
+       --exact is case-sensitive equality. --limit caps resource hits (default 20).
+  find [--apk APK ...] "TEXT" [--exact] [--limit N]
   xref APK TARGET [--direction in|out] [--kind method|field|type|all|string]
        [--opcode OPCODE[,OPCODE...]] [--package PREFIX] [--offset OFFSET] [--limit N]
        [--depth N]   (caller tree, 2-6 levels with entry labels; method/field targets, direction in)
@@ -1718,6 +1723,23 @@ fn build_request(command: &str, tokens: &[String], json: bool) -> Result<serde_j
                 args.insert("table".to_string(), serde_json::json!(true));
             }
             Ok(make_request("search_anchors", apks, args, json))
+        }
+        "find" => {
+            let opts = parse_options(tokens, &["--limit", "--apk", "--apks"], &["--exact"])?;
+            let (apks, pos) = resolve_apks(&opts, 2)?;
+            if pos.len() != 1 {
+                return Err("find requires APK and TEXT (quote text that contains spaces)".to_string());
+            }
+            let mut args = serde_json::Map::new();
+            args.insert("text".to_string(), serde_json::json!(pos[0]));
+            if opts.flag("--exact") {
+                args.insert("exact".to_string(), serde_json::json!(true));
+            }
+            if let Some(l) = opts.value("--limit") {
+                let limit_num = l.parse::<i64>().map_err(|_| "find --limit requires an integer".to_string())?;
+                args.insert("limit".to_string(), serde_json::json!(limit_num));
+            }
+            Ok(make_request("find_text", apks, args, json))
         }
         "xref" => {
             let opts = parse_options(

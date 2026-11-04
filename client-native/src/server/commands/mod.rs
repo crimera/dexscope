@@ -7,6 +7,7 @@ pub mod disambiguate;
 pub mod disasm;
 pub mod dry_run;
 pub mod find_references;
+pub mod find_text;
 pub mod grep_insns;
 pub mod inspect_class;
 pub mod inspect_method;
@@ -21,6 +22,7 @@ pub fn lookup(command: &str) -> Option<Op> {
     match command {
         // Native handlers are registered here as each command is ported.
         "find_references" => Some(find_references::find_references),
+        "find_text" => Some(find_text::find_text),
         "grep_insns" => Some(grep_insns::grep_insns),
         "inspect_class" => Some(inspect_class::inspect_class),
         "inspect_method" => Some(inspect_method::inspect_method),
