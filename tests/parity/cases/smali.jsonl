@@ -1,0 +1,69 @@
+{"name": "smali_abstract_class_yt", "request": {"cmd": "smali", "apk": "${YT}", "args": {"class": "Lahls;"}}}
+{"name": "smali_abstract_class_ytm", "request": {"cmd": "smali", "apk": "${YTM}", "args": {"class": "Lcilz;"}}}
+{"name": "smali_annotation_class_yt", "request": {"cmd": "smali", "apk": "${YT}", "args": {"class": "Larba;"}}}
+{"name": "smali_annotation_class_ytm", "request": {"cmd": "smali", "apk": "${YTM}", "args": {"class": "Lhut;"}}}
+{"name": "smali_array_data_yt", "request": {"cmd": "smali", "apk": "${YT}", "args": {"class": "Laomi;"}}}
+{"name": "smali_array_data_ytm", "request": {"cmd": "smali", "apk": "${YTM}", "args": {"class": "Llk;"}}}
+{"name": "smali_backtick_yt", "request": {"cmd": "smali", "apk": "${YT}", "args": {"class": "Lbaur;"}}}
+{"name": "smali_backtick_ytm", "request": {"cmd": "smali", "apk": "${YTM}", "args": {"class": "Lfjd;"}}}
+{"name": "smali_catchall_yt", "request": {"cmd": "smali", "apk": "${YT}", "args": {"class": "Lbkzj;"}}}
+{"name": "smali_catchall_ytm", "request": {"cmd": "smali", "apk": "${YTM}", "args": {"class": "Lfra;"}}}
+{"name": "smali_double_hint_yt", "request": {"cmd": "smali", "apk": "${YT}", "args": {"class": "Lzdd;"}}}
+{"name": "smali_double_hint_ytm", "request": {"cmd": "smali", "apk": "${YTM}", "args": {"class": "Lafwo;"}}}
+{"name": "smali_enum_yt", "request": {"cmd": "smali", "apk": "${YT}", "args": {"class": "Lavbc;"}}}
+{"name": "smali_enum_ytm", "request": {"cmd": "smali", "apk": "${YTM}", "args": {"class": "Lbwjg;"}}}
+{"name": "smali_field_annotation_yt", "request": {"cmd": "smali", "apk": "${YT}", "args": {"class": "Lbkaq;"}}}
+{"name": "smali_field_annotation_ytm", "request": {"cmd": "smali", "apk": "${YTM}", "args": {"class": "Lchhi;"}}}
+{"name": "smali_fill_array_float_yt", "request": {"cmd": "smali", "apk": "${YT}", "args": {"class": "Laomi;"}}}
+{"name": "smali_fill_array_float_ytm", "request": {"cmd": "smali", "apk": "${YTM}", "args": {"class": "Llk;"}}}
+{"name": "smali_float_hint_yt", "request": {"cmd": "smali", "apk": "${YT}", "args": {"class": "Lac;"}}}
+{"name": "smali_float_hint_ytm", "request": {"cmd": "smali", "apk": "${YTM}", "args": {"class": "Laaog;"}}}
+{"name": "smali_interface_yt", "request": {"cmd": "smali", "apk": "${YT}", "args": {"class": "Lxdj;"}}}
+{"name": "smali_interface_ytm", "request": {"cmd": "smali", "apk": "${YTM}", "args": {"class": "Labne;"}}}
+{"name": "smali_native_yt", "request": {"cmd": "smali", "apk": "${YT}", "args": {"class": "Lcom/google/android/libraries/youtube/media/interfaces/PlaybackControllerCallbacks$CppProxy;"}}}
+{"name": "smali_native_ytm", "request": {"cmd": "smali", "apk": "${YTM}", "args": {"class": "Lcom/google/research/xeno/effect/FilterProcessorBase;"}}}
+{"name": "smali_packed_switch_yt", "request": {"cmd": "smali", "apk": "${YT}", "args": {"class": "Lbagk;"}}}
+{"name": "smali_packed_switch_ytm", "request": {"cmd": "smali", "apk": "${YTM}", "args": {"class": "Lbxyw;"}}}
+{"name": "smali_param_yt", "request": {"cmd": "smali", "apk": "${YT}", "args": {"class": "Lzal;"}}}
+{"name": "smali_param_ytm", "request": {"cmd": "smali", "apk": "${YTM}", "args": {"class": "Lwno;"}}}
+{"name": "smali_range_invoke_yt", "request": {"cmd": "smali", "apk": "${YT}", "args": {"class": "Laniu;"}}}
+{"name": "smali_range_invoke_ytm", "request": {"cmd": "smali", "apk": "${YTM}", "args": {"class": "Lcddv;"}}}
+{"name": "smali_signature_annot_yt", "request": {"cmd": "smali", "apk": "${YT}", "args": {"class": "Lj$/util/DesugarArrays;"}}}
+{"name": "smali_signature_annot_ytm", "request": {"cmd": "smali", "apk": "${YTM}", "args": {"class": "Lj$/nio/file/StandardCopyOption;"}}}
+{"name": "smali_sparse_switch_yt", "request": {"cmd": "smali", "apk": "${YT}", "args": {"class": "Lahui;"}}}
+{"name": "smali_sparse_switch_ytm", "request": {"cmd": "smali", "apk": "${YTM}", "args": {"class": "Lavu;"}}}
+{"name": "smali_static_values_yt", "request": {"cmd": "smali", "apk": "${YT}", "args": {"class": "Laeuw;"}}}
+{"name": "smali_static_values_ytm", "request": {"cmd": "smali", "apk": "${YTM}", "args": {"class": "Lsdd;"}}}
+{"name": "smali_subannotation_yt", "request": {"cmd": "smali", "apk": "${YT}", "args": {"class": "Lbjqx;"}}}
+{"name": "smali_synthetic_yt", "request": {"cmd": "smali", "apk": "${YT}", "args": {"class": "Largv;"}}}
+{"name": "smali_synthetic_ytm", "request": {"cmd": "smali", "apk": "${YTM}", "args": {"class": "Ltbj;"}}}
+{"name": "smali_try_catch_yt", "request": {"cmd": "smali", "apk": "${YT}", "args": {"class": "Largv;"}}}
+{"name": "smali_try_catch_ytm", "request": {"cmd": "smali", "apk": "${YTM}", "args": {"class": "Lcjld;"}}}
+{"name": "smali_wide_regs_yt", "request": {"cmd": "smali", "apk": "${YT}", "args": {"class": "Lachj;"}}}
+{"name": "smali_wide_regs_ytm", "request": {"cmd": "smali", "apk": "${YTM}", "args": {"class": "Lbbjk;"}}}
+{"name": "smali_class_descriptor_key", "request": {"cmd": "smali", "apk": "${YT}", "args": {"class_descriptor": "Lcom/google/android/libraries/families/FamilyActivity;"}}}
+{"name": "smali_descriptor_key", "request": {"cmd": "smali", "apk": "${YT}", "args": {"descriptor": "Lcom/google/android/libraries/families/FamilyActivity;"}}}
+{"name": "smali_dotted_name", "request": {"cmd": "smali", "apk": "${YT}", "args": {"class": "com.google.android.libraries.families.FamilyActivity"}}}
+{"name": "smali_dotted_with_semicolon", "request": {"cmd": "smali", "apk": "${YT}", "args": {"class": "Lcom.google.android.libraries.families.FamilyActivity;"}}}
+{"name": "smali_no_semicolon", "request": {"cmd": "smali", "apk": "${YT}", "args": {"class": "Lcom/google/android/libraries/families/FamilyActivity"}}}
+{"name": "smali_slashed_no_l", "request": {"cmd": "smali", "apk": "${YT}", "args": {"class": "com/google/android/libraries/families/FamilyActivity;"}}}
+{"name": "smali_whitespace_padded", "request": {"cmd": "smali", "apk": "${YT}", "args": {"class": "  Lcom/google/android/libraries/families/FamilyActivity;  "}}}
+{"name": "smali_enum_inner", "request": {"cmd": "smali", "apk": "${YT}", "args": {"class": "Lcom/bumptech/glide/load/ImageHeaderParser$ImageType;"}}}
+{"name": "smali_big_enum_ctor", "request": {"cmd": "smali", "apk": "${YT}", "args": {"class": "Lcom/bumptech/glide/load/ImageHeaderParser$ImageType;"}, "format": "compact"}}
+{"name": "smali_kotlin_style_lambda", "request": {"cmd": "smali", "apk": "${YT}", "args": {"class": "Lj$/util/DesugarArrays;"}}}
+{"name": "smali_apks_single", "request": {"cmd": "smali", "args": {"apks": ["${YT}"], "class": "Lcom/google/android/libraries/families/FamilyActivity;"}}}
+{"name": "smali_apks_multiple_rejected", "request": {"cmd": "smali", "args": {"apks": ["${YT}", "${YTM}"], "class": "Laexf;"}}}
+{"name": "smali_apk_and_apks_rejected", "request": {"cmd": "smali", "apk": "${YT}", "args": {"apks": ["${YT}"], "class": "Laexf;"}}}
+{"name": "smali_apks_empty", "request": {"cmd": "smali", "args": {"apks": [], "class": "Laexf;"}}}
+{"name": "smali_apks_duplicates", "request": {"cmd": "smali", "args": {"apks": ["${YT}", "${YT}"], "class": "Laexf;"}}}
+{"name": "smali_apks_bad_entry", "request": {"cmd": "smali", "args": {"apks": [""], "class": "Laexf;"}}}
+{"name": "smali_missing_class_argument", "request": {"cmd": "smali", "apk": "${YT}", "args": {}}}
+{"name": "smali_blank_class_argument", "request": {"cmd": "smali", "apk": "${YT}", "args": {"class": "  "}}}
+{"name": "smali_class_not_string", "request": {"cmd": "smali", "apk": "${YT}", "args": {"class": 5}}}
+{"name": "smali_class_not_found", "request": {"cmd": "smali", "apk": "${YT}", "args": {"class": "Lno/such/Klass;"}}}
+{"name": "smali_class_not_found_dotted", "request": {"cmd": "smali", "apk": "${YT}", "args": {"class": "no.such.Klass"}}}
+{"name": "smali_apk_not_found", "request": {"cmd": "smali", "apk": "/no/such/file.apk", "args": {"class": "Laexf;"}}}
+{"name": "smali_apk_blank", "request": {"cmd": "smali", "apk": "", "args": {"class": "Laexf;"}}}
+{"name": "smali_apk_split_no_dex", "request": {"cmd": "smali", "apk": "${YTMSPLIT}", "args": {"class": "Laexf;"}}}
+{"name": "smali_table_flag_ignored", "request": {"cmd": "smali", "apk": "${YT}", "args": {"class": "Laexf;", "table": true}}}
+{"name": "smali_other_apk", "request": {"cmd": "smali", "apk": "${YTM}", "args": {"class": "Lcom/google/android/apps/youtube/music/activities/MusicActivity;"}}}

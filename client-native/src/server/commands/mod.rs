@@ -9,6 +9,7 @@ pub mod inspect_class;
 pub mod manifest;
 pub mod opcodes;
 pub mod search_classes;
+pub mod smali;
 
 pub type Op = fn(&Ctx, &Args) -> CommandResult;
 
@@ -31,6 +32,7 @@ pub fn lookup_whole(command: &str) -> Option<Op> {
     match command {
         "check_anchor_stability" => Some(check_stability::check_anchor_stability),
         "dry_run_fingerprint" => Some(dry_run::dry_run_fingerprint),
+        "smali" => Some(smali::smali),
         _ => None,
     }
 }
