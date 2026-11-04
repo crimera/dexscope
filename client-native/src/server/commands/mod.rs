@@ -5,6 +5,7 @@ pub mod anchors;
 pub mod check_stability;
 pub mod dry_run;
 pub mod find_references;
+pub mod find_text;
 pub mod inspect_class;
 pub mod manifest;
 pub mod opcodes;
@@ -17,6 +18,7 @@ pub fn lookup(command: &str) -> Option<Op> {
     match command {
         // Native handlers are registered here as each command is ported.
         "find_references" => Some(find_references::find_references),
+        "find_text" => Some(find_text::find_text),
         "inspect_class" => Some(inspect_class::inspect_class),
         "manifest" => Some(manifest::manifest),
         "search_anchors" => Some(anchors::search_anchors),
