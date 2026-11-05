@@ -17,9 +17,24 @@ for tool in "$CLANG" "$AR"; do
   fi
 done
 
-if command -v rustup >/dev/null 2>&1; then
-  rustup target add "$TARGET" >/dev/null
+# Use the toolchain pinned in client-native/rust-toolchain.toml. A cargo that ignores the pin (e.g. a
+# Nix-provided one) fails on reseam's MSRV, so put the rustup toolchain first on PATH when it exists.
+CHANNEL="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$ROOT/client-native/rust-toolchain.toml")"
+for dir in "${RUSTUP_HOME:-$HOME/.rustup}/toolchains/$CHANNEL"-*/bin; do
+  if [[ -x "$dir/cargo" ]]; then
+    export PATH="$dir:$PATH"
+    break
+  fi
+done
+if [[ ! -d "$(rustc --print sysroot)/lib/rustlib/$TARGET" ]]; then
+  if command -v rustup >/dev/null 2>&1; then
+    rustup target add "$TARGET" --toolchain "$CHANNEL" >/dev/null
+  else
+    echo "error: Rust target $TARGET is not installed for $(rustc --version); run: rustup target add $TARGET --toolchain $CHANNEL" >&2
+    exit 1
+  fi
 fi
+echo "toolchain: $(cargo --version)"
 
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CLANG"
 export CC_aarch64_linux_android="$CLANG"
