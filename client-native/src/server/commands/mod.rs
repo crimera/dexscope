@@ -15,7 +15,9 @@ pub mod inspect_method;
 pub mod manifest;
 pub mod opcodes;
 pub mod search_classes;
+pub mod test_patch;
 pub mod trace_arg;
+pub mod verify;
 
 pub type Op = fn(&Ctx, &Args) -> CommandResult;
 
@@ -33,6 +35,8 @@ pub fn lookup(command: &str) -> Option<Op> {
         "search_anchors" => Some(anchors::search_anchors),
         "search_classes" => Some(search_classes::search_classes),
         "trace_arg" => Some(trace_arg::trace_arg),
+        "verify_class" => Some(verify::verify_class),
+        "verify_method" => Some(verify::verify_method),
         _ => None,
     }
 }
@@ -43,6 +47,8 @@ pub fn lookup_whole(command: &str) -> Option<Op> {
     match command {
         "check_anchor_stability" => Some(check_stability::check_anchor_stability),
         "dry_run_fingerprint" => Some(dry_run::dry_run_fingerprint),
+        "test_patch" => Some(test_patch::test_patch),
+        "verify_diff" => Some(verify::verify_diff),
         _ => None,
     }
 }
