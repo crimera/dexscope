@@ -47,7 +47,8 @@ pub fn verify_hook(ctx: &Ctx, args: &Args) -> CommandResult {
     let mut compiled = Vec::with_capacity(expectations.len());
     for pattern in &expectations {
         compiled.push(Regex::new(pattern, false).map_err(|message| {
-            invalid(&format!("--expect '{pattern}' is not a valid regular expression: {message}"))
+            let detail = java_syntax_message(pattern).unwrap_or(message);
+            invalid(&format!("--expect '{pattern}' is not a valid regular expression: {detail}"))
         })?);
     }
 
@@ -122,4 +123,56 @@ pub fn verify_hook(ctx: &Ctx, args: &Args) -> CommandResult {
             .collect::<Vec<Value>>(),
     });
     Ok(DispatchResult::new(structured, compact))
+}
+
+/// Java's `PatternSyntaxException.getMessage` for the syntax errors a pattern most often has: an unclosed
+/// group or character class, an unmatched `)`, and a dangling `*`, `+` or `?`. Any other error keeps the
+/// message of our own engine, since Java's wording for it is not reproduced.
+fn java_syntax_message(pattern: &str) -> Option<String> {
+    let chars: Vec<char> = pattern.chars().collect();
+    let length = chars.len();
+    let (description, index): (String, isize) = 'scan: {
+        let (mut depth, mut in_class, mut at) = (0usize, false, 0usize);
+        while at < length {
+            let c = chars[at];
+            if c == '\\' {
+                at += 2;
+                continue;
+            }
+            if in_class {
+                in_class = c != ']';
+            } else {
+                match c {
+                    '[' => in_class = true,
+                    '(' => depth += 1,
+                    ')' if depth == 0 => break 'scan ("Unmatched closing ')'".to_string(), at as isize - 1),
+                    ')' => depth -= 1,
+                    '*' | '+' | '?' if at == 0 || chars[at - 1] == '|' || (chars[at - 1] == '(' && c != '?') => {
+                        break 'scan (format!("Dangling meta character '{c}'"), at as isize);
+                    }
+                    _ => {}
+                }
+            }
+            at += 1;
+        }
+        if in_class {
+            break 'scan ("Unclosed character class".to_string(), length as isize - 1);
+        }
+        if depth > 0 {
+            break 'scan ("Unclosed group".to_string(), length as isize);
+        }
+        return None;
+    };
+    let mut message = description;
+    if index >= 0 {
+        message.push_str(&format!(" near index {index}"));
+    }
+    message.push('\n');
+    message.push_str(pattern);
+    if index >= 0 && (index as usize) < length {
+        message.push('\n');
+        message.push_str(&" ".repeat(index as usize));
+        message.push('^');
+    }
+    Some(message)
 }
