@@ -19,7 +19,6 @@ pub const NOT_YET_NATIVE: &[&str] = &[
     "smali",
     "resolve_resource",
     "search_color",
-    "introspect_data_class",
 ];
 
 /// Commands that stay on the JVM permanently (`jadx` depends on a JVM-only library).
