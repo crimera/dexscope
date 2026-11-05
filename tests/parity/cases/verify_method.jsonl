@@ -30,3 +30,11 @@
 {"name": "vm_fix_compose_big", "request": {"cmd": "verify_method", "args": {"class_descriptor": "Lfix/Regs;", "method_signature": "ComposeBig(IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIJLjava/lang/Object;Landroidx/compose/runtime/Composer;IIIIII)V"}, "apk": "${FIX}"}}
 {"name": "vm_fix_compose1", "request": {"cmd": "verify_method", "args": {"class_descriptor": "Lfix/Regs;", "method_signature": "Compose1(ILjava/lang/String;Landroidx/compose/runtime/Composer;II)V"}, "apk": "${FIX}"}}
 {"name": "vm_apks_list", "request": {"cmd": "verify_method", "args": {"apks": ["${YT}", "${YTM}"], "class_descriptor": "Lcom/google/android/libraries/families/FamilyActivity;", "method_signature": "onCreate(Landroid/os/Bundle;)V"}}}
+{"name": "ops_vm_packed", "request": {"cmd": "verify_method", "apk": "${FIX2}", "args": {"class_descriptor": "Lfix/Ops;", "method_signature": "packed(Lfix/Color;)I"}}}
+{"name": "ops_vm_sparse", "request": {"cmd": "verify_method", "apk": "${FIX2}", "args": {"class_descriptor": "Lfix/Ops;", "method_signature": "sparse(Lfix/Color;)Ljava/lang/String;"}}}
+{"name": "ops_vm_direct", "request": {"cmd": "verify_method", "apk": "${FIX2}", "args": {"class_descriptor": "Lfix/Ops;", "method_signature": "direct(Lfix/Color;)I"}}}
+{"name": "ops_vm_caller", "request": {"cmd": "verify_method", "apk": "${FIX2}", "args": {"class_descriptor": "Lfix/Ops;", "method_signature": "caller()I"}}}
+{"name": "ops_vm_bad", "request": {"cmd": "verify_method", "apk": "${FIX2}", "args": {"class_descriptor": "Lfix/Ops;", "method_signature": "bad()V"}}}
+{"name": "ops_vm_helper", "request": {"cmd": "verify_method", "apk": "${FIX2}", "args": {"class_descriptor": "Lfix/Ops;", "method_signature": "helper(ILjava/lang/String;)I"}}}
+{"name": "ops_vm_color_clinit", "request": {"cmd": "verify_method", "apk": "${FIX2}", "args": {"class_descriptor": "Lfix/Color;", "method_signature": "<clinit>()V"}}}
+{"name": "ops_vm_switchmap_clinit", "request": {"cmd": "verify_method", "apk": "${FIX2}", "args": {"class_descriptor": "Lfix/Ops$1;", "method_signature": "<clinit>()V"}}}

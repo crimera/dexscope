@@ -30,6 +30,10 @@ YTMSPLIT_APK=/Volumes/realme/Dev/morphe/downloads/youtube-music-8.47.56.apk
 # FIX is a tiny generated APK (see fixtures/make-fixture.sh) with Compose, Kotlin $default, wide-parameter and
 # huge-frame methods that the YouTube APKs lack; the analyze_registers cases use it.
 FIX_APK="$HERE/fixtures/registers.apk"
+# FIX2 is fixtures/opcodes.apk (see fixtures/make-opcodes.sh): switches, enum switch maps, throw-verification-error and
+# encoded static values. Its Lfix/Poly; class holds opcodes 0xfa-0xff, where native intentionally diverges from the JVM;
+# no case may touch it.
+FIX2_APK="$HERE/fixtures/opcodes.apk"
 
 PING='{"id":"1","cmd":"ping"}'
 SHUTDOWN='{"id":"1","cmd":"shutdown"}'
@@ -53,7 +57,7 @@ rpc() {
   python3 -I -c "$RPC_SRC" "$1" "$2" "$3"
 }
 
-for path in "$YT_APK" "$YTM_APK" "$YTMSPLIT_APK" "$FIX_APK"; do
+for path in "$YT_APK" "$YTM_APK" "$YTMSPLIT_APK" "$FIX_APK" "$FIX2_APK"; do
   if [ ! -f "$path" ]; then
     echo "missing APK: $path" >&2
     exit 1
@@ -192,7 +196,7 @@ if [ "$ready" -ne 1 ]; then
 fi
 
 PARITY_ARGS=(--jvm-socket "$JVM_SOCK" --native-socket "$NAT_SOCK" --apk "YT=$YT_APK" --apk "YTM=$YTM_APK" \
-  --apk "YTMSPLIT=$YTMSPLIT_APK" --apk "FIX=$FIX_APK")
+  --apk "YTMSPLIT=$YTMSPLIT_APK" --apk "FIX=$FIX_APK" --apk "FIX2=$FIX2_APK")
 HAS_CASES=0
 for arg in "$@"; do
   case "$arg" in

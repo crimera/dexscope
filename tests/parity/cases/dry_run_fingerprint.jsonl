@@ -43,3 +43,12 @@
 {"name": "dry_run_err_bad_access_flag", "request": {"cmd": "dry_run_fingerprint", "apk": "${YT}", "args": {"access_flags": ["sparkle"]}}}
 {"name": "dry_run_err_nonexistent_apk", "request": {"cmd": "dry_run_fingerprint", "apk": "/nonexistent/dry-run-missing.apk", "args": {"name": "onCreate"}}}
 {"name": "dry_run_escape_control_characters", "request": {"cmd": "dry_run_fingerprint", "apk": "${YT}", "args": {"name": "on\u0001\u001fCr\tea\"t\b\fé/\\x\\u001f", "limit": 1}}}
+{"name": "ops_dry_packed", "request": {"cmd": "dry_run_fingerprint", "apk": "${FIX2}", "args": {"defining_class": "Lfix/Ops;", "name": "packed", "return_type": "I", "parameters": ["Lfix/Color;"]}}}
+{"name": "ops_dry_class_all", "request": {"cmd": "dry_run_fingerprint", "apk": "${FIX2}", "args": {"defining_class": "Lfix/Ops;"}}}
+{"name": "ops_dry_class_table", "request": {"cmd": "dry_run_fingerprint", "apk": "${FIX2}", "args": {"defining_class": "Lfix/Ops;", "table": true}}}
+{"name": "ops_dry_color_param", "request": {"cmd": "dry_run_fingerprint", "apk": "${FIX2}", "args": {"defining_class": "Lfix/Ops;", "parameters": ["Lfix/Color;"]}}}
+{"name": "ops_dry_opcodes_switch", "request": {"cmd": "dry_run_fingerprint", "apk": "${FIX2}", "args": {"defining_class": "Lfix/Ops;", "filters": [{"opcode": "packed-switch"}]}}}
+{"name": "ops_dry_opcodes_sparse", "request": {"cmd": "dry_run_fingerprint", "apk": "${FIX2}", "args": {"defining_class": "Lfix/Ops;", "filters": [{"opcode": "sparse-switch"}]}}}
+{"name": "ops_dry_calls", "request": {"cmd": "dry_run_fingerprint", "apk": "${FIX2}", "args": {"defining_class": "Lfix/Ops;", "filters": [{"method_call": "Lfix/Color;->ordinal()I"}]}}}
+{"name": "ops_dry_access_static", "request": {"cmd": "dry_run_fingerprint", "apk": "${FIX2}", "args": {"defining_class": "Lfix/Ops;", "access_flags": ["public", "static"], "return_type": "I"}}}
+{"name": "ops_dry_enum_clinit", "request": {"cmd": "dry_run_fingerprint", "apk": "${FIX2}", "args": {"defining_class": "Lfix/Color;", "name": "<clinit>"}}}

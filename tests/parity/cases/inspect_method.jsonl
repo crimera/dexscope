@@ -68,3 +68,19 @@
 {"name":"im_enum_cases_flag","request":{"cmd":"inspect_method","apk":"${YT}","args":{"class":"Lcom/google/android/libraries/families/FamilyActivity;","method":"d(I)I","enum_cases":true,"limit":30}}}
 {"name":"im_enum_cases_no_switch","request":{"cmd":"inspect_method","apk":"${YT}","args":{"class":"Lcom/google/android/libraries/families/FamilyActivity;","method":"onCreate(Landroid/os/Bundle;)V","enum_cases":true,"limit":3}}}
 {"name":"im_command_alias","request":{"cmd":"inspect-method","apk":"${YT}","args":{"class":"Lcom/google/android/libraries/families/FamilyActivity;","method":"onCreate(Landroid/os/Bundle;)V","limit":3}}}
+{"name": "ops_im_packed", "request": {"cmd": "inspect_method", "apk": "${FIX2}", "args": {"class": "Lfix/Ops;", "method": "packed(Lfix/Color;)I"}}}
+{"name": "ops_im_packed_enum_cases", "request": {"cmd": "inspect_method", "apk": "${FIX2}", "args": {"class": "Lfix/Ops;", "method": "packed(Lfix/Color;)I", "enum_cases": true}}}
+{"name": "ops_im_packed_enum_cases_all", "request": {"cmd": "inspect_method", "apk": "${FIX2}", "args": {"class": "Lfix/Ops;", "method": "packed(Lfix/Color;)I", "enum_cases": true, "all": true}}}
+{"name": "ops_im_sparse", "request": {"cmd": "inspect_method", "apk": "${FIX2}", "args": {"class": "Lfix/Ops;", "method": "sparse(Lfix/Color;)Ljava/lang/String;"}}}
+{"name": "ops_im_sparse_enum_cases", "request": {"cmd": "inspect_method", "apk": "${FIX2}", "args": {"class": "Lfix/Ops;", "method": "sparse(Lfix/Color;)Ljava/lang/String;", "enum_cases": true}}}
+{"name": "ops_im_sparse_enum_cases_all", "request": {"cmd": "inspect_method", "apk": "${FIX2}", "args": {"class": "Lfix/Ops;", "method": "sparse(Lfix/Color;)Ljava/lang/String;", "enum_cases": true, "all": true}}}
+{"name": "ops_im_direct", "request": {"cmd": "inspect_method", "apk": "${FIX2}", "args": {"class": "Lfix/Ops;", "method": "direct(Lfix/Color;)I"}}}
+{"name": "ops_im_direct_enum_cases", "request": {"cmd": "inspect_method", "apk": "${FIX2}", "args": {"class": "Lfix/Ops;", "method": "direct(Lfix/Color;)I", "enum_cases": true}}}
+{"name": "ops_im_direct_enum_cases_all", "request": {"cmd": "inspect_method", "apk": "${FIX2}", "args": {"class": "Lfix/Ops;", "method": "direct(Lfix/Color;)I", "enum_cases": true, "all": true}}}
+{"name": "ops_im_packed_enum_cases_limit", "request": {"cmd": "inspect_method", "apk": "${FIX2}", "args": {"class": "Lfix/Ops;", "method": "packed(Lfix/Color;)I", "enum_cases": true, "limit": 5}}}
+{"name": "ops_im_caller", "request": {"cmd": "inspect_method", "apk": "${FIX2}", "args": {"class": "Lfix/Ops;", "method": "caller()I"}}}
+{"name": "ops_im_bad_throw_verification_error", "request": {"cmd": "inspect_method", "apk": "${FIX2}", "args": {"class": "Lfix/Ops;", "method": "bad()V"}}}
+{"name": "ops_im_full_descriptor", "request": {"cmd": "inspect_method", "apk": "${FIX2}", "args": {"method": "Lfix/Ops;->packed(Lfix/Color;)I", "enum_cases": true}}}
+{"name": "ops_im_color_clinit", "request": {"cmd": "inspect_method", "apk": "${FIX2}", "args": {"class": "Lfix/Color;", "method": "<clinit>()V"}}}
+{"name": "ops_im_switchmap_clinit", "request": {"cmd": "inspect_method", "apk": "${FIX2}", "args": {"class": "Lfix/Ops$1;", "method": "<clinit>()V"}}}
+{"name": "ops_im_color_values", "request": {"cmd": "inspect_method", "apk": "${FIX2}", "args": {"class": "Lfix/Color;", "method": "values()[Lfix/Color;"}}}

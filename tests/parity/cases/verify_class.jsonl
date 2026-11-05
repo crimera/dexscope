@@ -14,3 +14,8 @@
 {"name": "vc_split_no_dex", "request": {"cmd": "verify_class", "args": {"class_descriptor": "Lcom/google/android/libraries/families/FamilyActivity;"}, "apk": "${YTMSPLIT}"}}
 {"name": "vc_apks_list", "request": {"cmd": "verify_class", "args": {"apks": ["${YT}", "${YTM}"], "class_descriptor": "Lcom/google/android/libraries/families/FamilyActivity;"}}}
 {"name": "vc_missing_apk", "request": {"cmd": "verify_class", "args": {"class_descriptor": "Lcom/google/android/libraries/families/FamilyActivity;"}}}
+{"name": "ops_vc_ops", "request": {"cmd": "verify_class", "apk": "${FIX2}", "args": {"class_descriptor": "Lfix/Ops;"}}}
+{"name": "ops_vc_color", "request": {"cmd": "verify_class", "apk": "${FIX2}", "args": {"class_descriptor": "Lfix/Color;"}}}
+{"name": "ops_vc_switchmap", "request": {"cmd": "verify_class", "apk": "${FIX2}", "args": {"class_descriptor": "Lfix/Ops$1;"}}}
+{"name": "ops_vc_values", "request": {"cmd": "verify_class", "apk": "${FIX2}", "args": {"class_descriptor": "Lfix/Values;"}}}
+{"name": "ops_vc_ann", "request": {"cmd": "verify_class", "apk": "${FIX2}", "args": {"class_descriptor": "Lfix/Ann;"}}}

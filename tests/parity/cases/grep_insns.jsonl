@@ -49,3 +49,12 @@
 {"name": "gi_err_bad_regex_class", "request": {"cmd": "grep_insns", "args": {"package": "com/google/android/libraries/families/", "pattern": "[a-"}, "apk": "${YT}"}, "normalize": [["--pattern is not a valid regular expression: Illegal character range near index 3\\n[a-", "Invalid regex '[a-': Parsing error at position 3: Invalid character class"], ["--pattern is not a valid regular expression: Illegal character range near index 3\n[a-", "Invalid regex '[a-': Parsing error at position 3: Invalid character class"]]}
 {"name":"gi_err_missing_apk","request":{"cmd":"grep_insns","args":{"package":"com/google/android/libraries/families/","pattern":"return"}}}
 {"name":"gi_command_alias","request":{"cmd":"grep-insns","args":{"package":"com/google/android/libraries/families/","pattern":"invoke-super","limit":2},"apk":"${YT}"}}
+{"name": "ops_gi_packed_switch", "request": {"cmd": "grep_insns", "apk": "${FIX2}", "args": {"package": "Lfix/Ops", "class_filter": "Ops", "pattern": "packed-switch"}}}
+{"name": "ops_gi_sparse_switch", "request": {"cmd": "grep_insns", "apk": "${FIX2}", "args": {"package": "Lfix/Ops", "class_filter": "Ops", "pattern": "sparse-switch"}}}
+{"name": "ops_gi_throw_verification_error", "request": {"cmd": "grep_insns", "apk": "${FIX2}", "args": {"package": "Lfix/Ops", "class_filter": "Ops", "pattern": "throw-verification-error"}}}
+{"name": "ops_gi_aget", "request": {"cmd": "grep_insns", "apk": "${FIX2}", "args": {"package": "Lfix/Ops", "class_filter": "Ops", "pattern": "aget"}}}
+{"name": "ops_gi_const_string", "request": {"cmd": "grep_insns", "apk": "${FIX2}", "args": {"package": "Lfix/Ops", "class_filter": "Ops", "pattern": "const-string"}}}
+{"name": "ops_gi_switch_payloads", "request": {"cmd": "grep_insns", "apk": "${FIX2}", "args": {"package": "Lfix/Ops", "class_filter": "Ops", "pattern": "switch-payload"}}}
+{"name": "ops_gi_color_sput", "request": {"cmd": "grep_insns", "apk": "${FIX2}", "args": {"package": "Lfix/Color", "class_filter": "Color", "pattern": "sput-object"}}}
+{"name": "ops_gi_method_name", "request": {"cmd": "grep_insns", "apk": "${FIX2}", "args": {"package": "Lfix/Ops", "class_filter": "Ops", "method_name": "bad", "pattern": "throw"}}}
+{"name": "ops_gi_ordinal_invoke", "request": {"cmd": "grep_insns", "apk": "${FIX2}", "args": {"package": "Lfix/Ops", "class_filter": "Ops", "pattern": "ordinal", "limit": 4}}}

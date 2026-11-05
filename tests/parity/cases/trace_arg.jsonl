@@ -73,3 +73,10 @@
 {"name": "trace_err_class_blank", "request": {"cmd": "trace_arg", "apk": "${YT}", "args": {"class": "", "method": "x", "at_index": 0, "register": 0}}}
 {"name": "trace_err_apk_not_found", "request": {"cmd": "trace_arg", "apk": "/nonexistent/none.apk", "args": {"class": "Landroidx/activity/result/IntentSenderRequest;", "method": "<init>", "at_index": 0, "register": 0}}}
 {"name": "trace_err_split_bundle_no_dex", "request": {"cmd": "trace_arg", "apk": "${YTMSPLIT}", "args": {"class": "Landroidx/activity/result/IntentSenderRequest;", "method": "<init>", "at_index": 0, "register": 0}}}
+{"name": "ops_trace_helper_arg0", "request": {"cmd": "trace_arg", "apk": "${FIX2}", "args": {"class": "Lfix/Ops;", "method": "caller()I", "at_index": 3, "register": 0}}}
+{"name": "ops_trace_helper_arg1", "request": {"cmd": "trace_arg", "apk": "${FIX2}", "args": {"class": "Lfix/Ops;", "method": "caller()I", "at_index": 3, "register": 1}}}
+{"name": "ops_trace_ordinal_receiver", "request": {"cmd": "trace_arg", "apk": "${FIX2}", "args": {"class": "Lfix/Ops;", "method": "packed(Lfix/Color;)I", "at_index": 1, "register": 2}}}
+{"name": "ops_trace_switch_register", "request": {"cmd": "trace_arg", "apk": "${FIX2}", "args": {"class": "Lfix/Ops;", "method": "packed(Lfix/Color;)I", "at_index": 4, "register": 0}}}
+{"name": "ops_trace_sparse_register", "request": {"cmd": "trace_arg", "apk": "${FIX2}", "args": {"class": "Lfix/Ops;", "method": "sparse(Lfix/Color;)Ljava/lang/String;", "at_index": 4, "register": 0}}}
+{"name": "ops_trace_switchmap_array", "request": {"cmd": "trace_arg", "apk": "${FIX2}", "args": {"class": "Lfix/Ops$1;", "method": "<clinit>", "at_index": 12, "register": 0}}}
+{"name": "ops_trace_color_ctor_name", "request": {"cmd": "trace_arg", "apk": "${FIX2}", "args": {"class": "Lfix/Color;", "method": "<clinit>", "at_index": 3, "register": 1}}}
