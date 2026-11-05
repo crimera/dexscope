@@ -1,0 +1,79 @@
+{"name": "color_0_default", "request": {"cmd": "search_color", "apk": "${YT}", "args": {"color": "#FF0000"}}}
+{"name": "color_0_limit3", "request": {"cmd": "search_color", "apk": "${YT}", "args": {"color": "#FF0000", "limit": 3}}}
+{"name": "color_1_default", "request": {"cmd": "search_color", "apk": "${YT}", "args": {"color": "#ffffff"}}}
+{"name": "color_1_limit3", "request": {"cmd": "search_color", "apk": "${YT}", "args": {"color": "#ffffff", "limit": 3}}}
+{"name": "color_2_default", "request": {"cmd": "search_color", "apk": "${YT}", "args": {"color": "#000000"}}}
+{"name": "color_2_limit3", "request": {"cmd": "search_color", "apk": "${YT}", "args": {"color": "#000000", "limit": 3}}}
+{"name": "color_3_default", "request": {"cmd": "search_color", "apk": "${YT}", "args": {"color": "#ff212121"}}}
+{"name": "color_3_limit3", "request": {"cmd": "search_color", "apk": "${YT}", "args": {"color": "#ff212121", "limit": 3}}}
+{"name": "color_4_default", "request": {"cmd": "search_color", "apk": "${YT}", "args": {"color": "#80000000"}}}
+{"name": "color_4_limit3", "request": {"cmd": "search_color", "apk": "${YT}", "args": {"color": "#80000000", "limit": 3}}}
+{"name": "color_5_default", "request": {"cmd": "search_color", "apk": "${YT}", "args": {"color": "#cc000000"}}}
+{"name": "color_5_limit3", "request": {"cmd": "search_color", "apk": "${YT}", "args": {"color": "#cc000000", "limit": 3}}}
+{"name": "color_6_default", "request": {"cmd": "search_color", "apk": "${YT}", "args": {"color": "0xff0f0f0f"}}}
+{"name": "color_6_limit3", "request": {"cmd": "search_color", "apk": "${YT}", "args": {"color": "0xff0f0f0f", "limit": 3}}}
+{"name": "color_7_default", "request": {"cmd": "search_color", "apk": "${YT}", "args": {"color": "#fff1f1f1"}}}
+{"name": "color_7_limit3", "request": {"cmd": "search_color", "apk": "${YT}", "args": {"color": "#fff1f1f1", "limit": 3}}}
+{"name": "color_8_default", "request": {"cmd": "search_color", "apk": "${YT}", "args": {"color": "#ff282828"}}}
+{"name": "color_8_limit3", "request": {"cmd": "search_color", "apk": "${YT}", "args": {"color": "#ff282828", "limit": 3}}}
+{"name": "color_9_default", "request": {"cmd": "search_color", "apk": "${YT}", "args": {"color": "#00000000"}}}
+{"name": "color_9_limit3", "request": {"cmd": "search_color", "apk": "${YT}", "args": {"color": "#00000000", "limit": 3}}}
+{"name": "color_10_default", "request": {"cmd": "search_color", "apk": "${YT}", "args": {"color": "#ffcc0000"}}}
+{"name": "color_10_limit3", "request": {"cmd": "search_color", "apk": "${YT}", "args": {"color": "#ffcc0000", "limit": 3}}}
+{"name": "color_11_default", "request": {"cmd": "search_color", "apk": "${YT}", "args": {"color": "#ff065fd4"}}}
+{"name": "color_11_limit3", "request": {"cmd": "search_color", "apk": "${YT}", "args": {"color": "#ff065fd4", "limit": 3}}}
+{"name": "color_12_default", "request": {"cmd": "search_color", "apk": "${YT}", "args": {"color": "#FF065FD4"}}}
+{"name": "color_12_limit3", "request": {"cmd": "search_color", "apk": "${YT}", "args": {"color": "#FF065FD4", "limit": 3}}}
+{"name": "color_13_default", "request": {"cmd": "search_color", "apk": "${YT}", "args": {"color": "0XFF0F0F0F"}}}
+{"name": "color_13_limit3", "request": {"cmd": "search_color", "apk": "${YT}", "args": {"color": "0XFF0F0F0F", "limit": 3}}}
+{"name": "color_14_default", "request": {"cmd": "search_color", "apk": "${YT}", "args": {"color": "  #ffffff  "}}}
+{"name": "color_14_limit3", "request": {"cmd": "search_color", "apk": "${YT}", "args": {"color": "  #ffffff  ", "limit": 3}}}
+{"name": "color_15_default", "request": {"cmd": "search_color", "apk": "${YT}", "args": {"color": "#ff3ea6ff"}}}
+{"name": "color_15_limit3", "request": {"cmd": "search_color", "apk": "${YT}", "args": {"color": "#ff3ea6ff", "limit": 3}}}
+{"name": "color_16_default", "request": {"cmd": "search_color", "apk": "${YT}", "args": {"color": "#ff030303"}}}
+{"name": "color_16_limit3", "request": {"cmd": "search_color", "apk": "${YT}", "args": {"color": "#ff030303", "limit": 3}}}
+{"name": "color_17_default", "request": {"cmd": "search_color", "apk": "${YT}", "args": {"color": "#fff9f9f9"}}}
+{"name": "color_17_limit3", "request": {"cmd": "search_color", "apk": "${YT}", "args": {"color": "#fff9f9f9", "limit": 3}}}
+{"name": "color_18_default", "request": {"cmd": "search_color", "apk": "${YT}", "args": {"color": "#ffaaaaaa"}}}
+{"name": "color_18_limit3", "request": {"cmd": "search_color", "apk": "${YT}", "args": {"color": "#ffaaaaaa", "limit": 3}}}
+{"name": "color_19_default", "request": {"cmd": "search_color", "apk": "${YT}", "args": {"color": "#ff8ab4f8"}}}
+{"name": "color_19_limit3", "request": {"cmd": "search_color", "apk": "${YT}", "args": {"color": "#ff8ab4f8", "limit": 3}}}
+{"name": "color_limit_1", "request": {"cmd": "search_color", "apk": "${YT}", "args": {"color": "#ffffff", "limit": 1}}}
+{"name": "color_limit_500", "request": {"cmd": "search_color", "apk": "${YT}", "args": {"color": "#000000", "limit": 500}}}
+{"name": "color_limit_0", "request": {"cmd": "search_color", "apk": "${YT}", "args": {"color": "#ffffff", "limit": 0}}}
+{"name": "color_limit_501", "request": {"cmd": "search_color", "apk": "${YT}", "args": {"color": "#ffffff", "limit": 501}}}
+{"name": "color_limit_negative", "request": {"cmd": "search_color", "apk": "${YT}", "args": {"color": "#ffffff", "limit": -1}}}
+{"name": "color_limit_string", "request": {"cmd": "search_color", "apk": "${YT}", "args": {"color": "#ffffff", "limit": "3"}}}
+{"name": "color_no_match", "request": {"cmd": "search_color", "apk": "${YT}", "args": {"color": "#123457"}}}
+{"name": "color_no_match_alpha", "request": {"cmd": "search_color", "apk": "${YT}", "args": {"color": "#12345678"}}}
+{"name": "color_invalid_short", "request": {"cmd": "search_color", "apk": "${YT}", "args": {"color": "#fff"}}}
+{"name": "color_invalid_word", "request": {"cmd": "search_color", "apk": "${YT}", "args": {"color": "red"}}}
+{"name": "color_invalid_hex_chars", "request": {"cmd": "search_color", "apk": "${YT}", "args": {"color": "#gggggg"}}}
+{"name": "color_invalid_7digits", "request": {"cmd": "search_color", "apk": "${YT}", "args": {"color": "#fffffff"}}}
+{"name": "color_invalid_0x6", "request": {"cmd": "search_color", "apk": "${YT}", "args": {"color": "0xffffff"}}}
+{"name": "color_missing", "request": {"cmd": "search_color", "apk": "${YT}", "args": {}}}
+{"name": "color_blank", "request": {"cmd": "search_color", "apk": "${YT}", "args": {"color": "  "}}}
+{"name": "color_not_string", "request": {"cmd": "search_color", "apk": "${YT}", "args": {"color": 5}}}
+{"name": "color_invalid_before_limit", "request": {"cmd": "search_color", "apk": "${YT}", "args": {"color": "bad", "limit": 0}}}
+{"name": "color_apk_not_found", "request": {"cmd": "search_color", "apk": "/no/such.apk", "args": {"color": "#ffffff"}}}
+{"name": "color_split_no_dex", "request": {"cmd": "search_color", "apk": "${YTMSPLIT}", "args": {"color": "#ffffff"}}}
+{"name": "color_alias_color", "request": {"cmd": "color", "apk": "${YT}", "args": {"color": "#ff212121", "limit": 2}}}
+{"name": "color_alias_search-color", "request": {"cmd": "search-color", "apk": "${YT}", "args": {"color": "#ff212121", "limit": 2}}}
+{"name": "color_apks_two", "request": {"cmd": "search_color", "args": {"apks": ["${YT}", "${YTM}"], "color": "#ff212121", "limit": 2}}}
+{"name": "color_apks_table", "request": {"cmd": "search_color", "args": {"apks": ["${YT}", "${YTM}"], "color": "#ff212121", "limit": 2, "table": true}}}
+{"name": "ytm_color_0", "request": {"cmd": "search_color", "apk": "${YTM}", "args": {"color": "#ffffff", "limit": 5}}}
+{"name": "ytm_color_0_full", "request": {"cmd": "search_color", "apk": "${YTM}", "args": {"color": "#ffffff", "limit": 100}}}
+{"name": "ytm_color_1", "request": {"cmd": "search_color", "apk": "${YTM}", "args": {"color": "#000000", "limit": 5}}}
+{"name": "ytm_color_1_full", "request": {"cmd": "search_color", "apk": "${YTM}", "args": {"color": "#000000", "limit": 100}}}
+{"name": "ytm_color_2", "request": {"cmd": "search_color", "apk": "${YTM}", "args": {"color": "#ff212121", "limit": 5}}}
+{"name": "ytm_color_2_full", "request": {"cmd": "search_color", "apk": "${YTM}", "args": {"color": "#ff212121", "limit": 100}}}
+{"name": "ytm_color_3", "request": {"cmd": "search_color", "apk": "${YTM}", "args": {"color": "#ff0f0f0f", "limit": 5}}}
+{"name": "ytm_color_3_full", "request": {"cmd": "search_color", "apk": "${YTM}", "args": {"color": "#ff0f0f0f", "limit": 100}}}
+{"name": "ytm_color_4", "request": {"cmd": "search_color", "apk": "${YTM}", "args": {"color": "#00000000", "limit": 5}}}
+{"name": "ytm_color_4_full", "request": {"cmd": "search_color", "apk": "${YTM}", "args": {"color": "#00000000", "limit": 100}}}
+{"name": "ytm_color_5", "request": {"cmd": "search_color", "apk": "${YTM}", "args": {"color": "#ff606060", "limit": 5}}}
+{"name": "ytm_color_5_full", "request": {"cmd": "search_color", "apk": "${YTM}", "args": {"color": "#ff606060", "limit": 100}}}
+{"name": "ytm_color_6", "request": {"cmd": "search_color", "apk": "${YTM}", "args": {"color": "#ff3ea6ff", "limit": 5}}}
+{"name": "ytm_color_6_full", "request": {"cmd": "search_color", "apk": "${YTM}", "args": {"color": "#ff3ea6ff", "limit": 100}}}
+{"name": "ytm_color_7", "request": {"cmd": "search_color", "apk": "${YTM}", "args": {"color": "#ffe91e63", "limit": 5}}}
+{"name": "ytm_color_7_full", "request": {"cmd": "search_color", "apk": "${YTM}", "args": {"color": "#ffe91e63", "limit": 100}}}

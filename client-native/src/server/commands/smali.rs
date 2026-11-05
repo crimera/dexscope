@@ -12,7 +12,7 @@
 //! Unicode space separators in instruction operands) and anything reseam refuses are answered by
 //! the JVM daemon through `Failure::forward_to_jvm`, so they keep baksmali's exact behaviour.
 
-mod javafmt;
+pub mod javafmt;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -30,7 +30,7 @@ use crate::server::wire::{Args, CommandResult, DispatchResult, Failure, MAX_BATC
 type R<T> = Result<T, Failure>;
 
 fn forward() -> Failure {
-    Failure::forward_to_jvm()
+    super::arsc::forward()
 }
 
 /// `dispatchSmali`.

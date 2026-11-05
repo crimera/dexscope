@@ -2,12 +2,15 @@ use super::{Ctx, wire::{Args, CommandResult}};
 
 pub mod anchor_index;
 pub mod anchors;
+pub mod arsc;
 pub mod check_stability;
 pub mod dry_run;
 pub mod find_references;
 pub mod inspect_class;
 pub mod manifest;
 pub mod opcodes;
+pub mod resolve_resource;
+pub mod search_color;
 pub mod search_classes;
 pub mod smali;
 
@@ -21,7 +24,9 @@ pub fn lookup(command: &str) -> Option<Op> {
         "inspect_class" => Some(inspect_class::inspect_class),
         "manifest" => Some(manifest::manifest),
         "search_anchors" => Some(anchors::search_anchors),
+        "resolve_resource" => Some(resolve_resource::resolve_resource),
         "search_classes" => Some(search_classes::search_classes),
+        "search_color" => Some(search_color::search_color),
         _ => None,
     }
 }
