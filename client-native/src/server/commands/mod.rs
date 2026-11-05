@@ -18,6 +18,7 @@ pub mod inspect_class;
 pub mod inspect_method;
 pub mod manifest;
 pub mod opcodes;
+pub mod regex_compat;
 pub mod search_classes;
 pub mod stack;
 pub mod trace_arg;

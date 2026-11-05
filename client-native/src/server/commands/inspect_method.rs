@@ -8,7 +8,7 @@
 //! compact output ignores them). `enum_cases` on a method that contains a switch is answered by the JVM
 //! through `Failure::forward_to_jvm`, because it needs the whole-APK enum resolver.
 
-use regex::RegexBuilder;
+use super::regex_compat::CompatRegex;
 use serde_json::{Map, Value, json};
 
 use super::disasm::{
@@ -133,7 +133,7 @@ pub fn inspect_method(ctx: &Ctx, args: &Args) -> CommandResult {
 pub(crate) fn inspect_decoded(
     request: &Request,
     disassembly: &Disassembly<'_>,
-    matcher: Option<&regex::Regex>,
+    matcher: Option<&CompatRegex>,
     method_flags: u32,
 ) -> CommandResult {
     let count = disassembly.len();
@@ -259,7 +259,7 @@ pub(crate) fn inspect_decoded(
 }
 
 /// `InspectMethod.validateRequest`; returns the compiled `pattern`.
-pub(crate) fn validate(request: &Request) -> Result<Option<regex::Regex>, Failure> {
+pub(crate) fn validate(request: &Request) -> Result<Option<CompatRegex>, Failure> {
     if !is_valid_class_descriptor(&request.class_descriptor) {
         return Err(invalid(
             "INVALID_ARGUMENT",
@@ -312,17 +312,21 @@ pub(crate) fn validate(request: &Request) -> Result<Option<regex::Regex>, Failur
     request.pattern.as_deref().map(compile_pattern).transpose()
 }
 
-/// Compiles `pattern` case-insensitively with the Rust `regex` crate. A pattern it rejects may still be
-/// valid Java (lookaround, back-references) or fail with Java's own `PatternSyntaxException` text, so
-/// the JVM daemon answers it.
-pub(crate) fn compile_pattern(pattern: &str) -> Result<regex::Regex, Failure> {
-    RegexBuilder::new(pattern).case_insensitive(true).build().map_err(|_| Failure::forward_to_jvm())
+/// Compiles `pattern` case-insensitively, falling back to `fancy_regex` for Java-only syntax.
+pub(crate) fn compile_pattern(pattern: &str) -> Result<CompatRegex, Failure> {
+    CompatRegex::new(pattern, true).map_err(|message| {
+        Failure::new(
+            "INVALID_ARGUMENT",
+            message,
+            "Correct the regular expression or use a plain substring pattern.",
+        )
+    })
 }
 
 /// `InspectMethod.findPatternSlices`: the merged windows of `context_lines` around every matching instruction.
 fn find_pattern_slices(
     disassembly: &Disassembly<'_>,
-    pattern: &regex::Regex,
+    pattern: &CompatRegex,
     context_lines: i32,
 ) -> Result<Vec<Slice>, Failure> {
     let count = disassembly.len();

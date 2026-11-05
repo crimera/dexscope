@@ -3,11 +3,12 @@
 //! Ports `InspectClass.inspect` (the in-memory path) and `compactInspectClass` from
 //! `DaemonServer.kt`. Member lists come from the class skeleton, so a method body is
 //! only read when its method is on the requested page. Output the Rust side cannot
-//! reproduce byte for byte is answered by the JVM daemon through `Failure::forward_to_jvm`.
+//! reproduce byte for byte is reported as a failure.
 
-use regex::Regex;
+use super::regex_compat::CompatRegex as Regex;
 use reseam_dex::{
-    AccessFlags, DexError, DexFile, EncodedField, EncodedValue, FieldIdx, MethodHeader, MethodIdx, MethodSummary,
+    AccessFlags, DexError, DexFile, EncodedField, EncodedValue, FieldIdx, MethodHandleMember, MethodHandleType, MethodHeader, MethodIdx,
+    MethodSummary,
     summarize_resident,
 };
 use serde_json::{Map, Value, json};
@@ -132,11 +133,12 @@ fn validate(request: &Request) -> Result<(), Failure> {
     Ok(())
 }
 
-/// Compiles `member_filter` with the Rust `regex` crate. A pattern it rejects may still be valid
-/// Java (lookaround, back-references) or fail with a different message than Java's
-/// `PatternSyntaxException`, so the JVM daemon answers it.
 fn compile_member_filter(filter: &str) -> Result<Regex, Failure> {
-    Regex::new(filter).map_err(|_| Failure::forward_to_jvm())
+    Regex::compile_or_invalid(
+        filter,
+        false,
+        "Correct the regular expression or use a plain member name substring.",
+    )
 }
 
 fn is_selected(matcher: Option<&Regex>, name: &str) -> bool {
@@ -554,11 +556,120 @@ fn compact_value(dex: &DexFile, value: &EncodedValue) -> Result<Option<String>, 
         EncodedValue::Char(value) => format!("'{}'", escape_smali(&char_text(*value))),
         EncodedValue::String(index) => format!("\"{}\"", escape_smali(&bounded(&dex.strings().get(*index)))),
         EncodedValue::Type(index) => bounded(&dex.type_descriptor(*index)),
-        // Enum, array, annotation, member-reference, and method-handle values are rendered by
-        // dexlib2's DexFormatter, which is not ported; the JVM daemon answers those fields.
-        _ => return Err(Failure::forward_to_jvm()),
+        // Enum, array, annotation, member-reference, and method-handle values use dexlib2's
+        // `DexFormatter.getEncodedValue`, which Kotlin reaches through `toString()`.
+        other => {
+            let mut out = String::new();
+            format_encoded_value(dex, other, &mut out).map_err(|error| {
+                Failure::new(
+                    "DEX_PARSE_FAILED",
+                    format!("Could not read an encoded value: {}", safe_message(&error.to_string())),
+                    "Replace or re-obtain the APK, then retry inspection.",
+                )
+            })?;
+            bounded(&out)
+        }
     };
     Ok(Some(text))
+}
+
+fn field_descriptor(dex: &DexFile, field: FieldIdx) -> String {
+    let id = dex.field_id(field);
+    format!("{}->{}:{}", dex.type_descriptor(id.class), dex.strings().get(id.name), dex.type_descriptor(id.type_))
+}
+
+fn method_descriptor(dex: &DexFile, method: MethodIdx) -> String {
+    let id = dex.method_id(method);
+    format!(
+        "{}->{}{}",
+        dex.type_descriptor(id.class),
+        dex.strings().get(id.name),
+        dex.proto_descriptor(&dex.proto(id.proto))
+    )
+}
+
+/// `DexFormattedWriter.writeQuotedString`: printable ASCII is kept (`'`, `"`, and `\` escaped), and
+/// anything else becomes `\n`, `\r`, `\t`, or `\uXXXX` per UTF-16 unit.
+fn write_quoted_string(value: &str, out: &mut String) {
+    out.push('"');
+    for unit in value.encode_utf16() {
+        match unit {
+            0x20..=0x7e => {
+                if matches!(unit as u8, b'\'' | b'"' | b'\\') {
+                    out.push('\\');
+                }
+                out.push(unit as u8 as char);
+            }
+            0x0a => out.push_str("\\n"),
+            0x0d => out.push_str("\\r"),
+            0x09 => out.push_str("\\t"),
+            _ => out.push_str(&format!("\\u{unit:04x}")),
+        }
+    }
+    out.push('"');
+}
+
+/// `DexFormattedWriter.writeEncodedValue`. Integers are hex of their unsigned two's complement form.
+fn format_encoded_value(dex: &DexFile, value: &EncodedValue, out: &mut String) -> reseam_dex::Result<()> {
+    use std::fmt::Write;
+    match value {
+        EncodedValue::Boolean(value) => out.push_str(&value.to_string()),
+        EncodedValue::Byte(value) => write!(out, "0x{:x}", *value as u8).unwrap(),
+        EncodedValue::Char(value) => write!(out, "0x{value:x}").unwrap(),
+        EncodedValue::Short(value) => write!(out, "0x{:x}", *value as u16).unwrap(),
+        EncodedValue::Int(value) => write!(out, "0x{:x}", *value as u32).unwrap(),
+        EncodedValue::Long(value) => write!(out, "0x{:x}", *value as u64).unwrap(),
+        EncodedValue::Float(value) => out.push_str(&float_text(*value)),
+        EncodedValue::Double(value) => out.push_str(&double_text(*value)),
+        EncodedValue::Annotation(annotation) => {
+            out.push_str("Annotation[");
+            out.push_str(&dex.type_descriptor(annotation.type_));
+            for element in &annotation.elements {
+                out.push_str(", ");
+                out.push_str(&dex.strings().get(element.name));
+                out.push('=');
+                format_encoded_value(dex, &element.value, out)?;
+            }
+            out.push(']');
+        }
+        EncodedValue::Array(values) => {
+            out.push_str("Array[");
+            for (index, element) in values.iter().enumerate() {
+                if index > 0 {
+                    out.push_str(", ");
+                }
+                format_encoded_value(dex, element, out)?;
+            }
+            out.push(']');
+        }
+        EncodedValue::String(index) => write_quoted_string(&dex.strings().get(*index), out),
+        EncodedValue::Field(field) | EncodedValue::Enum(field) => out.push_str(&field_descriptor(dex, *field)),
+        EncodedValue::Method(method) => out.push_str(&method_descriptor(dex, *method)),
+        EncodedValue::Type(index) => out.push_str(&dex.type_descriptor(*index)),
+        EncodedValue::MethodType(proto) => out.push_str(&dex.proto_descriptor(&dex.proto(*proto))),
+        EncodedValue::MethodHandle(handle) => {
+            let handle = dex.method_handle(*handle)?;
+            out.push_str(match handle.handle_type {
+                MethodHandleType::StaticPut => "static-put",
+                MethodHandleType::StaticGet => "static-get",
+                MethodHandleType::InstancePut => "instance-put",
+                MethodHandleType::InstanceGet => "instance-get",
+                MethodHandleType::InvokeStatic => "invoke-static",
+                MethodHandleType::InvokeInstance => "invoke-instance",
+                MethodHandleType::InvokeConstructor => "invoke-constructor",
+                MethodHandleType::InvokeDirect => "invoke-direct",
+                MethodHandleType::InvokeInterface => "invoke-interface",
+            });
+            out.push('@');
+            match handle.member {
+                MethodHandleMember::Field(field) => out.push_str(&field_descriptor(dex, field)),
+                MethodHandleMember::Method(method) => out.push_str(&method_descriptor(dex, method)),
+            }
+        }
+        EncodedValue::Null => out.push_str("null"),
+        _ => {}
+    }
+    Ok(())
 }
 
 /// A `char` is a UTF-16 unit. A lone surrogate has no Rust `char`, and Kotlin's UTF-8 writer

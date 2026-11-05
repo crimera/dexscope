@@ -15,6 +15,7 @@ reseam-dex = { git = "https://github.com/Reseam/reseam", rev = "9c7eeb31e1e0646e
 reseam-apk = { git = "https://github.com/Reseam/reseam", rev = "9c7eeb31e1e0646e57abd60881c6b3d976357106" }
 zip = { version = "8", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 regex = "1"
+fancy-regex = "0.14"
 libc = "0.2"
 
 [profile.release]
