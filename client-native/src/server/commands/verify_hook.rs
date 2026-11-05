@@ -176,3 +176,17 @@ fn java_syntax_message(pattern: &str) -> Option<String> {
     }
     Some(message)
 }
+
+#[cfg(test)]
+mod java_message_tests {
+    use super::java_syntax_message;
+
+    #[test]
+    fn mirrors_java_pattern_syntax_exception_text() {
+        assert_eq!(java_syntax_message("(").as_deref(), Some("Unclosed group near index 1\n("));
+        assert_eq!(java_syntax_message("[ab").as_deref(), Some("Unclosed character class near index 2\n[ab\n  ^"));
+        assert_eq!(java_syntax_message("a)").as_deref(), Some("Unmatched closing ')' near index 0\na)\n^"));
+        assert_eq!(java_syntax_message("*a").as_deref(), Some("Dangling meta character '*' near index 0\n*a\n^"));
+        assert_eq!(java_syntax_message("a(b)"), None);
+    }
+}
