@@ -19,10 +19,6 @@ pub const NOT_YET_NATIVE: &[&str] = &[
     "smali",
     "resolve_resource",
     "search_color",
-    "verify_method",
-    "verify_class",
-    "verify_diff",
-    "test_patch",
     "introspect_data_class",
 ];
 
