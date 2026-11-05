@@ -82,7 +82,7 @@ struct Span {
 }
 
 /// Whether reseam's reading of an instruction matches the API-20 table's.
-fn framed_alike(op: Option<u16>) -> bool {
+pub(crate) fn framed_alike(op: Option<u16>) -> bool {
     op.is_some_and(|op| !(0xe3..0xfa).contains(&op) && opcodes::dexlib2_opcode_info(op).is_some())
 }
 

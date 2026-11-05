@@ -34,6 +34,8 @@ use crate::server::wire::{Args, Failure};
 const MAX_REFERENCE_VALUE_LENGTH: usize = 4096;
 /// Payload elements shown before `... (N more)` (`MAX_PAYLOAD_ELEMENTS`).
 const MAX_PAYLOAD_ELEMENTS: usize = 32;
+/// Enum case names annotated per switch (`MAX_ENUM_CASE_ANNOTATIONS`).
+const MAX_ENUM_CASE_ANNOTATIONS: usize = 512;
 
 const ACCESS_STATIC: u32 = 0x8;
 const ACCESS_NATIVE: u32 = 0x100;
@@ -637,6 +639,15 @@ fn small_index(reader: &Reader<'_, '_>, value: u32) -> Result<u32, Failure> {
     }
 }
 
+/// Decodes a method's instruction stream without the register-range checks of `inspect`, the way a
+/// raw `implementation.instructions.toList()` reads it. Used where dexlib2's instructions are only read.
+pub(crate) fn decode_lenient<'a>(dex: &'a DexFile, class: &str, entry: &MethodEntry) -> Result<Vec<Insn<'a>>, Failure> {
+    let signature = entry.signature(dex);
+    let buf = dex.raw_buffer().ok_or_else(|| internal_error("the DEX has no backing buffer"))?;
+    let subject = Subject { class, signature: &signature };
+    collect_instructions(buf, entry.code_off, u32::MAX, &subject)
+}
+
 /// `InspectMethod.collectInstructions`, including `verifiedCodeUnits` and `registerOperands`.
 fn collect_instructions<'a>(
     buf: &'a [u8],
@@ -1051,6 +1062,8 @@ pub(crate) struct Disassembly<'a> {
     labels: Labels,
     full_payload: bool,
     first_parameter_register: u32,
+    /// Enum constant names per switch payload offset, as `(case value, name)` (`--enum-cases`).
+    enum_names: HashMap<u32, Vec<(i32, String)>>,
 }
 
 impl<'a> Disassembly<'a> {
@@ -1072,7 +1085,42 @@ impl<'a> Disassembly<'a> {
         let insns = collect_instructions(buf, entry.code_off, register_count, &subject)?;
         let labels = build_labels(&insns, &subject)?;
         let first_parameter_register = layout.register_count - layout.parameter_register_count;
-        Ok(Self { dex, class: class.to_string(), signature, layout, insns, labels, full_payload, first_parameter_register })
+        Ok(Self {
+            dex,
+            class: class.to_string(),
+            signature,
+            layout,
+            insns,
+            labels,
+            full_payload,
+            first_parameter_register,
+            enum_names: HashMap::new(),
+        })
+    }
+
+    /// Every decoded instruction.
+    pub(crate) fn insns(&self) -> &[Insn<'a>] {
+        &self.insns
+    }
+
+    /// `(payload offset, switch offset)` of each switch whose payload resolved to one switch instruction.
+    pub(crate) fn switch_sources(&self) -> Vec<(u32, u32)> {
+        let mut sources: Vec<(u32, u32)> =
+            self.labels.switch_base_by_payload.iter().map(|(payload, switch)| (*payload, *switch)).collect();
+        sources.sort_unstable();
+        sources
+    }
+
+    /// `InspectMethod.inspectionFailure` for this method.
+    pub(crate) fn inspection_failure(&self, offset: u32, detail: &str) -> Failure {
+        self.failure(offset, detail)
+    }
+
+    /// Records the enum constant names of a switch payload's cases; an empty list is ignored.
+    pub(crate) fn set_enum_names(&mut self, payload_offset: u32, names: Vec<(i32, String)>) {
+        if !names.is_empty() {
+            self.enum_names.insert(payload_offset, names);
+        }
     }
 
     pub(crate) fn layout(&self) -> &RegisterLayout {
@@ -1291,7 +1339,9 @@ impl<'a> Disassembly<'a> {
                     ("Sparse-switch", "sparse-switch-payload")
                 };
                 let total = payload.element_count();
-                let shown = if self.full_payload { total } else { total.min(MAX_PAYLOAD_ELEMENTS) };
+                let names = self.enum_names.get(&insn.offset);
+                let selected = self.selected_elements(payload, names);
+                let shown = selected.len();
                 let Some(&switch_base) = self.labels.switch_base_by_payload.get(&insn.offset) else {
                     return Err(self.failure(
                         insn.offset,
@@ -1299,7 +1349,7 @@ impl<'a> Disassembly<'a> {
                     ));
                 };
                 let mut rendered = Vec::with_capacity(shown);
-                for i in 0..shown {
+                for i in selected {
                     let (key, relative) = payload.switch_element(i);
                     let target = checked_target(
                         &Subject { class: &self.class, signature: &self.signature },
@@ -1310,10 +1360,14 @@ impl<'a> Disassembly<'a> {
                     let label = self.labels.label(target as u32).ok_or_else(|| {
                         self.failure(insn.offset, &format!("{kind} target {target} has no assigned label."))
                     })?;
+                    let enum_name = names
+                        .and_then(|names| names.iter().find(|(case, _)| *case == key))
+                        .map(|(_, name)| format!(" ({name})"))
+                        .unwrap_or_default();
                     if matches!(payload, Payload::Packed { .. }) {
-                        rendered.push(format!("{key} -> {label}"));
+                        rendered.push(format!("{key}{enum_name} -> {label}"));
                     } else {
-                        rendered.push(format!("0x{:x} -> {label}", key as u32));
+                        rendered.push(format!("0x{:x}{enum_name} -> {label}", key as u32));
                     }
                 }
                 let suffix = if !self.full_payload && total > shown {
@@ -1324,6 +1378,20 @@ impl<'a> Disassembly<'a> {
                 Ok(format!("{name} {{ {}{suffix} }}", rendered.join(", ")))
             }
         }
+    }
+
+    /// `selectSwitchElements`: the element indexes shown. Every element with `full_payload`; otherwise the
+    /// first 32, plus the cases an enum name is known for (up to 512 of them).
+    fn selected_elements(&self, payload: Payload<'a>, names: Option<&Vec<(i32, String)>>) -> Vec<usize> {
+        let total = payload.element_count();
+        if self.full_payload {
+            return (0..total).collect();
+        }
+        let Some(names) = names else { return (0..total.min(MAX_PAYLOAD_ELEMENTS)).collect() };
+        let mut keys: std::collections::HashSet<i32> =
+            (0..total.min(MAX_PAYLOAD_ELEMENTS)).map(|i| payload.switch_element(i).0).collect();
+        keys.extend(names.iter().take(MAX_ENUM_CASE_ANNOTATIONS).map(|(case, _)| *case));
+        (0..total).filter(|i| keys.contains(&payload.switch_element(*i).0)).collect()
     }
 
     /// `InspectMethod.renderInstruction`: the structured operand map of one instruction (the

@@ -5,8 +5,8 @@
 //! selection (sequential pages, a window around an offset, regex hits with context).
 //!
 //! The JSON result always carries `instruction_details` (the JVM adds them only for the JSON format; the
-//! compact output ignores them). `enum_cases` on a method that contains a switch is answered by the JVM
-//! through `Failure::forward_to_jvm`, because it needs the whole-APK enum resolver.
+//! compact output ignores them). `enum_cases` annotates switch cases with enum constant names through
+//! [`super::enum_cases`], the port of `EnumCaseResolver`.
 
 use super::regex_compat::CompatRegex;
 use serde_json::{Map, Value, json};
@@ -122,11 +122,38 @@ pub fn inspect_method(ctx: &Ctx, args: &Args) -> CommandResult {
             "Choose a concrete, non-native method with a DEX code item.",
         ));
     }
-    let disassembly = Disassembly::new(dex, &request.class_descriptor, &entry, request.all)?;
+    let mut disassembly = Disassembly::new(dex, &request.class_descriptor, &entry, request.all)?;
     if request.enum_cases && disassembly.has_switch() {
-        return Err(Failure::forward_to_jvm());
+        annotate_enum_cases(&loaded, dex, &entry, &request.class_descriptor, &mut disassembly)?;
     }
     inspect_decoded(&request, &disassembly, matcher.as_ref(), entry.flags)
+}
+
+/// `buildBranchLabels`' enum annotation: the enum constant name of each switch case, resolved across the
+/// whole APK.
+fn annotate_enum_cases<'a>(
+    loaded: &crate::server::apk::LoadedApk,
+    dex: &reseam_dex::DexFile,
+    entry: &super::disasm::MethodEntry,
+    class: &str,
+    disassembly: &mut Disassembly<'a>,
+) -> Result<(), Failure> {
+    let mut resolver = super::enum_cases::Resolver::new(loaded);
+    for (payload_offset, switch_offset) in disassembly.switch_sources() {
+        let Some(switch_index) = disassembly.insns().iter().position(|insn| insn.offset == switch_offset) else {
+            continue;
+        };
+        let names = resolver
+            .names_for_switch(dex, entry, class, disassembly.insns(), switch_index)
+            .map_err(|failure| {
+                disassembly.inspection_failure(
+                    switch_offset,
+                    &format!("Could not resolve enum switch cases: {}", failure.message),
+                )
+            })?;
+        disassembly.set_enum_names(payload_offset, names);
+    }
+    Ok(())
 }
 
 /// Runs the selection and rendering half of `InspectMethod.inspect` on a decoded method.

@@ -94,6 +94,7 @@ fn invalid(message: &str) -> Failure {
     )
 }
 
+#[derive(Clone)]
 pub(super) struct EnumConstant {
     pub ordinal: i32,
     pub name: String,
@@ -131,7 +132,7 @@ fn class_fields(dex: &DexFile, class: ClassRef) -> Result<Vec<EncodedField>, Fai
 }
 
 /// `EnumConstantIndex.constants(classDef)` for a class that directly extends `java.lang.Enum`.
-fn constants(dex: &DexFile, class: ClassRef, descriptor: &str) -> Result<Vec<EnumConstant>, Failure> {
+pub(super) fn constants(dex: &DexFile, class: ClassRef, descriptor: &str) -> Result<Vec<EnumConstant>, Failure> {
     let static_enum_fields: Vec<String> = class_fields(dex, class)?
         .into_iter()
         .filter_map(|field| {
@@ -290,7 +291,7 @@ fn constants(dex: &DexFile, class: ClassRef, descriptor: &str) -> Result<Vec<Enu
 
 /// Whether an opcode's dexlib2 instruction implements `NarrowLiteralInstruction`: formats 11n, 21s,
 /// 31i, and 21ih. That includes `const-wide/16` and `const-wide/32`, which share formats 21s and 31i.
-fn is_narrow_literal(name: &str) -> bool {
+pub(super) fn is_narrow_literal(name: &str) -> bool {
     matches!(name, "CONST_4" | "CONST_16" | "CONST" | "CONST_HIGH16" | "CONST_WIDE_16" | "CONST_WIDE_32")
 }
 
@@ -311,7 +312,7 @@ fn factory_constant(parameters: &[String], arguments: &[u32], values: &HashMap<u
 
 /// `invokeArgumentStarts`: the first register of the receiver and of each argument. A missing
 /// register is skipped, not padded, as in Kotlin.
-fn invoke_argument_starts(name: &str, registers: &[u32], parameters: &[String]) -> Vec<u32> {
+pub(super) fn invoke_argument_starts(name: &str, registers: &[u32], parameters: &[String]) -> Vec<u32> {
     let is_static = name.starts_with("INVOKE_STATIC");
     let mut cursor = if is_static { 0 } else { 1 };
     let mut result = Vec::with_capacity(parameters.len() + 1);

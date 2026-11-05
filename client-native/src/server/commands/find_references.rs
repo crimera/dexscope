@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 
 use super::anchor_index::Kind as AnchorKind;
 use super::anchors;
+use super::cfg;
 use super::opcodes::{self, OpcodeInfo, ReferenceKind as Pool};
 use crate::server::Ctx;
 use crate::server::apk::{ClassRef, LoadedApk};
@@ -170,9 +171,6 @@ pub fn find_references(ctx: &Ctx, args: &Args) -> CommandResult {
         return callers::callers_tree(&loaded, &resolution.target, depth as usize, request.limit as usize);
     }
     let filter = OpcodeFilter::parse(&request.opcode_filter)?;
-    if api20_hazard(&loaded) {
-        return Err(Failure::forward_to_jvm());
-    }
     let window = match request.direction {
         Direction::Incoming => incoming_page(&loaded, &resolution.target, &request, &filter)?,
         Direction::Outgoing => outgoing_page(&loaded, &resolution, &request, &filter)?,
@@ -794,30 +792,55 @@ struct Located {
 
 /// Every method that references `id`, in class-then-method order. The ref index prunes methods for method
 /// and field ids; type ids are found by a full scan.
-fn locate(dex: &DexFile, id: RefId, apk: &str) -> Result<Vec<Located>, Failure> {
+fn locate(loaded: &LoadedApk, dex: &DexFile, id: RefId, apk: &str) -> Result<Vec<Located>, Failure> {
+    let hazard = api20_hazard(loaded);
     let query = match id {
-        RefId::Method(method) => RefQuery::all_of([RefKey::Method(method)]),
-        RefId::Field(field) => RefQuery::all_of([RefKey::Field(field)]),
-        RefId::Type(_) => RefQuery::default(),
+        RefId::Method(method) if !hazard => RefQuery::all_of([RefKey::Method(method)]),
+        RefId::Field(field) if !hazard => RefQuery::all_of([RefKey::Field(field)]),
+        _ => RefQuery::default(),
     };
-    dex.scan_methods_collect(&query, |view| {
-        let mut found = false;
-        view.for_each_instruction(|insn| {
-            found = match id {
-                RefId::Method(method) => insn.method_ref() == Some(method),
-                RefId::Field(field) => insn.field_ref() == Some(field),
-                RefId::Type(ty) => insn.type_ref() == Some(ty),
+    let candidates = dex
+        .scan_methods_collect(&query, |view| {
+            let mut found = false;
+            let mut odd = false;
+            view.for_each_instruction(|insn| {
+                odd |= api20_hazard_opcode_of(insn.opcode());
+                found |= match id {
+                    RefId::Method(method) => insn.method_ref() == Some(method),
+                    RefId::Field(field) => insn.field_ref() == Some(field),
+                    RefId::Type(ty) => insn.type_ref() == Some(ty),
+                };
+                // A method with odd framing is decided by the re-framed rows below.
+                !(found && !hazard)
+            })?;
+            Ok((found || odd).then_some((
+                Located {
+                    class_idx: view.class_idx,
+                    method: view.method,
+                    kind: view.kind,
+                    position: view.method_pos,
+                },
+                odd,
+            )))
+        })
+        .map_err(|error| scan_failed(apk, &error))?;
+    let mut located = Vec::with_capacity(candidates.len());
+    for (candidate, odd) in candidates {
+        if odd {
+            let Some(code) = decode_code(dex, candidate.class_idx, candidate.position, candidate.kind, apk)? else {
+                continue;
             };
-            !found
-        })?;
-        Ok(found.then_some(Located {
-            class_idx: view.class_idx,
-            method: view.method,
-            kind: view.kind,
-            position: view.method_pos,
-        }))
-    })
-    .map_err(|error| scan_failed(apk, &error))
+            if !rows(&code)?.iter().any(|row| row.reference == Some(id)) {
+                continue;
+            }
+        }
+        located.push(candidate);
+    }
+    Ok(located)
+}
+
+fn api20_hazard_opcode_of(op: Option<u16>) -> bool {
+    op.is_none_or(api20_hazard_opcode)
 }
 
 /// Every method that invokes exactly `class->name signature` (`signature` is `(params)return`), as
@@ -841,7 +864,7 @@ pub(super) fn exact_method_callers(
     let mut callers = Vec::new();
     for (entry, loaded_entry) in loaded.entries.iter().enumerate() {
         if let Some(id) = exact_id(&loaded_entry.dex, &target) {
-            callers.extend(locate(&loaded_entry.dex, id, apk)?.into_iter().map(|found| (entry, found.method)));
+            callers.extend(locate(loaded, &loaded_entry.dex, id, apk)?.into_iter().map(|found| (entry, found.method)));
         }
     }
     Ok(callers)
@@ -859,40 +882,43 @@ fn decode_code(
         .map_err(|error| scan_failed(apk, &error))
 }
 
-/// The opcode record of a decoded instruction under the API-20 table. An undecodable byte has no record,
-/// which the JVM daemon answers.
-fn info_of(insn: &Instruction) -> Result<&'static OpcodeInfo, Failure> {
-    insn.opcode()
-        .and_then(opcodes::dexlib2_opcode_info)
-        .ok_or_else(Failure::forward_to_jvm)
+/// One instruction as dexlib2's API-20 table frames it: its opcode record, width in code units, and the pool
+/// member it references. A method holding ODEX-range opcodes is re-framed by [`cfg::Body`], so the rows are
+/// the JVM's even there.
+struct Row {
+    info: &'static OpcodeInfo,
+    width: u32,
+    reference: Option<RefId>,
 }
 
-/// The width in code units: the table's format width, or the payload's own size from the instruction.
-fn width_of(info: &OpcodeInfo, insn: &Instruction) -> u32 {
-    match info.format.width() {
-        0 => insn.code_units(),
-        width => u32::try_from(width).unwrap_or(0),
-    }
-}
-
-/// The pool member an instruction carries under the table's reference kind.
-fn ref_of(insn: &Instruction, pool: Pool) -> Option<RefId> {
-    match pool {
-        Pool::Method => insn.method_ref().map(RefId::Method),
-        Pool::Field => insn.field_ref().map(RefId::Field),
-        Pool::Type => insn.type_ref().map(RefId::Type),
-        Pool::None | Pool::String | Pool::MethodProto | Pool::CallSite | Pool::MethodHandle => None,
-    }
+fn rows(code: &CodeItem) -> Result<Vec<Row>, Failure> {
+    let body = cfg::Body::new(code)?;
+    Ok((0..body.len())
+        .map(|index| {
+            let info = body.info(index);
+            let width = match info.format.width() {
+                0 => body.instruction(index).code_units(),
+                width => u32::try_from(width).unwrap_or(0),
+            };
+            let reference = match info.reference {
+                Pool::Method => body.method_ref(index).map(RefId::Method),
+                Pool::Field => body.field_ref(index).map(RefId::Field),
+                Pool::Type => body.type_ref(index).map(RefId::Type),
+                Pool::None | Pool::String | Pool::MethodProto | Pool::CallSite | Pool::MethodHandle => None,
+            };
+            Row { info, width, reference }
+        })
+        .collect())
 }
 
 /// Whether an opcode byte decodes differently under the API-20 table than reseam reads it: the ODEX range
-/// 0xe3-0xff, or a byte the table does not know.
+/// 0xe3-0xf9, or a byte the table does not know. (0xfa-0xff are the real DEX 038+ forms; see `opcodes.rs`.)
 fn api20_hazard_opcode(op: u16) -> bool {
-    (0xe3..0x100).contains(&op) || opcodes::dexlib2_opcode_info(op).is_none()
+    !cfg::framed_alike(Some(op))
 }
 
-/// Whether any method of the APK holds such an opcode. Such methods can change the JVM's instruction stream,
-/// so the request is answered there. Cached per APK.
+/// Whether any method of the APK holds such an opcode. The ref index and reseam's framing cannot be trusted
+/// for those methods, so incoming lookups scan every method and re-frame the odd ones. Cached per APK.
 struct ApiHazard(bool);
 
 fn api20_hazard(loaded: &LoadedApk) -> bool {
@@ -1067,7 +1093,7 @@ fn incoming_page(
         let Batch { symbol, targets } = batch;
         for (entry, id) in targets {
             let dex = &loaded.entries[entry].dex;
-            for located in locate(dex, id, &request.apk)? {
+            for located in locate(loaded, dex, id, &request.apk)? {
                 let Some(code) = decode_code(dex, located.class_idx, located.position, located.kind, &request.apk)?
                 else {
                     continue;
@@ -1081,11 +1107,11 @@ fn incoming_page(
                 }
                 let enclosing_method = method_signature(dex, located.method);
                 let mut offset = 0u32;
-                for (index, insn) in code.instructions().iter().enumerate() {
+                for (index, row) in rows(&code)?.iter().enumerate() {
                     let start = offset;
-                    let info = info_of(insn)?;
-                    offset = offset.wrapping_add(width_of(info, insn));
-                    if ref_of(insn, info.reference) != Some(id) || !filter.matches(info.name) {
+                    let info = row.info;
+                    offset = offset.wrapping_add(row.width);
+                    if row.reference != Some(id) || !filter.matches(info.name) {
                         continue;
                     }
                     window.record(|| Reference {
@@ -1150,14 +1176,14 @@ fn outgoing_page(
         let lines = line_table(&code).map_err(|error| scan_failed(&request.apk, &error))?;
         let enclosing_method = method_signature(dex, slot.method);
         let mut offset = 0u32;
-        for (index, insn) in code.instructions().iter().enumerate() {
+        for (index, row) in rows(&code)?.iter().enumerate() {
             let start = offset;
-            let info = info_of(insn)?;
-            offset = offset.wrapping_add(width_of(info, insn));
+            let info = row.info;
+            offset = offset.wrapping_add(row.width);
             if !filter.matches(info.name) {
                 continue;
             }
-            let Some(referenced) = ref_of(insn, info.reference) else {
+            let Some(referenced) = row.reference else {
                 continue;
             };
             let (referenced_class, symbol) = match referenced {
@@ -1431,12 +1457,15 @@ mod tests {
     fn opcode_names_follow_the_api20_table() {
         assert_eq!(opcodes::dexlib2_opcode_name(0x6e), Some("INVOKE_VIRTUAL"));
         assert_eq!(opcodes::dexlib2_opcode_name(0x0100), Some("PACKED_SWITCH_PAYLOAD"));
-        assert_eq!(opcodes::dexlib2_opcode_name(0xfa), Some("INVOKE_SUPER_QUICK"));
-        assert_eq!(opcodes::dexlib2_opcode_name(0xfe), None);
-        assert!(api20_hazard_opcode(0xfa) && api20_hazard_opcode(0xfe));
+        assert_eq!(opcodes::dexlib2_opcode_name(0xf8), Some("INVOKE_VIRTUAL_QUICK"));
+        assert_eq!(opcodes::dexlib2_opcode_name(0xfa), Some("INVOKE_POLYMORPHIC"));
+        assert_eq!(opcodes::dexlib2_opcode_name(0xfe), Some("CONST_METHOD_HANDLE"));
+        assert!(api20_hazard_opcode(0xf2) && api20_hazard_opcode(0xe3));
+        assert!(!api20_hazard_opcode(0xfa) && !api20_hazard_opcode(0xfe));
         assert!(!api20_hazard_opcode(0x6e) && !api20_hazard_opcode(0x0100));
         // The ODEX range is the reason xref forwards to the JVM: reseam reads 0xfa as invoke-polymorphic.
-        assert_eq!(opcodes::dexlib2_opcode_info(0xfa).map(|info| info.format.width()), Some(3));
+        assert_eq!(opcodes::dexlib2_opcode_info(0xf8).map(|info| info.format.width()), Some(3));
+        assert_eq!(opcodes::dexlib2_opcode_info(0xfa).map(|info| info.format.width()), Some(4));
     }
 
     #[test]
