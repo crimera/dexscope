@@ -16,6 +16,7 @@ pub mod find_text;
 pub mod grep_insns;
 pub mod inspect_class;
 pub mod inspect_method;
+pub mod introspect_data_class;
 pub mod manifest;
 pub mod opcodes;
 pub mod regex_compat;
@@ -38,6 +39,7 @@ pub fn lookup(command: &str) -> Option<Op> {
         "grep_insns" => Some(grep_insns::grep_insns),
         "inspect_class" => Some(inspect_class::inspect_class),
         "inspect_method" => Some(inspect_method::inspect_method),
+        "introspect_data_class" => Some(introspect_data_class::introspect_data_class),
         "manifest" => Some(manifest::manifest),
         "search_anchors" => Some(anchors::search_anchors),
         "search_classes" => Some(search_classes::search_classes),
