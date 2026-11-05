@@ -1,0 +1,16 @@
+{"name": "vc_yt_family", "request": {"cmd": "verify_class", "args": {"class_descriptor": "Lcom/google/android/libraries/families/FamilyActivity;"}, "apk": "${YT}"}}
+{"name": "vc_ytm_family", "request": {"cmd": "verify_class", "args": {"class_descriptor": "Lcom/google/android/libraries/families/FamilyActivity;"}, "apk": "${YTM}"}}
+{"name": "vc_class_alias", "request": {"cmd": "verify_class", "args": {"class": "Lcom/google/android/libraries/families/FamilyActivity;"}, "apk": "${YT}"}}
+{"name": "vc_dotted", "request": {"cmd": "verify_class", "args": {"class": "com.google.android.libraries.families.FamilyActivity"}, "apk": "${YT}"}}
+{"name": "vc_fix_regs", "request": {"cmd": "verify_class", "args": {"class_descriptor": "Lfix/Regs;"}, "apk": "${FIX}"}}
+{"name": "vc_fix_abs", "request": {"cmd": "verify_class", "args": {"class_descriptor": "Lfix/Abs;"}, "apk": "${FIX}"}}
+{"name": "vc_fix_dup", "request": {"cmd": "verify_class", "args": {"class_descriptor": "Lfix/Dup;"}, "apk": "${FIX}"}}
+{"name": "vc_not_found", "request": {"cmd": "verify_class", "args": {"class_descriptor": "Lno/Such;"}, "apk": "${YT}"}}
+{"name": "vc_bad_descriptor", "request": {"cmd": "verify_class", "args": {"class_descriptor": "Foo"}, "apk": "${YT}"}}
+{"name": "vc_missing_class", "request": {"cmd": "verify_class", "args": {}, "apk": "${YT}"}}
+{"name": "vc_timeout_zero", "request": {"cmd": "verify_class", "args": {"class_descriptor": "Lcom/google/android/libraries/families/FamilyActivity;", "timeout_millis": 0}, "apk": "${YT}"}}
+{"name": "vc_timeout_big", "request": {"cmd": "verify_class", "args": {"class_descriptor": "Lcom/google/android/libraries/families/FamilyActivity;", "timeout_millis": 999999}, "apk": "${YT}"}}
+{"name": "vc_timeout_string", "request": {"cmd": "verify_class", "args": {"class_descriptor": "Lcom/google/android/libraries/families/FamilyActivity;", "timeout_millis": "x"}, "apk": "${YT}"}}
+{"name": "vc_split_no_dex", "request": {"cmd": "verify_class", "args": {"class_descriptor": "Lcom/google/android/libraries/families/FamilyActivity;"}, "apk": "${YTMSPLIT}"}}
+{"name": "vc_apks_list", "request": {"cmd": "verify_class", "args": {"apks": ["${YT}", "${YTM}"], "class_descriptor": "Lcom/google/android/libraries/families/FamilyActivity;"}}}
+{"name": "vc_missing_apk", "request": {"cmd": "verify_class", "args": {"class_descriptor": "Lcom/google/android/libraries/families/FamilyActivity;"}}}

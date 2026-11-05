@@ -33,7 +33,7 @@ fn invalid(message: &str, recovery: &str) -> Failure {
 }
 
 fn timeout_millis(args: &Args) -> Result<i64, Failure> {
-    Ok(args.optional_int("timeout_millis")?.map_or(DEFAULT_TIMEOUT_MILLIS, i64::from))
+    Ok(args.optional_strict_int("timeout_millis")?.map_or(DEFAULT_TIMEOUT_MILLIS, i64::from))
 }
 
 fn validate_timeout(timeout: i64) -> Result<(), Failure> {

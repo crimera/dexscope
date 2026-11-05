@@ -1,0 +1,21 @@
+{"name": "vd_self_yt", "request": {"cmd": "verify_diff", "args": {"source_apk": "${YT}", "target_apk": "${YT}"}}}
+{"name": "vd_self_ytm", "request": {"cmd": "verify_diff", "args": {"source_apk": "${YTM}", "target_apk": "${YTM}"}}}
+{"name": "vd_self_fix", "request": {"cmd": "verify_diff", "args": {"source_apk": "${FIX}", "target_apk": "${FIX}"}}}
+{"name": "vd_yt_to_ytm", "request": {"cmd": "verify_diff", "args": {"source_apk": "${YT}", "target_apk": "${YTM}"}}}
+{"name": "vd_ytm_to_yt", "request": {"cmd": "verify_diff", "args": {"source_apk": "${YTM}", "target_apk": "${YT}"}}}
+{"name": "vd_fix_to_yt", "request": {"cmd": "verify_diff", "args": {"source_apk": "${FIX}", "target_apk": "${YT}"}}}
+{"name": "vd_yt_to_fix", "request": {"cmd": "verify_diff", "args": {"source_apk": "${YT}", "target_apk": "${FIX}"}}}
+{"name": "vd_aliases", "request": {"cmd": "verify_diff", "args": {"apk1": "${YT}", "apk2": "${YT}"}}}
+{"name": "vd_aliases_camel", "request": {"cmd": "verify_diff", "args": {"sourceApk": "${FIX}", "targetApk": "${FIX}"}}}
+{"name": "vd_aliases_patched", "request": {"cmd": "verify_diff", "args": {"original_apk": "${FIX}", "patched_apk": "${FIX}"}}}
+{"name": "vd_target_apk_only_alias", "request": {"cmd": "verify_diff", "args": {"source_apk": "${FIX}", "apk": "${FIX}"}}}
+{"name": "vd_missing_source", "request": {"cmd": "verify_diff", "args": {"target_apk": "${YT}"}}}
+{"name": "vd_missing_target", "request": {"cmd": "verify_diff", "args": {"source_apk": "${YT}"}}}
+{"name": "vd_source_nonexistent", "request": {"cmd": "verify_diff", "args": {"source_apk": "/nonexistent/a.apk", "target_apk": "${YT}"}}}
+{"name": "vd_target_nonexistent", "request": {"cmd": "verify_diff", "args": {"source_apk": "${YT}", "target_apk": "/nonexistent/a.apk"}}}
+{"name": "vd_source_blank", "request": {"cmd": "verify_diff", "args": {"source_apk": "  ", "target_apk": "${YT}"}}}
+{"name": "vd_source_number", "request": {"cmd": "verify_diff", "args": {"source_apk": 5, "target_apk": "${YT}"}}}
+{"name": "vd_timeout_zero", "request": {"cmd": "verify_diff", "args": {"source_apk": "${FIX}", "target_apk": "${FIX}", "timeout_millis": 0}}}
+{"name": "vd_timeout_big", "request": {"cmd": "verify_diff", "args": {"source_apk": "${FIX}", "target_apk": "${FIX}", "timeout_millis": 200000}}}
+{"name": "vd_split_source", "request": {"cmd": "verify_diff", "args": {"source_apk": "${YTMSPLIT}", "target_apk": "${YT}"}}}
+{"name": "vd_split_both", "request": {"cmd": "verify_diff", "args": {"source_apk": "${YTMSPLIT}", "target_apk": "${YTMSPLIT}"}}}
