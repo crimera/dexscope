@@ -288,8 +288,7 @@ fn wide_source_starts(body: &Body, pools: &dyn Pools, index: usize, registers: &
         | "LONG_TO_INT" => indexed(&[1]),
         "FILLED_NEW_ARRAY" | "FILLED_NEW_ARRAY_RANGE" => {
             let wide_array = body
-                .instruction(index)
-                .type_ref()
+                .type_ref(index)
                 .map(|ty| pools.type_descriptor(ty))
                 .is_some_and(|ty| ty == "[J" || ty == "[D");
             if wide_array {
@@ -305,7 +304,7 @@ fn wide_source_starts(body: &Body, pools: &dyn Pools, index: usize, registers: &
 
 /// The first register of each `long` or `double` argument of an invoke.
 fn invoke_wide_sources(body: &Body, pools: &dyn Pools, index: usize, registers: &[u32]) -> Vec<u32> {
-    let Some(method) = body.instruction(index).method_ref() else {
+    let Some(method) = body.method_ref(index) else {
         return Vec::new();
     };
     let parameter_types = pools.method_params(method);

@@ -8,8 +8,12 @@
 //! The Kotlin code reads dexlib2 instruction objects decoded with `Opcodes.getDefault()` (API 20).
 //! Here an instruction is a reseam [`Instruction`] paired with its API-20 [`OpcodeInfo`] ([`Body`]),
 //! so opcode names, formats, and the dexlib2 `Opcode` flags match what the JVM sees. A body holding
-//! an opcode that the API-20 table decodes differently from reseam (0xe3-0xff, or an undecodable
-//! byte) cannot be reproduced, and [`Body::new`] answers `Failure::forward_to_jvm`.
+//! an opcode that the API-20 table decodes differently from reseam (the ODEX range 0xe3-0xf9, or an
+//! undecodable byte) is re-framed: the instructions are re-encoded to code units and walked again with
+//! the API-20 decoder of `verify::decode`, so widths, registers, and references are dexlib2's.
+//!
+//! INTENTIONAL DIVERGENCE FROM THE JVM: 0xfa-0xff are the real DEX 038+ forms (see `opcodes.rs`), which
+//! reseam and the table now agree on, so they never need re-framing.
 //!
 //! Register numbers are `u32` (Kotlin `Int`), so the high word of a wide pair at v65535 is still
 //! representable.
@@ -28,9 +32,10 @@ pub(crate) use mapper::{
     SoundCfgMapping, SoundInsn, to_sound_insns, to_sound_insns_with_formats, wide_value_starts,
 };
 
-use reseam_dex::{CodeItem, DexFile, Instruction, MethodIdx, TypeIdx};
+use reseam_dex::{CodeItem, DexFile, FieldIdx, Instruction, MethodIdx, TypeIdx};
 
-use super::opcodes::{self, Format, OpcodeInfo};
+use super::opcodes::{self, Format, OpcodeInfo, ReferenceKind};
+use super::verify::decode::{Reader, Shape, decode_one, internal, small_uint_failure};
 use crate::server::wire::Failure;
 
 /// The pool lookups the mapper needs from a DEX file. `DexFile` implements it; tests stub it.
@@ -59,28 +64,146 @@ pub(crate) struct Body<'a> {
     code: &'a CodeItem,
     infos: Vec<&'static OpcodeInfo>,
     offsets: Vec<u32>,
+    /// Set when the stream was re-framed under the API-20 table.
+    reframed: Option<Box<Reframed>>,
+}
+
+/// An instruction list as dexlib2 frames it, for a body reseam frames differently.
+struct Reframed {
+    instructions: Vec<Instruction>,
+    /// For an ODEX-range or undecodable instruction: its registers and pool reference (reseam only keeps
+    /// the raw code units of those).
+    spans: Vec<Option<Span>>,
+}
+
+struct Span {
+    registers: Vec<u32>,
+    reference: Option<(ReferenceKind, u32)>,
+}
+
+/// Whether reseam's reading of an instruction matches the API-20 table's.
+pub(crate) fn framed_alike(op: Option<u16>) -> bool {
+    op.is_some_and(|op| !(0xe3..0xfa).contains(&op) && opcodes::dexlib2_opcode_info(op).is_some())
 }
 
 impl<'a> Body<'a> {
-    /// Pairs every instruction with its dexlib2 opcode record. Answers `forward_to_jvm` when an
-    /// instruction decodes differently under the API-20 table (the ODEX range 0xe3-0xff or an
-    /// unknown byte), or when the offsets overflow.
+    /// Pairs every instruction with its dexlib2 opcode record. A body that decodes differently under the
+    /// API-20 table (the ODEX range 0xe3-0xf9 or an unknown byte) is re-framed; offsets that overflow are
+    /// the JVM's uncaught `ArithmeticException`.
     pub(crate) fn new(code: &'a CodeItem) -> Result<Self, Failure> {
         let instructions = code.instructions();
+        if !instructions.iter().all(|instruction| framed_alike(instruction.opcode())) {
+            return Self::reframe(code);
+        }
         let mut infos = Vec::with_capacity(instructions.len());
         let mut offsets = Vec::with_capacity(instructions.len());
         let mut offset: u32 = 0;
         for instruction in instructions {
-            let op = instruction.opcode().ok_or_else(Failure::forward_to_jvm)?;
-            if (0xe3..0x100).contains(&op) {
-                return Err(Failure::forward_to_jvm());
-            }
-            let info = opcodes::dexlib2_opcode_info(op).ok_or_else(Failure::forward_to_jvm)?;
+            let op = instruction.opcode().ok_or_else(|| internal("integer overflow"))?;
+            let info = opcodes::dexlib2_opcode_info(op).ok_or_else(|| internal("integer overflow"))?;
             infos.push(info);
             offsets.push(offset);
-            offset = offset.checked_add(instruction.code_units()).ok_or_else(Failure::forward_to_jvm)?;
+            offset = offset.checked_add(instruction.code_units()).ok_or_else(|| internal("integer overflow"))?;
         }
-        Ok(Self { code, infos, offsets })
+        Ok(Self { code, infos, offsets, reframed: None })
+    }
+
+    /// Walks the body's code units with the API-20 decoder.
+    fn reframe(code: &'a CodeItem) -> Result<Self, Failure> {
+        let units = reseam_dex::encode_instructions(code.instructions())
+            .map_err(|error| internal(&format!("Could not read the method's instructions: {error}")))?;
+        let mut buf = vec![0u8; 16];
+        for unit in &units {
+            buf.extend_from_slice(&unit.to_le_bytes());
+        }
+        let reader = Reader { buf: &buf };
+        let end = buf.len();
+        let (mut infos, mut offsets) = (Vec::new(), Vec::new());
+        let (mut instructions, mut spans) = (Vec::new(), Vec::new());
+        let mut position = 16usize;
+        let mut offset = 0u32;
+        while position < end {
+            let decoded = decode_one(&reader, position)?;
+            if let Some(error) = decoded.walk_error {
+                return Err(internal(&error.message()));
+            }
+            if let Some(index_offset) = decoded.bad_index_offset {
+                return Err(small_uint_failure(index_offset));
+            }
+            let width = usize::try_from(decoded.units)
+                .ok()
+                .filter(|width| *width > 0)
+                .ok_or_else(|| internal("The instruction width is not positive"))?;
+            let stop = position + width * 2;
+            if stop > end {
+                return Err(internal("The last instruction in the method is truncated"));
+            }
+            let bytes = &buf[position..stop];
+            let odex = decoded.unknown || decoded.info.value.is_some_and(|value| (0xe3..0xfa).contains(&value));
+            let mut instruction = None;
+            if !odex {
+                if let Ok(mut parsed) = reseam_dex::decode_instructions(bytes, 0, width) {
+                    if parsed.len() == 1 {
+                        instruction = parsed.pop();
+                    }
+                }
+            }
+            match instruction {
+                Some(instruction) => {
+                    instructions.push(instruction);
+                    spans.push(None);
+                }
+                None => {
+                    let code_units: Vec<u16> = bytes.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+                    instructions.push(Instruction::Raw { code_units: code_units.into_boxed_slice() });
+                    let registers = match decoded.shape {
+                        Shape::None => Vec::new(),
+                        Shape::One(a) => vec![a],
+                        Shape::Two(a, b) => vec![a, b],
+                        Shape::Three(a, b, c) => vec![a, b, c],
+                        Shape::Five { count, regs } => regs[..usize::from(count).min(5)].to_vec(),
+                        Shape::Range { start, count } => (start..start.saturating_add(count)).collect(),
+                    };
+                    spans.push(Some(Span {
+                        registers,
+                        reference: decoded.reference.map(|reference| (reference.kind, reference.index)),
+                    }));
+                }
+            }
+            infos.push(decoded.info);
+            offsets.push(offset);
+            offset = offset.checked_add(decoded.units as u32).ok_or_else(|| internal("integer overflow"))?;
+            position = stop;
+        }
+        Ok(Self { code, infos, offsets, reframed: Some(Box::new(Reframed { instructions, spans })) })
+    }
+
+    fn span(&self, index: usize) -> Option<&Span> {
+        self.reframed.as_ref()?.spans[index].as_ref()
+    }
+
+    /// The method a method-referencing instruction names.
+    pub(crate) fn method_ref(&self, index: usize) -> Option<MethodIdx> {
+        match self.span(index) {
+            Some(span) => span.reference.filter(|(kind, _)| *kind == ReferenceKind::Method).map(|(_, i)| MethodIdx(i)),
+            None => self.instruction(index).method_ref(),
+        }
+    }
+
+    /// The field a field-referencing instruction names.
+    pub(crate) fn field_ref(&self, index: usize) -> Option<FieldIdx> {
+        match self.span(index) {
+            Some(span) => span.reference.filter(|(kind, _)| *kind == ReferenceKind::Field).map(|(_, i)| FieldIdx(i)),
+            None => self.instruction(index).field_ref(),
+        }
+    }
+
+    /// The type a type-referencing instruction names.
+    pub(crate) fn type_ref(&self, index: usize) -> Option<TypeIdx> {
+        match self.span(index) {
+            Some(span) => span.reference.filter(|(kind, _)| *kind == ReferenceKind::Type).map(|(_, i)| TypeIdx(i)),
+            None => self.instruction(index).type_ref(),
+        }
     }
 
     pub(crate) fn code(&self) -> &'a CodeItem {
@@ -100,8 +223,11 @@ impl<'a> Body<'a> {
         self.infos.is_empty()
     }
 
-    pub(crate) fn instruction(&self, index: usize) -> &'a Instruction {
-        &self.code.instructions()[index]
+    pub(crate) fn instruction(&self, index: usize) -> &Instruction {
+        match &self.reframed {
+            Some(reframed) => &reframed.instructions[index],
+            None => &self.code.instructions()[index],
+        }
     }
 
     pub(crate) fn info(&self, index: usize) -> &'static OpcodeInfo {
@@ -155,7 +281,10 @@ impl<'a> Body<'a> {
     /// `SoundCfgMapper.registersOf`: the operand registers in encoding order, then an invoke's
     /// argument registers (an invoke has no operand registers of its own).
     pub(crate) fn registers_of(&self, index: usize) -> Vec<u32> {
-        self.instruction(index).registers_used().iter().map(|register| u32::from(*register)).collect()
+        match self.span(index) {
+            Some(span) => span.registers.clone(),
+            None => self.instruction(index).registers_used().iter().map(|register| u32::from(*register)).collect(),
+        }
     }
 
     /// `opcode.setsRegister()`.

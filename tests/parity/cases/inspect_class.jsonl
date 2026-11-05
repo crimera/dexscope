@@ -23,3 +23,11 @@
 {"name": "inspect_class_member_filter_lookahead", "request": {"cmd": "inspect_class", "apk": "${YT}", "args": {"class": "Lcom/google/android/apps/youtube/app/watchwhile/MainActivity;", "member_filter": "^(?!a)"}}}
 {"name": "inspect_class_member_filter_backreference", "request": {"cmd": "inspect_class", "apk": "${YT}", "args": {"class": "Lcom/google/android/apps/youtube/app/watchwhile/MainActivity;", "member_filter": "(.)\\1"}}}
 {"name": "inspect_class_member_filter_lookbehind", "request": {"cmd": "inspect_class", "apk": "${YT}", "args": {"class": "Lcom/google/android/apps/youtube/app/watchwhile/MainActivity;", "member_filter": "(?<=^)[a-c]$"}}}
+{"name": "ops_ic_values", "request": {"cmd": "inspect_class", "apk": "${FIX2}", "args": {"class": "Lfix/Values;"}}}
+{"name": "ops_ic_values_fields_only", "request": {"cmd": "inspect_class", "apk": "${FIX2}", "args": {"class": "Lfix/Values;", "include_methods": false}}}
+{"name": "ops_ic_values_filter", "request": {"cmd": "inspect_class", "apk": "${FIX2}", "args": {"class": "Lfix/Values;", "member_filter": "Long"}}}
+{"name": "ops_ic_ops", "request": {"cmd": "inspect_class", "apk": "${FIX2}", "args": {"class": "Lfix/Ops;"}}}
+{"name": "ops_ic_ops_methods_only", "request": {"cmd": "inspect_class", "apk": "${FIX2}", "args": {"class": "Lfix/Ops;", "include_fields": false}}}
+{"name": "ops_ic_color", "request": {"cmd": "inspect_class", "apk": "${FIX2}", "args": {"class": "Lfix/Color;"}}}
+{"name": "ops_ic_switchmap", "request": {"cmd": "inspect_class", "apk": "${FIX2}", "args": {"class": "Lfix/Ops$1;"}}}
+{"name": "ops_ic_ann", "request": {"cmd": "inspect_class", "apk": "${FIX2}", "args": {"class": "Lfix/Ann;"}}}

@@ -6,6 +6,12 @@
 //! answers. Filters are validated against every `Opcode` constant, whatever API
 //! level it belongs to, so `is_dexlib2_opcode_name` uses the full list.
 //!
+//! INTENTIONAL DIVERGENCE FROM THE JVM: bytes 0xfa-0xff decode as their real DEX 038+ forms
+//! (`invoke-polymorphic`, `invoke-polymorphic/range`, `invoke-custom`, `invoke-custom/range`,
+//! `const-method-handle`, `const-method-type`). dexlib2's API-20 table reads them as the ODEX ops
+//! `invoke-super-quick` and friends (0xfe/0xff undecodable), which is wrong for every DEX produced
+//! since Android 8. The ODEX entries keep their rows but no longer have a byte value.
+//!
 //! Generated from `Opcode.values()` (ordinal, name, API-20 value, format, reference
 //! type). Names are dexlib2's, which differ from reseam's (`CONST_4`, not `CONST4`).
 
@@ -344,20 +350,20 @@ pub(crate) static OPCODES: [OpcodeInfo; 264] = [
     OpcodeInfo { name: "IGET_SHORT_QUICK", smali: "iget-short-quick", value: None, format: Format::F22cs, reference: ReferenceKind::None },
     OpcodeInfo { name: "INVOKE_VIRTUAL_QUICK", smali: "invoke-virtual-quick", value: Some(0x00f8), format: Format::F35ms, reference: ReferenceKind::None },
     OpcodeInfo { name: "INVOKE_VIRTUAL_QUICK_RANGE", smali: "invoke-virtual-quick/range", value: Some(0x00f9), format: Format::F3rms, reference: ReferenceKind::None },
-    OpcodeInfo { name: "INVOKE_SUPER_QUICK", smali: "invoke-super-quick", value: Some(0x00fa), format: Format::F35ms, reference: ReferenceKind::None },
-    OpcodeInfo { name: "INVOKE_SUPER_QUICK_RANGE", smali: "invoke-super-quick/range", value: Some(0x00fb), format: Format::F3rms, reference: ReferenceKind::None },
-    OpcodeInfo { name: "IPUT_OBJECT_VOLATILE", smali: "iput-object-volatile", value: Some(0x00fc), format: Format::F22c, reference: ReferenceKind::Field },
-    OpcodeInfo { name: "SGET_OBJECT_VOLATILE", smali: "sget-object-volatile", value: Some(0x00fd), format: Format::F21c, reference: ReferenceKind::Field },
+    OpcodeInfo { name: "INVOKE_SUPER_QUICK", smali: "invoke-super-quick", value: None, format: Format::F35ms, reference: ReferenceKind::None },
+    OpcodeInfo { name: "INVOKE_SUPER_QUICK_RANGE", smali: "invoke-super-quick/range", value: None, format: Format::F3rms, reference: ReferenceKind::None },
+    OpcodeInfo { name: "IPUT_OBJECT_VOLATILE", smali: "iput-object-volatile", value: None, format: Format::F22c, reference: ReferenceKind::Field },
+    OpcodeInfo { name: "SGET_OBJECT_VOLATILE", smali: "sget-object-volatile", value: None, format: Format::F21c, reference: ReferenceKind::Field },
     OpcodeInfo { name: "SPUT_OBJECT_VOLATILE", smali: "sput-object-volatile", value: None, format: Format::F21c, reference: ReferenceKind::Field },
     OpcodeInfo { name: "PACKED_SWITCH_PAYLOAD", smali: "packed-switch-payload", value: Some(0x0100), format: Format::PackedSwitchPayload, reference: ReferenceKind::None },
     OpcodeInfo { name: "SPARSE_SWITCH_PAYLOAD", smali: "sparse-switch-payload", value: Some(0x0200), format: Format::SparseSwitchPayload, reference: ReferenceKind::None },
     OpcodeInfo { name: "ARRAY_PAYLOAD", smali: "array-payload", value: Some(0x0300), format: Format::ArrayPayload, reference: ReferenceKind::None },
-    OpcodeInfo { name: "INVOKE_POLYMORPHIC", smali: "invoke-polymorphic", value: None, format: Format::F45cc, reference: ReferenceKind::Method },
-    OpcodeInfo { name: "INVOKE_POLYMORPHIC_RANGE", smali: "invoke-polymorphic/range", value: None, format: Format::F4rcc, reference: ReferenceKind::Method },
-    OpcodeInfo { name: "INVOKE_CUSTOM", smali: "invoke-custom", value: None, format: Format::F35c, reference: ReferenceKind::CallSite },
-    OpcodeInfo { name: "INVOKE_CUSTOM_RANGE", smali: "invoke-custom/range", value: None, format: Format::F3rc, reference: ReferenceKind::CallSite },
-    OpcodeInfo { name: "CONST_METHOD_HANDLE", smali: "const-method-handle", value: None, format: Format::F21c, reference: ReferenceKind::MethodHandle },
-    OpcodeInfo { name: "CONST_METHOD_TYPE", smali: "const-method-type", value: None, format: Format::F21c, reference: ReferenceKind::MethodProto },
+    OpcodeInfo { name: "INVOKE_POLYMORPHIC", smali: "invoke-polymorphic", value: Some(0x00fa), format: Format::F45cc, reference: ReferenceKind::Method },
+    OpcodeInfo { name: "INVOKE_POLYMORPHIC_RANGE", smali: "invoke-polymorphic/range", value: Some(0x00fb), format: Format::F4rcc, reference: ReferenceKind::Method },
+    OpcodeInfo { name: "INVOKE_CUSTOM", smali: "invoke-custom", value: Some(0x00fc), format: Format::F35c, reference: ReferenceKind::CallSite },
+    OpcodeInfo { name: "INVOKE_CUSTOM_RANGE", smali: "invoke-custom/range", value: Some(0x00fd), format: Format::F3rc, reference: ReferenceKind::CallSite },
+    OpcodeInfo { name: "CONST_METHOD_HANDLE", smali: "const-method-handle", value: Some(0x00fe), format: Format::F21c, reference: ReferenceKind::MethodHandle },
+    OpcodeInfo { name: "CONST_METHOD_TYPE", smali: "const-method-type", value: Some(0x00ff), format: Format::F21c, reference: ReferenceKind::MethodProto },
 ];
 
 /// Largest API-20 opcode value (the payload pseudo-opcodes live at 0x100, 0x200, 0x300).

@@ -31,3 +31,6 @@
 {"name": "enum_multi_apk_one_missing", "request": {"cmd": "enum", "args": {"apks": ["${YT}", "${YTM}"], "class": "Laacw;"}}}
 {"name": "enum_split_bundle_no_dex", "request": {"cmd": "enum", "apk": "${YTMSPLIT}", "args": {"class": "Lcom/google/android/libraries/elements/interfaces/AlignItems;"}}}
 {"name": "enum_apk_not_found", "request": {"cmd": "enum", "apk": "/nonexistent/none.apk", "args": {"class": "Lcom/google/android/libraries/elements/interfaces/AlignItems;"}}}
+{"name": "ops_enum_color", "request": {"cmd": "enum", "apk": "${FIX2}", "args": {"class": "Lfix/Color;"}}}
+{"name": "ops_enum_not_enum", "request": {"cmd": "enum", "apk": "${FIX2}", "args": {"class": "Lfix/Ops;"}}}
+{"name": "ops_enum_missing", "request": {"cmd": "enum", "apk": "${FIX2}", "args": {"class": "Lfix/Nope;"}}}

@@ -481,10 +481,55 @@ enum Body {
 impl Body {
     fn summary(&self, dex: &DexFile) -> reseam_dex::Result<MethodSummary> {
         match self {
-            Body::Deferred(header) => dex.summarize_method(header),
+            Body::Deferred(header) => summarize_api20(dex, header),
             Body::Resident(summary) => Ok(*summary),
         }
     }
+}
+
+/// `DexFile::summarize_method` with dexlib2's API-20 instruction framing: the instruction count is what
+/// `implementation.instructions` yields, so a method holding ODEX-range opcodes (`throw-verification-error`,
+/// `iget-quick`, and so on) counts the way the JVM does. 0xfa-0xff are the real DEX 038+ forms.
+fn summarize_api20(dex: &DexFile, header: &MethodHeader) -> reseam_dex::Result<MethodSummary> {
+    let mut summary = MethodSummary {
+        method: header.method,
+        access_flags: header.access_flags,
+        registers_size: 0,
+        ins_size: 0,
+        outs_size: 0,
+        has_code: header.code_off != 0,
+        instruction_count: 0,
+    };
+    if header.code_off == 0 {
+        return Ok(summary);
+    }
+    let invalid = |reason: &str| DexError::Invalid { section: "code item", reason: reason.to_string() };
+    let buf = dex.raw_buffer().ok_or_else(|| invalid("the DEX has no backing buffer"))?;
+    let reader = super::verify::decode::Reader { buf };
+    let base = header.code_off as usize;
+    let word = |at: usize| reader.u16(at).map_err(|failure| invalid(&failure.message));
+    summary.registers_size = word(base)?;
+    summary.ins_size = word(base + 2)?;
+    summary.outs_size = word(base + 4)?;
+    let size = reader.u32(base + 12).map_err(|failure| invalid(&failure.message))? as usize;
+    let end = size
+        .checked_mul(2)
+        .and_then(|bytes| (base + 16).checked_add(bytes))
+        .ok_or_else(|| invalid("the instruction count is out of range"))?;
+    let mut position = base + 16;
+    while position < end {
+        let decoded = super::verify::decode::decode_one(&reader, position).map_err(|failure| invalid(&failure.message))?;
+        let width = usize::try_from(decoded.units).ok().filter(|width| *width > 0);
+        let Some(width) = width else {
+            return Err(invalid("an instruction has a non-positive width"));
+        };
+        position += width * 2;
+        summary.instruction_count += 1;
+    }
+    if position > end {
+        return Err(invalid("the last instruction is truncated"));
+    }
+    Ok(summary)
 }
 
 struct MethodEntry {
@@ -573,12 +618,12 @@ fn compact_value(dex: &DexFile, value: &EncodedValue) -> Result<Option<String>, 
     Ok(Some(text))
 }
 
-fn field_descriptor(dex: &DexFile, field: FieldIdx) -> String {
+pub(crate) fn field_descriptor(dex: &DexFile, field: FieldIdx) -> String {
     let id = dex.field_id(field);
     format!("{}->{}:{}", dex.type_descriptor(id.class), dex.strings().get(id.name), dex.type_descriptor(id.type_))
 }
 
-fn method_descriptor(dex: &DexFile, method: MethodIdx) -> String {
+pub(crate) fn method_descriptor(dex: &DexFile, method: MethodIdx) -> String {
     let id = dex.method_id(method);
     format!(
         "{}->{}{}",
@@ -743,7 +788,7 @@ fn java_layout(digits: &str, exponent: i32) -> String {
 /// When that shortest form has one digit, Java prefers the closest two-digit decimal.
 macro_rules! java_float_text {
     ($name:ident, $float:ty) => {
-        fn $name(value: $float) -> String {
+        pub(crate) fn $name(value: $float) -> String {
             if value.is_nan() {
                 return "NaN".to_string();
             }

@@ -11,6 +11,7 @@ pub mod disambiguate;
 pub mod disasm;
 pub mod diff_methods;
 pub mod dry_run;
+pub mod enum_cases;
 pub mod enum_constants;
 pub mod find_references;
 pub mod find_text;

@@ -6,12 +6,13 @@
 //! text comes from the same rendering `inspect_method` uses. Methods are only decoded when a frame
 //! carries a line number, and a debug line table is read straight from the code item.
 //!
-//! A method the shared decoder rejects is answered by the JVM through `Failure::forward_to_jvm`, since
-//! the JVM only fails on it when a frame actually reaches an instruction.
+//! A method the shared decoder rejects fails with the decoder's own `INSPECTION_FAILED`, as the JVM does
+//! when a frame reaches an instruction. A truncated debug-info stream is the JVM's uncaught exception:
+//! `INTERNAL_ERROR` with text of our own.
 
 use serde_json::{Value, json};
 
-use super::disasm::{Disassembly, MethodEntry, class_methods, utf16_cmp};
+use super::disasm::{Disassembly, MethodEntry, class_methods, internal_error, utf16_cmp};
 use super::inspect_method::{self, Request, locate_method};
 use crate::server::Ctx;
 use crate::server::apk::LoadedApk;
@@ -142,7 +143,7 @@ struct DebugReader<'a> {
 
 impl DebugReader<'_> {
     fn byte(&mut self) -> Result<u8, Failure> {
-        let value = *self.buf.get(self.pos).ok_or_else(Failure::forward_to_jvm)?;
+        let value = *self.buf.get(self.pos).ok_or_else(|| internal_error("the debug info stream is truncated"))?;
         self.pos += 1;
         Ok(value)
     }
@@ -160,7 +161,7 @@ impl DebugReader<'_> {
             }
             shift += 7;
             if shift > 35 {
-                return Err(Failure::forward_to_jvm());
+                return Err(internal_error("a LEB128 value in the debug info stream is too long"));
             }
         }
     }
@@ -179,7 +180,7 @@ impl DebugReader<'_> {
                 return Ok(result as i32);
             }
             if shift > 35 {
-                return Err(Failure::forward_to_jvm());
+                return Err(internal_error("a LEB128 value in the debug info stream is too long"));
             }
         }
     }
@@ -188,7 +189,7 @@ impl DebugReader<'_> {
 /// The `LineNumber` events of a method's debug info, sorted by code address like Kotlin's `sortedBy`.
 fn line_events(buf: &[u8], code_off: u32) -> Result<Vec<LineEvent>, Failure> {
     let header = code_off as usize + 8;
-    let field = buf.get(header..header + 4).ok_or_else(Failure::forward_to_jvm)?;
+    let field = buf.get(header..header + 4).ok_or_else(|| internal_error("the code item is truncated"))?;
     let debug_off = u32::from_le_bytes([field[0], field[1], field[2], field[3]]) as usize;
     if debug_off == 0 {
         return Ok(Vec::new());
@@ -274,7 +275,7 @@ impl Resolver<'_> {
             return Ok(Location { code_offset: offset, instruction: own.text(index, true)? });
         }
         let located = Disassembly::new(dex, class_descriptor, &entry, false)?;
-        let position = (0..located.len()).find(|i| located.insn(*i).offset == offset).ok_or_else(Failure::forward_to_jvm)?;
+        let position = (0..located.len()).find(|i| located.insn(*i).offset == offset).ok_or_else(|| internal_error("the method has no instruction at the requested code offset"))?;
         Ok(Location { code_offset: offset, instruction: located.text(position, true)? })
     }
 }
@@ -304,11 +305,10 @@ fn resolve_frame(resolver: &Resolver<'_>, parsed: &ParsedFrame, original_line: &
         if let Some(line) = parsed.line_number {
             let mut decoded: Option<Disassembly<'_>> = None;
             if method.entry.code_off != 0 {
-                let buf = method.dex.raw_buffer().ok_or_else(Failure::forward_to_jvm)?;
+                let buf = method.dex.raw_buffer().ok_or_else(|| internal_error("the DEX has no backing buffer"))?;
                 let events = line_events(buf, method.entry.code_off)?;
                 if !events.is_empty() {
-                    let own = Disassembly::new(method.dex, &parsed.class_descriptor, &method.entry, false)
-                        .map_err(|_| Failure::forward_to_jvm())?;
+                    let own = Disassembly::new(method.dex, &parsed.class_descriptor, &method.entry, false)?;
                     let mut next_event = 0;
                     let mut active: Option<i32> = None;
                     for index in 0..own.len() {
@@ -327,8 +327,7 @@ fn resolve_frame(resolver: &Resolver<'_>, parsed: &ParsedFrame, original_line: &
             if locations.is_empty() && unknown_source && method.entry.code_off != 0 {
                 let own = match decoded {
                     Some(own) => own,
-                    None => Disassembly::new(method.dex, &parsed.class_descriptor, &method.entry, false)
-                        .map_err(|_| Failure::forward_to_jvm())?,
+                    None => Disassembly::new(method.dex, &parsed.class_descriptor, &method.entry, false)?,
                 };
                 if let Some(index) = (0..own.len()).find(|i| i64::from(own.insn(*i).offset) == i64::from(line)) {
                     locations.push(resolver.instruction_at(&parsed.class_descriptor, method, &own, index)?);

@@ -13,8 +13,8 @@ use reseam_dex::{DexFile, MethodIdx, RefQuery};
 use serde_json::{Value, json};
 
 use super::{
-    Descriptor, RefId, RefKind, api20_hazard_opcode, class_descriptor, decode_code, exact_id, field_symbol, info_of,
-    locate, method_symbol, ref_of,
+    Descriptor, RefId, RefKind, api20_hazard_opcode, class_descriptor, decode_code, exact_id, field_symbol, locate,
+    method_symbol, rows,
 };
 use crate::server::apk::LoadedApk;
 use crate::server::commands::opcodes::{self, ReferenceKind};
@@ -536,15 +536,16 @@ impl ApkGraph<'_> {
         for loaded_entry in &self.loaded.entries {
             let dex = &loaded_entry.dex;
             let Some(id) = exact_id(dex, descriptor) else { continue };
-            let Ok(located) = locate(dex, id, self.apk) else { continue };
+            let Ok(located) = locate(self.loaded, dex, id, self.apk) else { continue };
             for found in located {
                 let Ok(Some(code)) = decode_code(dex, found.class_idx, found.position, found.kind, self.apk) else {
                     continue;
                 };
                 let caller = method_symbol(dex, found.method);
-                for (index, insn) in code.instructions().iter().enumerate() {
-                    let Ok(info) = info_of(insn) else { continue };
-                    if ref_of(insn, info.reference) != Some(id) {
+                let Ok(rows) = rows(&code) else { continue };
+                for (index, row) in rows.iter().enumerate() {
+                    let info = row.info;
+                    if row.reference != Some(id) {
                         continue;
                     }
                     let access = if info.name.contains("GET") { "get" } else { "put" };

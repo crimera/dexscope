@@ -3,16 +3,20 @@
 //!
 //! Unlike the inspect decoder this one never fails on a width or register problem: it only reports
 //! what dexlib2 would hand to the verifier (the verifier turns widths and registers into
-//! diagnostics itself). A read past the DEX buffer, a pool index above `i32::MAX`, and the
-//! `throw-verification-error` / `invoke-polymorphic` formats are answered with
-//! `Failure::forward_to_jvm()`, because dexlib2 throws exception text there that is not reproducible.
+//! diagnostics itself). A pool index above `i32::MAX` is reported with dexlib2's own text. A read past
+//! the DEX buffer is `INTERNAL_ERROR` like the JVM's uncaught `ArrayIndexOutOfBoundsException`; the text
+//! is `Index N out of bounds for length L`, which is Java's wording for the first byte past the end but
+//! may name a different byte than dexlib2's multi-byte read would.
+//!
+//! INTENTIONAL DIVERGENCE FROM THE JVM: 0xfa-0xff decode as `invoke-polymorphic(/range)`,
+//! `invoke-custom(/range)`, `const-method-handle` and `const-method-type` (see `opcodes.rs`).
 
 use super::super::opcodes::{Format, OpcodeInfo, ReferenceKind, dexlib2_opcode_info};
 use crate::server::wire::Failure;
 
 /// The register operands of an instruction, as dexlib2's register interfaces expose them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Shape {
+pub(crate) enum Shape {
     None,
     One(u32),
     Two(u32, u32),
@@ -24,20 +28,20 @@ pub(super) enum Shape {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Literal {
+pub(crate) enum Literal {
     Narrow(i32),
     Wide(i64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Ref {
+pub(crate) struct Ref {
     pub kind: ReferenceKind,
     pub index: u32,
 }
 
 /// Payload pseudo-instructions. Only the header is read; element data is read on demand.
 #[derive(Clone, Copy, Debug)]
-pub(super) enum Payload {
+pub(crate) enum Payload {
     None,
     Array { width: u16 },
     /// `position` is the start of the payload instruction.
@@ -46,7 +50,7 @@ pub(super) enum Payload {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct VInsn {
+pub(crate) struct VInsn {
     pub info: &'static OpcodeInfo,
     /// `instruction.codeUnits`, as Java `int` arithmetic gives it.
     pub units: i32,
@@ -69,13 +73,13 @@ pub(super) struct VInsn {
 
 /// An exception dexlib2 throws while reading an instruction.
 #[derive(Clone, Copy, Debug)]
-pub(super) enum WalkError {
+pub(crate) enum WalkError {
     SmallUint(usize),
     ArrayOverflow,
 }
 
 impl WalkError {
-    pub(super) fn message(self) -> String {
+    pub(crate) fn message(self) -> String {
         match self {
             WalkError::SmallUint(offset) => {
                 format!("Encountered small uint that is out of range at offset 0x{offset:x}")
@@ -85,8 +89,24 @@ impl WalkError {
     }
 }
 
+/// An uncaught JVM exception: `INTERNAL_ERROR` with status 500.
+pub(crate) fn internal(message: &str) -> Failure {
+    let message: String = message.chars().take(500).collect();
+    Failure::new(
+        "INTERNAL_ERROR",
+        format!("Request failed unexpectedly: {message}"),
+        "Retry the request; if it persists, inspect the daemon log.",
+    )
+    .status(500)
+}
+
+/// `Math.addExact` and friends on an offset that overflows.
+pub(crate) fn overflow() -> Failure {
+    internal("integer overflow")
+}
+
 /// The failure dexlib2's `readSmallUint` raises for a pool index above `i32::MAX`.
-pub(super) fn small_uint_failure(offset: usize) -> Failure {
+pub(crate) fn small_uint_failure(offset: usize) -> Failure {
     Failure::new(
         "INTERNAL_ERROR",
         format!("Request failed unexpectedly: Encountered small uint that is out of range at offset 0x{offset:x}"),
@@ -96,24 +116,25 @@ pub(super) fn small_uint_failure(offset: usize) -> Failure {
 }
 
 impl VInsn {
-    pub(super) fn is_payload(&self) -> bool {
+    pub(crate) fn is_payload(&self) -> bool {
         matches!(self.payload, Payload::Array { .. } | Payload::Packed { .. } | Payload::Sparse { .. })
     }
 }
 
-/// Bounds-checked little-endian reads; a read past the buffer forwards to the JVM.
+/// Bounds-checked little-endian reads; a read past the buffer is the JVM's `ArrayIndexOutOfBoundsException`.
 #[derive(Clone, Copy)]
-pub(super) struct Reader<'a> {
+pub(crate) struct Reader<'a> {
     pub buf: &'a [u8],
 }
 
 impl Reader<'_> {
     fn bytes(&self, position: usize, len: usize) -> Result<&[u8], Failure> {
-        let end = position.checked_add(len).ok_or_else(Failure::forward_to_jvm)?;
-        self.buf.get(position..end).ok_or_else(Failure::forward_to_jvm)
+        let out_of_bounds = || internal(&format!("Index {} out of bounds for length {}", position.max(self.buf.len()), self.buf.len()));
+        let end = position.checked_add(len).ok_or_else(out_of_bounds)?;
+        self.buf.get(position..end).ok_or_else(out_of_bounds)
     }
 
-    pub(super) fn u8(&self, position: usize) -> Result<u8, Failure> {
+    pub(crate) fn u8(&self, position: usize) -> Result<u8, Failure> {
         Ok(self.bytes(position, 1)?[0])
     }
 
@@ -121,7 +142,7 @@ impl Reader<'_> {
         Ok(self.u8(position)? as i8)
     }
 
-    pub(super) fn u16(&self, position: usize) -> Result<u16, Failure> {
+    pub(crate) fn u16(&self, position: usize) -> Result<u16, Failure> {
         let b = self.bytes(position, 2)?;
         Ok(u16::from_le_bytes([b[0], b[1]]))
     }
@@ -130,12 +151,12 @@ impl Reader<'_> {
         Ok(self.u16(position)? as i16)
     }
 
-    pub(super) fn i32(&self, position: usize) -> Result<i32, Failure> {
+    pub(crate) fn i32(&self, position: usize) -> Result<i32, Failure> {
         let b = self.bytes(position, 4)?;
         Ok(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
-    pub(super) fn u32(&self, position: usize) -> Result<u32, Failure> {
+    pub(crate) fn u32(&self, position: usize) -> Result<u32, Failure> {
         Ok(self.i32(position)? as u32)
     }
 
@@ -151,7 +172,7 @@ fn nop() -> &'static OpcodeInfo {
 }
 
 /// `DexBackedInstruction.readFrom` at `position`.
-pub(super) fn decode_one(reader: &Reader<'_>, position: usize) -> Result<VInsn, Failure> {
+pub(crate) fn decode_one(reader: &Reader<'_>, position: usize) -> Result<VInsn, Failure> {
     let unit = reader.u16(position)?;
     let value = if unit & 0xff == 0 { unit } else { unit & 0xff };
     let Some(info) = dexlib2_opcode_info(value) else {
@@ -206,7 +227,27 @@ pub(super) fn decode_one(reader: &Reader<'_>, position: usize) -> Result<VInsn, 
             };
             insn.reference = Some(Ref { kind, index: u32::from(reader.u16(position + 2)?) });
         }
-        Format::F45cc | Format::F4rcc => return Err(Failure::forward_to_jvm()),
+        Format::F45cc => {
+            // `Instruction45cc`: five-register layout, the method at +2, the prototype at +6.
+            let byte = b1()?;
+            let count = byte >> 4;
+            let nibbles = reader.u16(position + 4)?;
+            let regs = [
+                u32::from(nibbles & 0xf),
+                u32::from((nibbles >> 4) & 0xf),
+                u32::from((nibbles >> 8) & 0xf),
+                u32::from((nibbles >> 12) & 0xf),
+                u32::from(byte & 0xf),
+            ];
+            insn.shape = Shape::Five { count, regs };
+            insn.reference = reference(u32::from(reader.u16(position + 2)?));
+            reader.u16(position + 6)?;
+        }
+        Format::F4rcc => {
+            insn.shape = Shape::Range { start: u32::from(reader.u16(position + 4)?), count: u32::from(b1()?) };
+            insn.reference = reference(u32::from(reader.u16(position + 2)?));
+            reader.u16(position + 6)?;
+        }
         Format::F20t => insn.branch = Some(i32::from(reader.i16(position + 2)?)),
         Format::F21c => {
             insn.shape = Shape::One(u32::from(b1()?));
@@ -350,7 +391,7 @@ pub(super) fn decode_one(reader: &Reader<'_>, position: usize) -> Result<VInsn, 
 }
 
 /// The relative target offsets of a switch payload, in element order (`element.offset`).
-pub(super) fn switch_offsets(reader: &Reader<'_>, payload: Payload) -> Result<Vec<i32>, Failure> {
+pub(crate) fn switch_offsets(reader: &Reader<'_>, payload: Payload) -> Result<Vec<i32>, Failure> {
     match payload {
         Payload::Packed { count, position } => {
             (0..usize::from(count)).map(|element| reader.i32(position + 8 + element * 4)).collect()
@@ -360,5 +401,38 @@ pub(super) fn switch_offsets(reader: &Reader<'_>, payload: Payload) -> Result<Ve
             (0..usize::from(count)).map(|element| reader.i32(base + element * 4)).collect()
         }
         _ => Ok(Vec::new()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn units(words: &[u16]) -> Vec<u8> {
+        words.iter().flat_map(|word| word.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn invoke_polymorphic_is_decoded_as_its_real_form() {
+        // invoke-polymorphic {v0, v1}, method@5, proto@3
+        let buf = units(&[0x20fa, 0x0005, 0x0010, 0x0003]);
+        let insn = decode_one(&Reader { buf: &buf }, 0).unwrap();
+        assert_eq!(insn.info.smali, "invoke-polymorphic");
+        assert_eq!(insn.units, 4);
+        assert!(matches!(insn.shape, Shape::Five { count: 2, regs } if regs[0] == 0 && regs[1] == 1));
+        assert_eq!(insn.reference, Some(Ref { kind: ReferenceKind::Method, index: 5 }));
+        // invoke-polymorphic/range {v2 .. v4}, method@7, proto@1
+        let buf = units(&[0x03fb, 0x0007, 0x0002, 0x0001]);
+        let insn = decode_one(&Reader { buf: &buf }, 0).unwrap();
+        assert_eq!(insn.info.smali, "invoke-polymorphic/range");
+        assert!(matches!(insn.shape, Shape::Range { start: 2, count: 3 }));
+    }
+
+    #[test]
+    fn a_read_past_the_buffer_is_an_internal_error() {
+        let buf = units(&[0x0014]);
+        let failure = decode_one(&Reader { buf: &buf }, 0).unwrap_err();
+        assert_eq!(failure.code, "INTERNAL_ERROR");
+        assert_eq!(failure.status, 500);
     }
 }

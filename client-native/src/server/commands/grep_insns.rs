@@ -2,8 +2,8 @@
 //!
 //! Ports `GrepInstructions.search`. Classes are filtered by descriptor before anything is decoded, and
 //! methods are decoded one at a time in sorted order, so a search stops reading the APK as soon as the
-//! limit is exceeded. A pattern the Rust `regex` crate rejects is answered by the JVM through
-//! `Failure::forward_to_jvm` (it may be valid Java, and Java's syntax error text cannot be reproduced).
+//! limit is exceeded. A pattern the `regex_compat` engines reject is `INVALID_ARGUMENT`; the syntax error
+//! text is ours, not Java's.
 
 use serde_json::{Value, json};
 

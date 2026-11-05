@@ -8,14 +8,14 @@
 //! materializing either instruction list) and keeps only the first `MAX_DIFF_METHODS` modified methods.
 
 mod analysis;
-mod decode;
+pub(crate) mod decode;
 
 use std::collections::HashMap;
 
 use serde_json::{Value, json};
 
 use self::analysis::{Abort, Deadline, MethodResult, Status, invalid_index, timeout_result, verify_method_body};
-use self::decode::{Reader, Ref, Shape, VInsn, decode_one, small_uint_failure};
+use self::decode::{Reader, Ref, Shape, VInsn, decode_one, internal, overflow, small_uint_failure};
 use super::disasm::{MethodEntry, class_methods, split_method_arguments, utf16_cmp};
 use super::opcodes::ReferenceKind;
 use super::trace_arg::class_descriptor_argument;
@@ -238,7 +238,19 @@ fn reference_key(dex: &reseam_dex::DexFile, reference: Ref) -> Result<String, Fa
         ReferenceKind::Type => return Err(invalid_index("type", reference.index, dex.types().len())),
         ReferenceKind::Field => return Err(invalid_index("field", reference.index, dex.fields().len())),
         ReferenceKind::Method => return Err(invalid_index("method", reference.index, dex.methods().len())),
-        _ => return Err(Failure::forward_to_jvm()),
+        ReferenceKind::MethodProto if index < dex.prototypes().len() => {
+            dex.proto_descriptor(&dex.proto(reseam_dex::ProtoIdx(reference.index)))
+        }
+        ReferenceKind::MethodHandle if index < dex.method_handles().len() => {
+            super::disasm::method_handle_text(dex, reseam_dex::MethodHandleIdx(reference.index)).map_err(|error| internal(&error))?
+        }
+        ReferenceKind::CallSite if index < dex.call_sites().len() => {
+            super::disasm::call_site_text(dex, reseam_dex::CallSiteIdx(reference.index)).map_err(|error| internal(&error))?
+        }
+        ReferenceKind::MethodProto => return Err(invalid_index("method proto", reference.index, dex.prototypes().len())),
+        ReferenceKind::MethodHandle => return Err(invalid_index("method handle", reference.index, dex.method_handles().len())),
+        ReferenceKind::CallSite => return Err(invalid_index("call site", reference.index, dex.call_sites().len())),
+        ReferenceKind::None => String::new(),
     })
 }
 
@@ -298,8 +310,8 @@ fn method_modified(
         (false, true) | (true, false) => return Ok(true),
         _ => {}
     }
-    let source_buf = source_dex.raw_buffer().ok_or_else(Failure::forward_to_jvm)?;
-    let target_buf = target_dex.raw_buffer().ok_or_else(Failure::forward_to_jvm)?;
+    let source_buf = source_dex.raw_buffer().ok_or_else(|| internal("the DEX has no backing buffer"))?;
+    let target_buf = target_dex.raw_buffer().ok_or_else(|| internal("the DEX has no backing buffer"))?;
     let (source_reader, target_reader) = (Reader { buf: source_buf }, Reader { buf: target_buf });
     let (source_off, target_off) = (source.code_off as usize, target.code_off as usize);
     if source_reader.u16(source_off)? != target_reader.u16(target_off)? {
@@ -322,7 +334,7 @@ fn method_modified(
             return Ok(true);
         }
         if left.units <= 0 || right.units <= 0 {
-            return Err(Failure::forward_to_jvm());
+            return Err(internal("instruction width is not positive; the instruction stream cannot advance"));
         }
         source_pos += left.units as usize * 2;
         target_pos += right.units as usize * 2;
@@ -352,7 +364,7 @@ fn walk_check(insn: &VInsn, position: usize, end: usize, method_name: &dyn Fn() 
 
 fn code_end(reader: &Reader<'_>, code_off: usize) -> Result<usize, Failure> {
     let size = reader.u32(code_off + 12)? as usize;
-    size.checked_mul(2).and_then(|bytes| (code_off + 16).checked_add(bytes)).ok_or_else(Failure::forward_to_jvm)
+    size.checked_mul(2).and_then(|bytes| (code_off + 16).checked_add(bytes)).ok_or_else(overflow)
 }
 
 struct DiffResult {

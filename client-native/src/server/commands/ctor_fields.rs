@@ -119,7 +119,7 @@ fn map_constructor(dex: &DexFile, class_descriptor: &str, facts: &Facts, body: &
         if info.reference != ReferenceKind::Field {
             continue;
         }
-        let Some(field) = body.instruction(index).field_ref() else {
+        let Some(field) = body.field_ref(index) else {
             continue;
         };
         let id = dex.field_id(field);

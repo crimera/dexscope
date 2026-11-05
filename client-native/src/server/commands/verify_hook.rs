@@ -3,10 +3,10 @@
 //! Ports `VerifyHook.verify` and the `verify_hook` arm of `DaemonServer.kt`. The method is rendered
 //! the way `inspect_method --all` does and each `--expect` regex is tried against every instruction
 //! text. Instructions are matched as they are rendered, so only the hits are kept in memory. A pattern
-//! the Rust `regex` crate rejects is answered by the JVM through `Failure::forward_to_jvm` (it may be
-//! valid Java, and Java's syntax error text cannot be reproduced).
+//! the `regex_compat` engines reject is `INVALID_ARGUMENT`, as for Java's `PatternSyntaxException`; the
+//! syntax error text is ours, not Java's.
 
-use regex::Regex;
+use super::regex_compat::CompatRegex as Regex;
 use serde_json::{Value, json};
 
 use super::disasm::{Disassembly, split_method_arguments};
@@ -46,7 +46,10 @@ pub fn verify_hook(ctx: &Ctx, args: &Args) -> CommandResult {
     }
     let mut compiled = Vec::with_capacity(expectations.len());
     for pattern in &expectations {
-        compiled.push(Regex::new(pattern).map_err(|_| Failure::forward_to_jvm())?);
+        compiled.push(Regex::new(pattern, false).map_err(|message| {
+            let detail = java_syntax_message(pattern).unwrap_or(message);
+            invalid(&format!("--expect '{pattern}' is not a valid regular expression: {detail}"))
+        })?);
     }
 
     let request = Request {
@@ -120,4 +123,70 @@ pub fn verify_hook(ctx: &Ctx, args: &Args) -> CommandResult {
             .collect::<Vec<Value>>(),
     });
     Ok(DispatchResult::new(structured, compact))
+}
+
+/// Java's `PatternSyntaxException.getMessage` for the syntax errors a pattern most often has: an unclosed
+/// group or character class, an unmatched `)`, and a dangling `*`, `+` or `?`. Any other error keeps the
+/// message of our own engine, since Java's wording for it is not reproduced.
+fn java_syntax_message(pattern: &str) -> Option<String> {
+    let chars: Vec<char> = pattern.chars().collect();
+    let length = chars.len();
+    let (description, index): (String, isize) = 'scan: {
+        let (mut depth, mut in_class, mut at) = (0usize, false, 0usize);
+        while at < length {
+            let c = chars[at];
+            if c == '\\' {
+                at += 2;
+                continue;
+            }
+            if in_class {
+                in_class = c != ']';
+            } else {
+                match c {
+                    '[' => in_class = true,
+                    '(' => depth += 1,
+                    ')' if depth == 0 => break 'scan ("Unmatched closing ')'".to_string(), at as isize - 1),
+                    ')' => depth -= 1,
+                    '*' | '+' | '?' if at == 0 || chars[at - 1] == '|' || (chars[at - 1] == '(' && c != '?') => {
+                        break 'scan (format!("Dangling meta character '{c}'"), at as isize);
+                    }
+                    _ => {}
+                }
+            }
+            at += 1;
+        }
+        if in_class {
+            break 'scan ("Unclosed character class".to_string(), length as isize - 1);
+        }
+        if depth > 0 {
+            break 'scan ("Unclosed group".to_string(), length as isize);
+        }
+        return None;
+    };
+    let mut message = description;
+    if index >= 0 {
+        message.push_str(&format!(" near index {index}"));
+    }
+    message.push('\n');
+    message.push_str(pattern);
+    if index >= 0 && (index as usize) < length {
+        message.push('\n');
+        message.push_str(&" ".repeat(index as usize));
+        message.push('^');
+    }
+    Some(message)
+}
+
+#[cfg(test)]
+mod java_message_tests {
+    use super::java_syntax_message;
+
+    #[test]
+    fn mirrors_java_pattern_syntax_exception_text() {
+        assert_eq!(java_syntax_message("(").as_deref(), Some("Unclosed group near index 1\n("));
+        assert_eq!(java_syntax_message("[ab").as_deref(), Some("Unclosed character class near index 2\n[ab\n  ^"));
+        assert_eq!(java_syntax_message("a)").as_deref(), Some("Unmatched closing ')' near index 0\na)\n^"));
+        assert_eq!(java_syntax_message("*a").as_deref(), Some("Dangling meta character '*' near index 0\n*a\n^"));
+        assert_eq!(java_syntax_message("a(b)"), None);
+    }
 }

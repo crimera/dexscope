@@ -47,3 +47,5 @@
 {"name": "xref_kind_string_table", "request": {"cmd": "find_references", "apk": "${YT}", "args": {"target": "Content-Type", "kind": "string", "limit": 2, "table": true}}}
 {"name": "xref_alias_command", "request": {"cmd": "xref", "apk": "${YT}", "args": {"target": "Ljava/lang/String;->length()I", "limit": 3}}}
 {"name": "xref_incoming_opcode_smali_spelling", "request": {"cmd": "find_references", "apk": "${YT}", "args": {"target": "Ljava/lang/String;->length()I", "opcode_filter": ["invoke-virtual/range"], "limit": 5}}}
+{"name": "ops_xref_caller_outgoing", "request": {"cmd": "find_references", "apk": "${FIX2}", "args": {"target": "Lfix/Ops;->caller()I", "direction": "outgoing"}}}
+{"name": "ops_xref_packed_outgoing", "request": {"cmd": "find_references", "apk": "${FIX2}", "args": {"target": "Lfix/Ops;->packed(Lfix/Color;)I", "direction": "outgoing"}}}

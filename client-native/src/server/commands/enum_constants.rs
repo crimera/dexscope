@@ -14,11 +14,12 @@ use reseam_dex::{AccessFlags, DexFile, EncodedField};
 use serde_json::{Value, json};
 
 use super::cfg::Body;
+use super::disasm::internal_error;
 use super::opcodes::ReferenceKind;
 use super::trace_arg::{class_descriptor_argument, decode_slot, kotlin_is_whitespace, method_name, method_slots};
 use crate::server::Ctx;
 use crate::server::apk::ClassRef;
-use crate::server::wire::{Args, CommandResult, DispatchResult, Failure};
+use crate::server::wire::{Args, CommandResult, DispatchResult, Failure, safe_message};
 
 const ENUM_DESCRIPTOR: &str = "Ljava/lang/Enum;";
 
@@ -93,6 +94,7 @@ fn invalid(message: &str) -> Failure {
     )
 }
 
+#[derive(Clone)]
 pub(super) struct EnumConstant {
     pub ordinal: i32,
     pub name: String,
@@ -120,14 +122,17 @@ fn class_fields(dex: &DexFile, class: ClassRef) -> Result<Vec<EncodedField>, Fai
             data.static_fields.iter().chain(&data.instance_fields).cloned().collect()
         }));
     }
-    let skeleton = dex.class_skeleton(class.index).map_err(|_| Failure::forward_to_jvm())?;
+    let skeleton = dex.class_skeleton(class.index).map_err(|error| {
+        // Uncaught in the JVM: dexlib2 throws while listing the class's fields.
+        internal_error(&format!("Could not read DEX class data: {}", safe_message(&error.to_string())))
+    })?;
     Ok(skeleton.map_or_else(Vec::new, |skeleton| {
         skeleton.static_fields.into_iter().chain(skeleton.instance_fields).collect()
     }))
 }
 
 /// `EnumConstantIndex.constants(classDef)` for a class that directly extends `java.lang.Enum`.
-fn constants(dex: &DexFile, class: ClassRef, descriptor: &str) -> Result<Vec<EnumConstant>, Failure> {
+pub(super) fn constants(dex: &DexFile, class: ClassRef, descriptor: &str) -> Result<Vec<EnumConstant>, Failure> {
     let static_enum_fields: Vec<String> = class_fields(dex, class)?
         .into_iter()
         .filter_map(|field| {
@@ -196,7 +201,7 @@ fn constants(dex: &DexFile, class: ClassRef, descriptor: &str) -> Result<Vec<Enu
 
         if let Some(destination) = destination {
             if name == "NEW_INSTANCE" {
-                let ty = instruction.type_ref().map(|ty| dex.type_descriptor(ty));
+                let ty = body.type_ref(index).map(|ty| dex.type_descriptor(ty));
                 if ty.as_deref() == Some(descriptor) {
                     let id = next_object_id;
                     next_object_id += 1;
@@ -215,7 +220,7 @@ fn constants(dex: &DexFile, class: ClassRef, descriptor: &str) -> Result<Vec<Enu
         }
 
         if info.reference == ReferenceKind::Method && name.starts_with("INVOKE") {
-            if let Some(method) = instruction.method_ref() {
+            if let Some(method) = body.method_ref(index) {
                 let id = dex.method_id(method);
                 let parameters: Vec<String> = dex
                     .proto(id.proto)
@@ -253,7 +258,7 @@ fn constants(dex: &DexFile, class: ClassRef, descriptor: &str) -> Result<Vec<Enu
         }
 
         if name.starts_with("SPUT") && !operands.is_empty() && info.reference == ReferenceKind::Field {
-            if let Some(field) = instruction.field_ref() {
+            if let Some(field) = body.field_ref(index) {
                 let id = dex.field_id(field);
                 let field_name = dex.strings().get(id.name);
                 let data = match values.get(&operands[0]) {
@@ -286,7 +291,7 @@ fn constants(dex: &DexFile, class: ClassRef, descriptor: &str) -> Result<Vec<Enu
 
 /// Whether an opcode's dexlib2 instruction implements `NarrowLiteralInstruction`: formats 11n, 21s,
 /// 31i, and 21ih. That includes `const-wide/16` and `const-wide/32`, which share formats 21s and 31i.
-fn is_narrow_literal(name: &str) -> bool {
+pub(super) fn is_narrow_literal(name: &str) -> bool {
     matches!(name, "CONST_4" | "CONST_16" | "CONST" | "CONST_HIGH16" | "CONST_WIDE_16" | "CONST_WIDE_32")
 }
 
@@ -307,7 +312,7 @@ fn factory_constant(parameters: &[String], arguments: &[u32], values: &HashMap<u
 
 /// `invokeArgumentStarts`: the first register of the receiver and of each argument. A missing
 /// register is skipped, not padded, as in Kotlin.
-fn invoke_argument_starts(name: &str, registers: &[u32], parameters: &[String]) -> Vec<u32> {
+pub(super) fn invoke_argument_starts(name: &str, registers: &[u32], parameters: &[String]) -> Vec<u32> {
     let is_static = name.starts_with("INVOKE_STATIC");
     let mut cursor = if is_static { 0 } else { 1 };
     let mut result = Vec::with_capacity(parameters.len() + 1);
