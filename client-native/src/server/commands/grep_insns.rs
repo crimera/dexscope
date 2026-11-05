@@ -65,7 +65,10 @@ pub fn grep_insns(ctx: &Ctx, args: &Args) -> CommandResult {
     if !(1..=MAX_LIMIT).contains(&limit) {
         return Err(invalid(&format!("--limit must be between 1 and {MAX_LIMIT}.")));
     }
-    let matcher = compile_pattern(&pattern)?;
+    let matcher = compile_pattern(&pattern).map_err(|mut failure| {
+        failure.recovery = "Correct the regular expression and retry.".to_string();
+        failure
+    })?;
 
     let loaded = ctx.repo.load(&apk)?;
     let wanted = format!("L{prefix}");
