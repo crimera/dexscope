@@ -8,7 +8,7 @@
 use crate::server::Ctx;
 use crate::server::apk::{ClassRef, LoadedApk};
 use crate::server::wire::{Args, CommandResult, DispatchResult, Failure, compact_no_matches, safe_message};
-use regex::Regex;
+use super::regex_compat::CompatRegex;
 use serde_json::json;
 
 const DEFAULT_LIMIT: i32 = 25;
@@ -77,7 +77,7 @@ enum Matcher {
     Contains(Forms),
     Prefix(Forms),
     Exact(Forms),
-    Regex(Regex),
+    Regex(CompatRegex),
 }
 
 impl Matcher {
@@ -280,9 +280,11 @@ fn descriptor_matcher(query: Option<&str>, mode: MatchMode) -> Result<Option<Mat
         MatchMode::Contains => Matcher::Contains(Forms::new(query)),
         MatchMode::Prefix => Matcher::Prefix(Forms::new(query)),
         MatchMode::Exact => Matcher::Exact(Forms::new(query)),
-        // Java and Rust regex syntax differ, so the JVM daemon answers requests the
-        // Rust engine cannot compile. It gives the canonical INVALID_REGEX message.
-        MatchMode::Regex => Matcher::Regex(Regex::new(query).map_err(|_| Failure::forward_to_jvm())?),
+        MatchMode::Regex => Matcher::Regex(CompatRegex::compile_or_invalid(
+            query,
+            false,
+            "Correct the regex syntax or use contains, prefix, or exact matching.",
+        )?),
     };
     Ok(Some(matcher))
 }
@@ -511,9 +513,9 @@ mod tests {
     }
 
     #[test]
-    fn regex_that_rust_cannot_compile_forwards_to_jvm() {
-        let error = descriptor_matcher(Some("([unclosed"), MatchMode::Regex).err();
-        assert!(error.is_some_and(|f| f.is_forward()));
+    fn invalid_regex_is_a_native_error() {
+        let error = descriptor_matcher(Some("([unclosed"), MatchMode::Regex).err().unwrap();
+        assert_eq!(error.code, "INVALID_REGEX");
     }
 
     #[test]

@@ -14,6 +14,6 @@ Start the native side with a different command, for example a JVM-vs-JVM sanity 
 
 Both daemons run with `DEXSCOPE_INDEX_HOME` set to a fresh directory under the run dir and `DEXSCOPE_INDEX_MAX_BYTES=1`, so the persistent index never completes and results always come from the in-memory path. Java ignores `HOME` for its cache, so without this the shared `~/.cache/dexscope` index would leak into the output.
 
-Cases are JSON Lines in `cases/*.jsonl`: `{"name": ..., "request": {...}, "normalize": [[from, to], ...]}`. `${YT}`, `${YTM}`, and `${YTMSPLIT}` are replaced with the `--apk` paths (`YTMSPLIT` is the no-DEX split bundle). `parity.py` sets `format` itself, so each case runs in both compact and json.
+Cases are JSON Lines in `cases/*.jsonl`: `{"name": ..., "request": {...}, "normalize": [[from, to], ...]}`. `${YT}`, `${YTM}`, `${YTMSPLIT}`, and `${FIX}` are replaced with the `--apk` paths (`YTMSPLIT` is the no-DEX split bundle; `FIX` is `fixtures/registers.apk`, a tiny generated APK with Compose, Kotlin `$default`, wide-parameter, huge-frame, abstract/native, and duplicate-class methods, rebuilt by `fixtures/make-fixture.sh`). `parity.py` sets `format` itself, so each case runs in both compact and json.
 
 Output is one `PASS`/`FAIL name [format]` line per case and format, with timing per side. A failure prints the first differing byte and up to 40 diff lines. The exit code is 1 if anything fails.

@@ -10,6 +10,8 @@
 #[allow(dead_code)]
 pub mod apk;
 pub mod commands;
+pub mod handles;
+pub mod index;
 pub mod proxy;
 #[allow(dead_code)]
 pub mod wire;
@@ -49,6 +51,7 @@ pub struct Ctx {
     pub repo: apk::Repository,
     pub socket_path: PathBuf,
     pub jvm: proxy::Sidecar,
+    pub handles: handles::Table,
 }
 
 struct Options {
@@ -84,6 +87,7 @@ pub fn run(args: &[String]) -> i32 {
     let jvm = proxy::Sidecar::new(&socket, jvm_args);
     let ctx = Arc::new(Ctx {
         repo: apk::Repository::new(options.max_cached),
+        handles: handles::Table::load(&socket),
         socket_path: socket,
         jvm,
     });
@@ -460,7 +464,48 @@ fn write_response(stream: &mut UnixStream, payload: String) -> io::Result<()> {
 /// Answers one request line. Returns the encoded response and whether the daemon should stop.
 pub fn handle_line(ctx: &Ctx, line: &str) -> (String, bool) {
     let _activity = Activity::begin();
-    let Some(request) = wire::parse_request(line) else {
+    let request = wire::parse_request(line);
+    let hints = request.as_ref().is_some_and(wants_hints);
+    // The JVM sidecar never sees the opt-in flag.
+    let forwarded = if hints { strip_hints(line) } else { line.to_string() };
+    let (payload, shutdown) = dispatch_line(ctx, &forwarded, request.as_ref());
+    if hints {
+        return (annotate_response(ctx, payload), shutdown);
+    }
+    (payload, shutdown)
+}
+
+/// True when the request opted in with `args.hints == true` and asked for compact output of a command whose
+/// output is not meant to stay machine-valid (source listings, raw XML).
+fn wants_hints(request: &Request) -> bool {
+    if request.format != Format::Compact || request.args.get("hints") != Some(&Value::Bool(true)) {
+        return false;
+    }
+    let command = wire::canonical_command(&request.command);
+    if matches!(command.as_str(), "smali" | "dump_class" | "jadx") {
+        return false;
+    }
+    !(command == "manifest" && request.args.get("type").and_then(Value::as_str) == Some("xml"))
+}
+
+/// Removes `args.hints` from a request line. A line that cannot be re-parsed is returned unchanged.
+fn strip_hints(line: &str) -> String {
+    let Ok(Value::Object(mut root)) = serde_json::from_str::<Value>(line) else { return line.to_string() };
+    if let Some(Value::Object(args)) = root.get_mut("args") {
+        args.shift_remove("hints");
+    }
+    serde_json::to_string(&Value::Object(root)).unwrap_or_else(|_| line.to_string())
+}
+
+fn annotate_response(ctx: &Ctx, payload: String) -> String {
+    match payload.strip_prefix("OK 200\n") {
+        Some(body) => format!("OK 200\n{}", ctx.handles.annotate(body)),
+        None => payload,
+    }
+}
+
+fn dispatch_line(ctx: &Ctx, line: &str, request: Option<&Request>) -> (String, bool) {
+    let Some(request) = request else {
         let format = if line.contains("\"format\":\"json\"") { Format::Json } else { Format::Compact };
         return (forward_or_unavailable(ctx, line, &Value::Null, format), false);
     };
@@ -482,13 +527,21 @@ pub fn handle_line(ctx: &Ctx, line: &str) -> (String, bool) {
             }
             Ok(DispatchResult::new(json!({"status": "CACHE_CLEARED"}), "CACHE_CLEARED"))
         }
+        name if index::is_index_command(name) => run_guarded(|| index::run(ctx, name, &request.args)),
         _ => match commands::lookup_whole(&command) {
-            Some(op) => run_whole(ctx, &request, op),
+            Some(op) => run_whole(ctx, request, op),
             None => match commands::lookup(&command) {
-                Some(op) => run_native(ctx, &request, op),
-                None => {
+                Some(op) => run_native(ctx, request, op),
+                None if proxy::NOT_YET_NATIVE.contains(&command.as_str())
+                    || proxy::JVM_ONLY.contains(&command.as_str()) =>
+                {
                     return (forward_or_unavailable(ctx, line, &request.id, request.format), false);
                 }
+                None => Err(Failure::new(
+                    "UNKNOWN_COMMAND",
+                    format!("Unsupported command '{}'.", request.command),
+                    "Use an analysis command, verify_method, verify_class, index_stats, index_list, index_verify, index_gc, index_prewarm, trim_cache, ping, or shutdown.",
+                )),
             },
         },
     };
@@ -497,7 +550,7 @@ pub fn handle_line(ctx: &Ctx, line: &str) -> (String, bool) {
         return (forward_or_unavailable(ctx, line, &request.id, request.format), false);
     }
     let shutdown = matches!(&outcome, Ok(result) if result.shutdown);
-    (encode(&request, outcome), shutdown)
+    (encode(request, outcome), shutdown)
 }
 
 /// Runs a native command under the analysis semaphore, converting a panic into `INTERNAL_ERROR`.
@@ -537,9 +590,15 @@ fn encode(request: &Request, outcome: wire::CommandResult) -> String {
 }
 
 fn forward_or_unavailable(ctx: &Ctx, line: &str, id: &Value, format: Format) -> String {
-    ctx.jvm
-        .forward(line)
-        .unwrap_or_else(|message| jvm_unavailable(id, format, &message))
+    ctx.jvm.forward(line).unwrap_or_else(|message| {
+        let is_jadx = wire::parse_request(line).is_some_and(|r| wire::canonical_command(&r.command) == "jadx");
+        let message = if is_jadx && message.starts_with(proxy::NO_JVM_PREFIX) {
+            "jadx needs Java: install a JDK and dexscope-server (or set DEXSCOPE_SERVER_BIN)".to_string()
+        } else {
+            message
+        };
+        jvm_unavailable(id, format, &message)
+    })
 }
 
 fn jvm_unavailable(id: &Value, format: Format, message: &str) -> String {

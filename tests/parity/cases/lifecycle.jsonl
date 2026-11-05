@@ -1,2 +1,2 @@
-{"name": "ping", "request": {"cmd": "ping"}, "normalize": [["/tmp/dsp-jvm.sock", "/tmp/dsp-nat.sock"]]}
+{"name": "ping", "request": {"cmd": "ping"}, "normalize": [["${JVM_SOCK}", "${NAT_SOCK}"]]}
 {"name": "unknown_command", "request": {"cmd": "no_such_command"}}

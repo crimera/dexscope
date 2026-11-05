@@ -1,0 +1,33 @@
+{"name": "enum_obfuscated_small", "request": {"cmd": "enum", "apk": "${YT}", "args": {"class": "Laacw;"}}}
+{"name": "enum_obfuscated_three", "request": {"cmd": "enum", "apk": "${YT}", "args": {"class": "Laacu;"}}}
+{"name": "enum_obfuscated_large", "request": {"cmd": "enum", "apk": "${YT}", "args": {"class": "Lafsg;"}}}
+{"name": "enum_obfuscated_with_interface", "request": {"cmd": "enum", "apk": "${YT}", "args": {"class": "Labms;"}}}
+{"name": "enum_obfuscated_implements_many", "request": {"cmd": "enum", "apk": "${YT}", "args": {"class": "Lacoq;"}}}
+{"name": "enum_named_java", "request": {"cmd": "enum", "apk": "${YT}", "args": {"class": "Lcom/google/android/libraries/elements/interfaces/AlignItems;"}}}
+{"name": "enum_named_nested", "request": {"cmd": "enum", "apk": "${YT}", "args": {"class": "Lcom/google/android/libraries/blocks/runtime/InPlaceStream$ReadState;"}}}
+{"name": "enum_named_cache_purge", "request": {"cmd": "enum", "apk": "${YT}", "args": {"class": "Lcom/google/android/libraries/elements/interfaces/CachePurgeReason;"}}}
+{"name": "enum_desugared_link_option", "request": {"cmd": "enum", "apk": "${YT}", "args": {"class": "Lj$/nio/file/LinkOption;"}}}
+{"name": "enum_desugared_copy_option", "request": {"cmd": "enum", "apk": "${YT}", "args": {"class": "Lj$/nio/file/StandardCopyOption;"}}}
+{"name": "enum_ytm_named", "request": {"cmd": "enum", "apk": "${YTM}", "args": {"class": "Lcom/google/android/libraries/elements/interfaces/AlignItems;"}}}
+{"name": "enum_ytm_obfuscated", "request": {"cmd": "enum", "apk": "${YTM}", "args": {"class": "Laavq;"}}}
+{"name": "enum_no_constants", "request": {"cmd": "enum", "apk": "${YT}", "args": {"class": "Ladqn;"}}}
+{"name": "enum_no_constants_second", "request": {"cmd": "enum", "apk": "${YT}", "args": {"class": "Lafqf;"}}}
+{"name": "enum_not_enum_class", "request": {"cmd": "enum", "apk": "${YT}", "args": {"class": "Landroidx/activity/result/ActivityResult;"}}}
+{"name": "enum_not_enum_interface", "request": {"cmd": "enum", "apk": "${YT}", "args": {"class": "Landroidx/annotation/Keep;"}}}
+{"name": "enum_class_not_found", "request": {"cmd": "enum", "apk": "${YT}", "args": {"class": "Lcom/example/Missing;"}}}
+{"name": "enum_java_lang_enum_not_in_apk", "request": {"cmd": "enum", "apk": "${YT}", "args": {"class": "Ljava/lang/Enum;"}}}
+{"name": "enum_dotted_name", "request": {"cmd": "enum", "apk": "${YT}", "args": {"class": "com.google.android.libraries.elements.interfaces.AlignItems"}}}
+{"name": "enum_slash_name_no_wrapper", "request": {"cmd": "enum", "apk": "${YT}", "args": {"class": "com/google/android/libraries/elements/interfaces/AlignItems"}}}
+{"name": "enum_alias_class_descriptor", "request": {"cmd": "enum", "apk": "${YT}", "args": {"class_descriptor": "Lcom/google/android/libraries/elements/interfaces/AlignItems;"}}}
+{"name": "enum_alias_descriptor", "request": {"cmd": "enum", "apk": "${YT}", "args": {"descriptor": "Lcom/google/android/libraries/elements/interfaces/AlignItems;"}}}
+{"name": "enum_missing_class", "request": {"cmd": "enum", "apk": "${YT}", "args": {}}}
+{"name": "enum_blank_class", "request": {"cmd": "enum", "apk": "${YT}", "args": {"class": "   "}}}
+{"name": "enum_class_not_string", "request": {"cmd": "enum", "apk": "${YT}", "args": {"class": 42}}}
+{"name": "enum_short_descriptor", "request": {"cmd": "enum", "apk": "${YT}", "args": {"class": "L;"}}}
+{"name": "enum_descriptor_with_space", "request": {"cmd": "enum", "apk": "${YT}", "args": {"class": "Lcom/foo bar;"}}}
+{"name": "enum_command_alias_inspect_enum", "request": {"cmd": "inspect-enum", "apk": "${YT}", "args": {"class": "Laacw;"}}}
+{"name": "enum_multi_apk", "request": {"cmd": "enum", "args": {"apks": ["${YT}", "${YTM}"], "class": "Lcom/google/android/libraries/elements/interfaces/AlignItems;"}}}
+{"name": "enum_multi_apk_table", "request": {"cmd": "enum", "args": {"apks": ["${YT}", "${YTM}"], "table": true, "class": "Lcom/google/android/libraries/elements/interfaces/AlignItems;"}}}
+{"name": "enum_multi_apk_one_missing", "request": {"cmd": "enum", "args": {"apks": ["${YT}", "${YTM}"], "class": "Laacw;"}}}
+{"name": "enum_split_bundle_no_dex", "request": {"cmd": "enum", "apk": "${YTMSPLIT}", "args": {"class": "Lcom/google/android/libraries/elements/interfaces/AlignItems;"}}}
+{"name": "enum_apk_not_found", "request": {"cmd": "enum", "apk": "/nonexistent/none.apk", "args": {"class": "Lcom/google/android/libraries/elements/interfaces/AlignItems;"}}}

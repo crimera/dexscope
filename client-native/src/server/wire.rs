@@ -209,6 +209,27 @@ impl Args {
             .map_err(|_| Failure::invalid_argument(format!("{name} is outside the supported integer range.")))
     }
 
+    /// Like `int`, but for commands whose Kotlin parser is strict (`value is Number &&
+    /// value.toString().toLongOrNull() != null`): only integral JSON numbers are accepted, so `1.0`,
+    /// `1e2` and numeric strings are rejected. Absent or null gives `default`.
+    pub fn strict_int(&self, name: &str, default: i32) -> Result<i32, Failure> {
+        Ok(self.optional_strict_int(name)?.unwrap_or(default))
+    }
+
+    /// The optional form of `strict_int`: absent or null gives `None`.
+    pub fn optional_strict_int(&self, name: &str) -> Result<Option<i32>, Failure> {
+        let value = match self.0.get(name) {
+            None | Some(Value::Null) => return Ok(None),
+            Some(value) => value,
+        };
+        let parsed = value
+            .as_i64()
+            .ok_or_else(|| Failure::invalid_argument(format!("{name} must be an integer.")))?;
+        i32::try_from(parsed)
+            .map(Some)
+            .map_err(|_| Failure::invalid_argument(format!("{name} is outside the supported integer range.")))
+    }
+
     pub fn boolean(&self, name: &str, default: bool) -> Result<bool, Failure> {
         match self.0.get(name) {
             None | Some(Value::Null) => Ok(default),
@@ -679,5 +700,17 @@ mod tests {
         });
         let rows = rows.ok().expect("ordinary failures stay per-APK rows");
         assert_eq!(rows.structured.as_array().map(Vec::len), Some(2));
+    }
+
+    #[test]
+    fn strict_int_rejects_whole_floats_and_strings() {
+        let args = Args(serde_json::from_str(r#"{"a":3,"b":1.0,"c":"3","d":null,"e":4294967296}"#).unwrap());
+        assert_eq!(args.strict_int("a", 0).ok(), Some(3));
+        assert_eq!(args.strict_int("missing", 7).ok(), Some(7));
+        assert_eq!(args.strict_int("d", 7).ok(), Some(7));
+        assert!(args.strict_int("b", 0).is_err());
+        assert!(args.strict_int("c", 0).is_err());
+        assert!(args.strict_int("e", 0).is_err());
+        assert_eq!(args.int("b", 0).ok(), Some(1), "Args::int keeps the lenient JVM-generic behaviour");
     }
 }

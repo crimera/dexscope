@@ -4,7 +4,7 @@
 {"name": "search_classes_exact_java_name", "request": {"cmd": "search_classes", "apk": "${YT}", "args": {"query": "com.google.android.apps.youtube.app.watchwhile.MainActivity", "match_mode": "exact"}}}
 {"name": "search_classes_exact_descriptor", "request": {"cmd": "search_classes", "apk": "${YT}", "args": {"query": "Lcom/google/android/apps/youtube/app/watchwhile/MainActivity;", "match_mode": "exact"}}}
 {"name": "search_classes_regex", "request": {"cmd": "search_classes", "apk": "${YT}", "args": {"query": "watchwhile/[A-Za-z]*Activity;?$", "match_mode": "regex", "limit": 10}}}
-{"name": "search_classes_regex_invalid", "request": {"cmd": "search_classes", "apk": "${YT}", "args": {"query": "([unclosed", "match_mode": "regex"}}}
+{"name": "search_classes_regex_invalid", "request": {"cmd": "search_classes", "apk": "${YT}", "args": {"query": "([unclosed", "match_mode": "regex"}}, "normalize": [["query is not a valid regular expression: Unclosed character class near index 9\\n([unclosed\\n         ^", "Invalid regex '([unclosed': Parsing error at position 10: Invalid character class"], ["query is not a valid regular expression: Unclosed character class near index 9\n([unclosed\n         ^", "Invalid regex '([unclosed': Parsing error at position 10: Invalid character class"]]}
 {"name": "search_classes_package_filter", "request": {"cmd": "search_classes", "apk": "${YT}", "args": {"package_filter": "com.google.android.libraries.families", "limit": 5}}}
 {"name": "search_classes_package_and_query", "request": {"cmd": "search_classes", "apk": "${YT}", "args": {"query": "Activity", "package_filter": "/com/google/android/libraries/", "limit": 5}}}
 {"name": "search_classes_package_filter_blank_prefix", "request": {"cmd": "search_classes", "apk": "${YT}", "args": {"package_filter": "/"}}}
@@ -23,3 +23,8 @@
 {"name": "search_classes_duplicate_apk_pair", "request": {"cmd": "search_classes", "args": {"apks": ["${YT}", "${YT}"], "query": "MainActivity"}}}
 {"name": "search_classes_nonexistent_apk", "request": {"cmd": "search_classes", "apk": "/Volumes/realme/Dev/apk-analysis/does-not-exist.apk", "args": {"query": "MainActivity"}}}
 {"name": "search_classes_apk_in_args", "request": {"cmd": "search_classes", "args": {"apk": "${YT}", "query": "FamilyActivity", "limit": 3}}}
+{"name": "search_classes_regex_lookahead", "request": {"cmd": "search_classes", "apk": "${YT}", "args": {"query": "watchwhile/(?=Main)[A-Za-z]*;$", "match_mode": "regex", "limit": 10}}}
+{"name": "search_classes_regex_negative_lookahead", "request": {"cmd": "search_classes", "apk": "${YT}", "args": {"query": "^Lcom/google/android/apps/youtube/app/watchwhile/(?![A-M])", "match_mode": "regex", "limit": 10}}}
+{"name": "search_classes_regex_lookbehind", "request": {"cmd": "search_classes", "apk": "${YT}", "args": {"query": "(?<=watchwhile/)Main", "match_mode": "regex", "limit": 10}}}
+{"name": "search_classes_regex_backreference", "request": {"cmd": "search_classes", "apk": "${YT}", "args": {"query": "^Lcom/google/android/apps/youtube/app/watchwhile/(\\w)\\1", "match_mode": "regex", "limit": 10}}}
+{"name": "search_classes_regex_backreference_none", "request": {"cmd": "search_classes", "apk": "${YT}", "args": {"query": "(\\d{9})\\1\\1\\1", "match_mode": "regex", "limit": 10}}}
