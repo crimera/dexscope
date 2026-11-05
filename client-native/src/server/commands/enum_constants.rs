@@ -14,11 +14,12 @@ use reseam_dex::{AccessFlags, DexFile, EncodedField};
 use serde_json::{Value, json};
 
 use super::cfg::Body;
+use super::disasm::internal_error;
 use super::opcodes::ReferenceKind;
 use super::trace_arg::{class_descriptor_argument, decode_slot, kotlin_is_whitespace, method_name, method_slots};
 use crate::server::Ctx;
 use crate::server::apk::ClassRef;
-use crate::server::wire::{Args, CommandResult, DispatchResult, Failure};
+use crate::server::wire::{Args, CommandResult, DispatchResult, Failure, safe_message};
 
 const ENUM_DESCRIPTOR: &str = "Ljava/lang/Enum;";
 
@@ -120,7 +121,10 @@ fn class_fields(dex: &DexFile, class: ClassRef) -> Result<Vec<EncodedField>, Fai
             data.static_fields.iter().chain(&data.instance_fields).cloned().collect()
         }));
     }
-    let skeleton = dex.class_skeleton(class.index).map_err(|_| Failure::forward_to_jvm())?;
+    let skeleton = dex.class_skeleton(class.index).map_err(|error| {
+        // Uncaught in the JVM: dexlib2 throws while listing the class's fields.
+        internal_error(&format!("Could not read DEX class data: {}", safe_message(&error.to_string())))
+    })?;
     Ok(skeleton.map_or_else(Vec::new, |skeleton| {
         skeleton.static_fields.into_iter().chain(skeleton.instance_fields).collect()
     }))
@@ -196,7 +200,7 @@ fn constants(dex: &DexFile, class: ClassRef, descriptor: &str) -> Result<Vec<Enu
 
         if let Some(destination) = destination {
             if name == "NEW_INSTANCE" {
-                let ty = instruction.type_ref().map(|ty| dex.type_descriptor(ty));
+                let ty = body.type_ref(index).map(|ty| dex.type_descriptor(ty));
                 if ty.as_deref() == Some(descriptor) {
                     let id = next_object_id;
                     next_object_id += 1;
@@ -215,7 +219,7 @@ fn constants(dex: &DexFile, class: ClassRef, descriptor: &str) -> Result<Vec<Enu
         }
 
         if info.reference == ReferenceKind::Method && name.starts_with("INVOKE") {
-            if let Some(method) = instruction.method_ref() {
+            if let Some(method) = body.method_ref(index) {
                 let id = dex.method_id(method);
                 let parameters: Vec<String> = dex
                     .proto(id.proto)
@@ -253,7 +257,7 @@ fn constants(dex: &DexFile, class: ClassRef, descriptor: &str) -> Result<Vec<Enu
         }
 
         if name.starts_with("SPUT") && !operands.is_empty() && info.reference == ReferenceKind::Field {
-            if let Some(field) = instruction.field_ref() {
+            if let Some(field) = body.field_ref(index) {
                 let id = dex.field_id(field);
                 let field_name = dex.strings().get(id.name);
                 let data = match values.get(&operands[0]) {

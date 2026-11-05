@@ -876,12 +876,23 @@ fn const_string(scope: &Scope, located: &Located) -> Option<String> {
     if is_const_string(located.info.name) { string_operand(scope, located) } else { None }
 }
 
-/// The instruction did not render the way dexlib2's `toString` does (call sites, method handles, method
-/// prototypes, and verification-error references). The request is handed to the JVM daemon.
-struct Unrenderable;
+/// The reference kind of an instruction: the table's, or for `throw-verification-error` the one its
+/// operand byte names (the top two bits plus one: type, field, method, method proto).
+fn reference_kind(located: &Located, buf: &[u8]) -> ReferenceKind {
+    if located.info.format != Format::F20bc {
+        return located.info.reference;
+    }
+    match (unit(buf, located.unit_pos) >> 14) + 1 {
+        1 => ReferenceKind::Type,
+        2 => ReferenceKind::Field,
+        3 => ReferenceKind::Method,
+        _ => ReferenceKind::MethodProto,
+    }
+}
 
 /// `safeInstructionText`: the mnemonic, operands, and literal or reference, truncated to 500 UTF-16 units.
-fn instruction_text(scope: &Scope, located: &Located) -> Result<String, Unrenderable> {
+/// `Err` is the `BytecodeAmbiguity` message dexlib2's exception becomes (an index outside its pool).
+fn instruction_text(scope: &Scope, located: &Located) -> Result<String, String> {
     let mut parts: Vec<String> = Vec::new();
     match operands(located.info.format, scope.buf, located.unit_pos) {
         Operands::None => {}
@@ -910,16 +921,28 @@ fn instruction_text(scope: &Scope, located: &Located) -> Result<String, Unrender
             format!("0x{:016x}", literal as u64)
         });
     }
-    if reference_index(located.info.format, scope.buf, located.unit_pos).is_some() {
-        let text = match located.info.reference {
-            ReferenceKind::String => format!("\"{}\"", string_operand(scope, located).unwrap_or_default()),
-            ReferenceKind::Type => {
-                let index = pool_operand(scope, located, ReferenceKind::Type).unwrap_or_default();
-                scope.dex.type_descriptor(TypeIdx(index)).into_owned()
+    if let Some(index) = reference_index(located.info.format, scope.buf, located.unit_pos) {
+        let dex = scope.dex;
+        let position = index as usize;
+        let unrenderable = || format!("Could not render {} at code offset {}.", located.info.name, located.code_offset);
+        let text = match reference_kind(located, scope.buf) {
+            ReferenceKind::String if position < dex.strings().len() => {
+                format!("\"{}\"", dex.strings().get(StringIdx(index)))
             }
-            ReferenceKind::Field => field_operand(scope, located).unwrap_or_default(),
-            ReferenceKind::Method => method_operand(scope, located).unwrap_or_default(),
-            _ => return Err(Unrenderable),
+            ReferenceKind::Type if position < dex.types().len() => dex.type_descriptor(TypeIdx(index)).into_owned(),
+            ReferenceKind::Field if position < dex.fields().len() => field_text(dex, index),
+            ReferenceKind::Method if position < dex.methods().len() => method_text(dex, index),
+            // `reference.toString()`: the dexlib2 descriptor strings of the other pools.
+            ReferenceKind::MethodProto if position < dex.prototypes().len() => {
+                dex.proto_descriptor(&dex.proto(reseam_dex::ProtoIdx(index)))
+            }
+            ReferenceKind::MethodHandle if position < dex.method_handles().len() => {
+                super::disasm::method_handle_text(dex, reseam_dex::MethodHandleIdx(index)).map_err(|_| unrenderable())?
+            }
+            ReferenceKind::CallSite if position < dex.call_sites().len() => {
+                super::disasm::call_site_text(dex, reseam_dex::CallSiteIdx(index)).map_err(|_| unrenderable())?
+            }
+            _ => return Err(unrenderable()),
         };
         parts.push(text);
     }
@@ -975,19 +998,25 @@ fn matches_filter(scope: &Scope, located: &Located, filter: &NormalizedFilter) -
     true
 }
 
+/// Why `match_filters` stopped: a filter that never matched, or an instruction that cannot be rendered.
+enum FilterError {
+    Mismatch(usize, String),
+    Render(String),
+}
+
 /// `matchFilters`: ordered filters with per-filter locations, retrying from the next first-filter hit when a bounded location fails.
 fn match_filters(
     scope: &Scope,
     instructions: &[Located],
     filters: &[NormalizedFilter],
-) -> Result<Vec<(usize, Located)>, (usize, String)> {
+) -> Result<Vec<(usize, Located, String)>, FilterError> {
     let last = instructions.len() as i64 - 1;
     let mut first_instruction: i64 = 0;
     let mut last_match: i64 = -1;
     loop {
         let mut first_filter_index: i64 = -1;
         let mut sub: i64 = first_instruction;
-        let mut matched: Vec<(usize, Located)> = Vec::with_capacity(filters.len());
+        let mut matched: Vec<(usize, Located, String)> = Vec::with_capacity(filters.len());
         let mut retry = false;
         for (filter_index, filter) in filters.iter().enumerate() {
             let mut found = false;
@@ -998,7 +1027,8 @@ fn match_filters(
                     if filter_index == 0 {
                         first_filter_index = sub;
                     }
-                    matched.push((filter_index, located));
+                    let text = instruction_text(scope, &located).map_err(FilterError::Render)?;
+                    matched.push((filter_index, located, text));
                     found = true;
                     sub += 1;
                     break;
@@ -1011,7 +1041,7 @@ fn match_filters(
                     location_name(filter.location)
                 );
                 if filter_index == 0 || filter.location == Location::Anywhere {
-                    return Err((filter_index, detail));
+                    return Err(FilterError::Mismatch(filter_index, detail));
                 }
                 first_instruction = first_filter_index + 1;
                 last_match = -1;
@@ -1037,7 +1067,7 @@ struct Rejection {
 }
 
 enum Verdict {
-    Match { access: Vec<&'static str>, code_units: usize, matched: Vec<(usize, Located)> },
+    Match { access: Vec<&'static str>, code_units: usize, matched: Vec<(usize, Located, String)> },
     Reject(Rejection),
 }
 
@@ -1181,13 +1211,22 @@ fn evaluate_candidate(
     if !normalized.filters.is_empty() {
         match match_filters(scope, instructions, &normalized.filters) {
             Ok(found) => matched = found,
-            Err((failed_index, detail)) => {
+            Err(FilterError::Mismatch(failed_index, detail)) => {
                 return reject(
                     &format!("filters[{failed_index}]"),
                     "FILTER_SEQUENCE_MISMATCH",
                     detail,
                     passed + failed_index,
                 );
+            }
+            // `BytecodeAmbiguity` from `safeInstructionText`.
+            Err(FilterError::Render(detail)) => {
+                return Verdict::Reject(Rejection {
+                    failed_check: "bytecode".to_string(),
+                    reason: "BYTECODE_AMBIGUOUS",
+                    detail,
+                    checks_passed: 0,
+                });
             }
         }
     }
@@ -1641,11 +1680,9 @@ fn evaluate_apk(ctx: &Ctx, apk: &str, request: &Request, normalized: &Normalized
                     }
                     if tally.matches.len() < limit {
                         let mut filters = Vec::with_capacity(matched.len());
-                        for (filter_index, located) in &matched {
-                            let instruction =
-                                instruction_text(&scope, located).map_err(|Unrenderable| Failure::forward_to_jvm())?;
+                        for (filter_index, located, instruction) in matched {
                             filters.push(MatchedFilter {
-                                filter_index: *filter_index,
+                                filter_index,
                                 instruction_index: located.index,
                                 code_offset: located.code_offset,
                                 opcode: located.info.name,

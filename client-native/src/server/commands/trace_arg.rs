@@ -6,8 +6,9 @@
 //! exactly the first 256 that `distinctBy(...).take(256)` keeps. Only the requested method is
 //! decoded and analysed. `ctor_fields` reuses the trace through [`Prepared`] and [`reaching`].
 //!
-//! Forwarded to the JVM daemon: a method whose bytecode holds an opcode the API-20 table decodes
-//! differently from reseam (see `cfg::Body::new`), and a class or method body that fails to decode.
+//! A method whose bytecode holds an opcode the API-20 table decodes differently from reseam is re-framed
+//! (see `cfg::Body::new`). A class or method body that fails to decode is `INTERNAL_ERROR`, like the
+//! JVM's uncaught exception, with our own text.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -16,6 +17,7 @@ use reseam_dex::{CodeItem, DexFile, MethodIdx, MethodKind};
 use serde_json::{Value, json};
 
 use super::cfg::{self, Body, SoundCfgMapping};
+use super::disasm::internal_error;
 use super::opcodes::ReferenceKind;
 use crate::server::Ctx;
 use crate::server::apk::{ClassRef, LoadedApk};
@@ -353,7 +355,10 @@ pub(super) fn method_slots(dex: &DexFile, class: ClassRef) -> Result<Vec<MethodS
         }
         return Ok(slots);
     }
-    let skeleton = dex.class_skeleton(class.index).map_err(|_| Failure::forward_to_jvm())?;
+    let skeleton = dex.class_skeleton(class.index).map_err(|error| {
+        // Uncaught in the JVM: dexlib2 throws while listing the class's methods.
+        internal_error(&format!("Could not read DEX class data: {}", safe_message(&error.to_string())))
+    })?;
     let Some(skeleton) = skeleton else {
         return Ok(slots);
     };
@@ -415,11 +420,13 @@ fn resolve_method(dex: &DexFile, class: ClassRef, class_descriptor: &str, signat
     }
 }
 
-/// Decodes one method body without materializing its class. A read failure is answered by the JVM.
+/// Decodes one method body without materializing its class. A read failure is the JVM's uncaught
+/// exception while listing instructions: `INTERNAL_ERROR`, with our own text.
 pub(super) fn decode_slot(dex: &DexFile, class: ClassRef, slot: &MethodSlot) -> Result<reseam_dex::EncodedMethod, Failure> {
     match dex.decode_method_at(class.index, slot.position, slot.kind) {
         Ok(Some(method)) => Ok(method),
-        _ => Err(Failure::forward_to_jvm()),
+        Ok(None) => Err(internal_error("the method has no entry in its class data")),
+        Err(error) => Err(internal_error(&format!("Could not read the method's code item: {}", safe_message(&error.to_string())))),
     }
 }
 
@@ -583,7 +590,7 @@ fn wide_argument_start(body: &Body, dex: &DexFile, index: usize, register: u32) 
     if body.info(index).reference != ReferenceKind::Method {
         return None;
     }
-    let method = body.instruction(index).method_ref()?;
+    let method = body.method_ref(index)?;
     let registers = body.registers_of(index);
     let mut cursor = if body.name(index).starts_with("INVOKE_STATIC") { 0 } else { 1 };
     for parameter in cfg::Pools::method_params(dex, method) {
@@ -687,7 +694,7 @@ impl Tracer<'_, '_> {
                 .rev()
                 .find(|candidate| !body.is_payload(*candidate))
                 .filter(|candidate| body.info(*candidate).reference == ReferenceKind::Method)
-                .and_then(|candidate| body.instruction(candidate).method_ref());
+                .and_then(|candidate| body.method_ref(candidate));
             match invoked {
                 Some(method) => (format!("invoke result {}", method_reference_signature(dex, method)), "invoke_result"),
                 None => (format!("{lowered} into v{register}"), "unknown"),

@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use reseam_dex::{DexFile, FieldIdx, MethodIdx, TypeIdx};
 
-use super::decode::{Literal, Payload, Reader, Ref, Shape, VInsn, decode_one, small_uint_failure, switch_offsets};
+use super::decode::{Literal, Payload, Reader, Ref, Shape, VInsn, decode_one, internal, overflow, small_uint_failure, switch_offsets};
 use super::super::disasm::MethodEntry;
 use super::super::opcodes::ReferenceKind;
 use crate::server::wire::Failure;
@@ -189,7 +189,8 @@ enum Stop {
     /// `InconclusiveProblem`.
     Inconclusive(Diagnostic),
     Timeout(String),
-    Forward,
+    /// An uncaught JVM exception: a native failure with the JVM's code and status.
+    Fail(Failure),
 }
 
 impl From<TimedOut> for Stop {
@@ -199,8 +200,8 @@ impl From<TimedOut> for Stop {
 }
 
 impl From<Failure> for Stop {
-    fn from(_: Failure) -> Self {
-        Stop::Forward
+    fn from(failure: Failure) -> Self {
+        Stop::Fail(failure)
     }
 }
 
@@ -303,7 +304,7 @@ fn collect_instructions(
 ) -> Result<Vec<Located>, Stop> {
     let insns_size = reader.u32(code_off + 12)? as usize;
     let start = code_off + 16;
-    let end = insns_size.checked_mul(2).and_then(|bytes| start.checked_add(bytes)).ok_or(Stop::Forward)?;
+    let end = insns_size.checked_mul(2).and_then(|bytes| start.checked_add(bytes)).ok_or_else(|| Stop::Fail(overflow()))?;
     let mut located = Vec::new();
     let mut position = start;
     let mut offset: i32 = 0;
@@ -388,7 +389,7 @@ impl Graph<'_> {
     }
 
     fn target(&self, item: &Located, relative: i32, allow_payload: bool) -> Result<usize, Stop> {
-        let absolute = item.offset.checked_add(relative).ok_or(Stop::Forward)?;
+        let absolute = item.offset.checked_add(relative).ok_or_else(|| Stop::Fail(overflow()))?;
         let Some(destination) = self.at(absolute) else {
             return Err(Stop::Problem(Diagnostic::new(
                 "BRANCH_TARGET_INVALID",
@@ -414,7 +415,7 @@ impl Graph<'_> {
 
     fn switch_targets(&self, reader: &Reader<'_>, item: &Located) -> Result<Vec<usize>, Stop> {
         let relative = item.insn.branch.ok_or_else(|| branch_offset_missing(item))?;
-        let payload_offset = item.offset.checked_add(relative).ok_or(Stop::Forward)?;
+        let payload_offset = item.offset.checked_add(relative).ok_or_else(|| Stop::Fail(overflow()))?;
         let Some(payload) = self.at(payload_offset) else {
             return Err(Stop::Problem(Diagnostic::new(
                 "BRANCH_TARGET_INVALID",
@@ -437,7 +438,7 @@ impl Graph<'_> {
         }
         let mut targets = Vec::new();
         for element in switch_offsets(reader, payload.insn.payload)? {
-            let absolute = item.offset.checked_add(element).ok_or(Stop::Forward)?;
+            let absolute = item.offset.checked_add(element).ok_or_else(|| Stop::Fail(overflow()))?;
             let Some(destination) = self.at(absolute) else {
                 return Err(Stop::Problem(Diagnostic::new(
                     "BRANCH_TARGET_INVALID",
@@ -767,7 +768,9 @@ impl Flow<'_> {
             ReferenceKind::Field => index < self.dex.fields().len(),
             ReferenceKind::Method => index < self.dex.methods().len(),
             ReferenceKind::MethodProto => index < self.dex.prototypes().len(),
-            _ => false,
+            ReferenceKind::MethodHandle => index < self.dex.method_handles().len(),
+            ReferenceKind::CallSite => index < self.dex.call_sites().len(),
+            ReferenceKind::None => false,
         }
     }
 
@@ -1242,6 +1245,16 @@ impl Flow<'_> {
             {
                 self.check_field_access(loc, &mut state, &name, col)?;
             }
+            // Real DEX 038+ forms the API-20 JVM misreads (see `opcodes.rs`): their semantics are not modeled.
+            "INVOKE_POLYMORPHIC" | "INVOKE_POLYMORPHIC_RANGE" | "INVOKE_CUSTOM" | "INVOKE_CUSTOM_RANGE"
+            | "CONST_METHOD_HANDLE" | "CONST_METHOD_TYPE" => col.inconclusive(Diagnostic::new(
+                "UNSUPPORTED_OPCODE",
+                "warning",
+                Some(loc.index),
+                Some(loc.offset),
+                None,
+                format!("Type semantics for {} are not modeled; verification is inconclusive.", loc.name()),
+            )),
             _ if name.starts_with("INVOKE_") => {
                 self.check_invoke(loc, &mut state, col)?;
                 let method = self.method_reference(loc)?;
@@ -1770,14 +1783,7 @@ fn validate_references(
             return Err(Abort::Failure(small_uint_failure(offset)));
         }
         let Some(reference) = item.insn.reference else { continue };
-        if !matches!(
-            reference.kind,
-            ReferenceKind::String
-                | ReferenceKind::Type
-                | ReferenceKind::Field
-                | ReferenceKind::Method
-                | ReferenceKind::MethodProto
-        ) {
+        if reference.kind == ReferenceKind::None {
             continue;
         }
         if !flow.pool_ok(reference) {
@@ -1814,7 +1820,7 @@ pub(super) fn verify_method_body(
             Status::Inconclusive,
         ));
     }
-    let buf = dex.raw_buffer().ok_or_else(Failure::forward_to_jvm)?;
+    let buf = dex.raw_buffer().ok_or_else(|| internal("the DEX has no backing buffer"))?;
     let reader = Reader { buf };
     let code_off = entry.code_off as usize;
     let register_count = u32::from(reader.u16(code_off)?);
@@ -1832,7 +1838,7 @@ pub(super) fn verify_method_body(
         Err(Stop::Timeout(stage)) => {
             return Ok(timeout_result(apk, class, &signature, &stage, 0, register_count));
         }
-        Err(Stop::Forward) => return Err(Abort::Failure(Failure::forward_to_jvm())),
+        Err(Stop::Fail(failure)) => return Err(Abort::Failure(failure)),
     };
     if located.is_empty() {
         collector.inconclusive(Diagnostic::global(
@@ -1850,7 +1856,7 @@ pub(super) fn verify_method_body(
         Err(Stop::Timeout(stage)) => {
             return Ok(timeout_result(apk, class, &signature, &stage, located.len(), register_count));
         }
-        Err(Stop::Forward) => return Err(Abort::Failure(Failure::forward_to_jvm())),
+        Err(Stop::Fail(failure)) => return Err(Abort::Failure(failure)),
     };
 
     let id = dex.method_id(entry.method);
@@ -1878,7 +1884,10 @@ pub(super) fn verify_method_body(
         Err(Stop::Problem(diagnostic) | Stop::Inconclusive(diagnostic)) => {
             return Ok(failure_result(apk, class, &signature, located.len(), register_count, diagnostic, Status::Invalid));
         }
-        Err(Stop::Timeout(_) | Stop::Forward) => return Err(Abort::Failure(Failure::forward_to_jvm())),
+        Err(Stop::Timeout(stage)) => {
+            return Ok(timeout_result(apk, class, &signature, &stage, located.len(), register_count));
+        }
+        Err(Stop::Fail(failure)) => return Err(Abort::Failure(failure)),
     };
     match run_type_flow(&flow, &located, &successors, initial, &mut collector, deadline) {
         Ok(()) => {}

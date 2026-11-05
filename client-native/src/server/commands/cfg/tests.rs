@@ -202,10 +202,22 @@ fn filled_new_array_of_long_takes_every_other_register_as_wide() {
 }
 
 #[test]
-fn an_undecodable_instruction_is_forwarded_to_the_jvm() {
-    let item = code(1, vec![Instruction::Raw { code_units: vec![0xffff_u16].into_boxed_slice() }]);
-    let failure = Body::new(&item).err().expect("raw units cannot be mirrored");
-    assert!(failure.is_forward());
+fn an_odex_range_instruction_is_reframed_under_the_api20_table() {
+    // 0xf1 is `return-void-barrier` to dexlib2 (one unit); 0xf2 00 is `iget-quick v0, v0` with a field offset.
+    let item = code(
+        2,
+        vec![
+            Instruction::Raw { code_units: vec![0x00f1_u16].into_boxed_slice() },
+            Instruction::Raw { code_units: vec![0x00f2_u16, 0x0004_u16].into_boxed_slice() },
+            Instruction::ReturnVoid,
+        ],
+    );
+    let body = Body::new(&item).expect("API-20 view");
+    assert_eq!(body.len(), 3);
+    assert_eq!(body.name(0), "RETURN_VOID_BARRIER");
+    assert_eq!(body.name(1), "IGET_QUICK");
+    assert_eq!(body.registers_of(1), vec![0, 0]);
+    assert_eq!(body.offsets(), &[0, 1, 3]);
 }
 
 #[test]

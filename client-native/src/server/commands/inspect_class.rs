@@ -573,12 +573,12 @@ fn compact_value(dex: &DexFile, value: &EncodedValue) -> Result<Option<String>, 
     Ok(Some(text))
 }
 
-fn field_descriptor(dex: &DexFile, field: FieldIdx) -> String {
+pub(crate) fn field_descriptor(dex: &DexFile, field: FieldIdx) -> String {
     let id = dex.field_id(field);
     format!("{}->{}:{}", dex.type_descriptor(id.class), dex.strings().get(id.name), dex.type_descriptor(id.type_))
 }
 
-fn method_descriptor(dex: &DexFile, method: MethodIdx) -> String {
+pub(crate) fn method_descriptor(dex: &DexFile, method: MethodIdx) -> String {
     let id = dex.method_id(method);
     format!(
         "{}->{}{}",
@@ -743,7 +743,7 @@ fn java_layout(digits: &str, exponent: i32) -> String {
 /// When that shortest form has one digit, Java prefers the closest two-digit decimal.
 macro_rules! java_float_text {
     ($name:ident, $float:ty) => {
-        fn $name(value: $float) -> String {
+        pub(crate) fn $name(value: $float) -> String {
             if value.is_nan() {
                 return "NaN".to_string();
             }

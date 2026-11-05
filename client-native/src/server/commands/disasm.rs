@@ -4,8 +4,15 @@
 //! The decoder reads the raw code item and follows dexlib2's `Opcodes.getDefault()` (API 20) table, so a
 //! stream that dexlib2 would misread (for instance an `invoke-polymorphic` read as an ODEX opcode) fails
 //! with the same message as the JVM. Instruction text and the JSON operand maps are byte-identical to
-//! `InspectMethod.kt`. Anything the Rust side cannot reproduce exactly (a truncated code item, an
-//! out-of-range pool index, `throw-verification-error`) becomes `Failure::forward_to_jvm()`.
+//! `InspectMethod.kt`.
+//!
+//! INTENTIONAL DIVERGENCE FROM THE JVM: bytes 0xfa-0xff decode as the real DEX 038+ forms
+//! (`invoke-polymorphic`, `invoke-custom`, `const-method-handle`, `const-method-type`; see `opcodes.rs`),
+//! not as dexlib2's API-20 ODEX misreading. Every other opcode keeps the API-20 behaviour.
+//!
+//! Corrupt input (a truncated code item, an out-of-range pool index, an oversized payload) is a native
+//! `INSPECTION_FAILED` error with the JVM's code and status. dexlib2's exception text is not reproduced
+//! where it depends on a Java exception; the message is our own and says what was wrong.
 //!
 //! Entry points:
 //! - [`resolve_class`] and [`class_methods`] / [`resolve_method`] find a method like `InspectMethod.inspect`.
@@ -84,6 +91,16 @@ fn take_utf16(text: &str, max: usize) -> String {
     out
 }
 
+/// A request failure for a state a deferred, read-only DEX never reaches.
+pub(crate) fn internal_error(detail: &str) -> Failure {
+    Failure::new(
+        "INTERNAL_ERROR",
+        format!("Request failed unexpectedly: {detail}"),
+        "Retry the request; if it persists, inspect the daemon log.",
+    )
+    .status(500)
+}
+
 /// `InspectMethod.failure`: a request failure with the standard 400 status.
 fn failure(code: &str, message: impl Into<String>, recovery: &str) -> Failure {
     Failure::new(code, message, recovery)
@@ -141,9 +158,17 @@ pub(crate) fn resolve_class(loaded: &LoadedApk, descriptor: &str, apk: &str) -> 
 /// stays deferred: only its member lists are read, never a code item.
 pub(crate) fn class_methods(dex: &DexFile, class_index: usize) -> Result<Vec<MethodEntry>, Failure> {
     if dex.classes().resident(class_index).is_some() {
-        return Err(Failure::forward_to_jvm());
+        return Err(internal_error("the class is materialized, but the daemon only reads deferred classes"));
     }
-    let skeleton = dex.class_skeleton(class_index).map_err(|_| Failure::forward_to_jvm())?;
+    let skeleton = dex.class_skeleton(class_index).map_err(|error| {
+        let class = dex.type_descriptor(dex.classes().header(class_index).class_type).into_owned();
+        // `InspectMethod.resolveMethod`'s catch of the RuntimeException dexlib2 throws on bad class data.
+        failure(
+            "INSPECTION_FAILED",
+            format!("Could not resolve a method in '{class}': {}", crate::server::wire::safe_message(&error.to_string())),
+            "Replace or re-obtain the APK, then retry inspection.",
+        )
+    })?;
     let Some(skeleton) = skeleton else { return Ok(Vec::new()) };
     Ok(skeleton
         .direct_methods
@@ -442,6 +467,8 @@ pub(crate) enum Extra {
     FieldOffset(u32),
     InlineIndex(u32),
     VtableIndex(u32),
+    /// `throw-verification-error`: the verification error kind.
+    Verification(u32),
 }
 
 /// A payload pseudo-instruction. Element data stays in the DEX buffer and is read on demand.
@@ -500,6 +527,8 @@ pub(crate) struct Insn<'a> {
     pub regs: Regs,
     pub literal: Option<Literal>,
     pub reference: Option<Reference>,
+    /// The prototype of `invoke-polymorphic` (dexlib2's `DualReferenceInstruction.reference2`).
+    pub reference2: Option<Reference>,
     /// Relative branch offset of an `OffsetInstruction`.
     pub branch: Option<i32>,
     pub extra: Extra,
@@ -526,16 +555,25 @@ impl Insn<'_> {
     }
 }
 
-/// Bounds-checked little-endian reads of the DEX buffer. A read past the end means dexlib2 would throw
-/// an exception whose text the Rust side cannot reproduce, so it forwards to the JVM.
-struct Reader<'a> {
+/// Bounds-checked little-endian reads of the DEX buffer. A read past the end is corrupt input: dexlib2
+/// throws an exception whose text is not reproduced, so the failure is `INSPECTION_FAILED` with our own
+/// description, at the code offset of the instruction being walked.
+struct Reader<'a, 's> {
     buf: &'a [u8],
+    subject: &'s Subject<'s>,
+    at: std::cell::Cell<u32>,
 }
 
-impl<'a> Reader<'a> {
+impl<'a> Reader<'a, '_> {
+    fn corrupt(&self, detail: &str) -> Failure {
+        self.subject.failure(self.at.get(), &format!("Could not walk the instruction stream: {detail}"))
+    }
+
     fn bytes(&self, position: usize, len: usize) -> Result<&'a [u8], Failure> {
-        let end = position.checked_add(len).ok_or_else(Failure::forward_to_jvm)?;
-        self.buf.get(position..end).ok_or_else(Failure::forward_to_jvm)
+        let end = position.checked_add(len).ok_or_else(|| self.corrupt("an operand is out of range."))?;
+        self.buf
+            .get(position..end)
+            .ok_or_else(|| self.corrupt("the code item is truncated or reads past the end of the DEX file."))
     }
 
     fn u8(&self, position: usize) -> Result<u8, Failure> {
@@ -591,8 +629,12 @@ impl Subject<'_> {
 }
 
 /// A pool reference index read as dexlib2's `readSmallUint`.
-fn small_index(value: u32) -> Result<u32, Failure> {
-    if value > i32::MAX as u32 { Err(Failure::forward_to_jvm()) } else { Ok(value) }
+fn small_index(reader: &Reader<'_, '_>, value: u32) -> Result<u32, Failure> {
+    if value > i32::MAX as u32 {
+        Err(reader.corrupt(&format!("pool index {value} exceeds the signed 32-bit range.")))
+    } else {
+        Ok(value)
+    }
 }
 
 /// `InspectMethod.collectInstructions`, including `verifiedCodeUnits` and `registerOperands`.
@@ -602,15 +644,19 @@ fn collect_instructions<'a>(
     register_count: u32,
     subject: &Subject<'_>,
 ) -> Result<Vec<Insn<'a>>, Failure> {
-    let reader = Reader { buf };
+    let reader = Reader { buf, subject, at: std::cell::Cell::new(0) };
     let base = code_off as usize;
     let insns_size = reader.u32(base + 12)? as usize;
     let start = base + 16;
-    let end = insns_size.checked_mul(2).and_then(|bytes| start.checked_add(bytes)).ok_or_else(Failure::forward_to_jvm)?;
+    let end = insns_size
+        .checked_mul(2)
+        .and_then(|bytes| start.checked_add(bytes))
+        .ok_or_else(|| reader.corrupt("the instruction count is out of range."))?;
     let mut out = Vec::new();
     let mut position = start;
     let mut offset = 0u32;
     while position < end {
+        reader.at.set(offset);
         let unit = reader.u16(position)?;
         let value = if unit & 0xff == 0 { unit } else { unit & 0xff };
         let Some(info) = dexlib2_opcode_info(value) else {
@@ -624,6 +670,7 @@ fn collect_instructions<'a>(
             regs: Regs::None,
             literal: None,
             reference: None,
+            reference2: None,
             branch: None,
             extra: Extra::None,
             payload: None,
@@ -641,7 +688,19 @@ fn collect_instructions<'a>(
             }
             Format::F11x => insn.regs = Regs::list(&[u16::from(b1()?)]),
             Format::F12x => insn.regs = Regs::list(&pair(b1()?)),
-            Format::F20bc => return Err(Failure::forward_to_jvm()),
+            Format::F20bc => {
+                // `DexBackedInstruction20bc`: the error kind is the low six bits of the first operand byte,
+                // the reference type is its top two bits plus one (type, field, method, method proto).
+                let byte = b1()?;
+                let kind = match (byte >> 6) + 1 {
+                    1 => ReferenceKind::Type,
+                    2 => ReferenceKind::Field,
+                    3 => ReferenceKind::Method,
+                    _ => ReferenceKind::MethodProto,
+                };
+                insn.extra = Extra::Verification(u32::from(byte & 0x3f));
+                insn.reference = Some(Reference { kind, index: u32::from(reader.u16(position + 2)?) });
+            }
             Format::F20t => insn.branch = Some(i32::from(reader.i16(position + 2)?)),
             Format::F21c => {
                 insn.regs = Regs::list(&[u16::from(b1()?)]);
@@ -694,7 +753,7 @@ fn collect_instructions<'a>(
             Format::F30t => insn.branch = Some(reader.i32(position + 2)?),
             Format::F31c => {
                 insn.regs = Regs::list(&[u16::from(b1()?)]);
-                insn.reference = reference(small_index(reader.u32(position + 2)?)?);
+                insn.reference = reference(small_index(&reader, reader.u32(position + 2)?)?);
             }
             Format::F31i => {
                 insn.regs = Regs::list(&[u16::from(b1()?)]);
@@ -737,7 +796,26 @@ fn collect_instructions<'a>(
                 insn.regs = Regs::list(&[u16::from(b1()?)]);
                 insn.literal = Some(Literal::Wide(reader.i64(position + 2)?));
             }
-            Format::F45cc | Format::F4rcc => return Err(Failure::forward_to_jvm()),
+            Format::F45cc => {
+                let byte = b1()?;
+                let count = byte >> 4;
+                let nibbles = reader.u16(position + 4)?;
+                let all = [nibbles & 0xf, (nibbles >> 4) & 0xf, (nibbles >> 8) & 0xf, (nibbles >> 12) & 0xf, u16::from(byte & 0xf)];
+                if count > 5 {
+                    return Err(subject.failure(
+                        offset,
+                        &format!("Five-register instruction reported invalid register count {count}."),
+                    ));
+                }
+                insn.regs = Regs::list(&all[..usize::from(count)]);
+                insn.reference = reference(u32::from(reader.u16(position + 2)?));
+                insn.reference2 = Some(Reference { kind: ReferenceKind::MethodProto, index: u32::from(reader.u16(position + 6)?) });
+            }
+            Format::F4rcc => {
+                insn.regs = Regs::Range { start: u32::from(reader.u16(position + 4)?), count: u32::from(b1()?) };
+                insn.reference = reference(u32::from(reader.u16(position + 2)?));
+                insn.reference2 = Some(Reference { kind: ReferenceKind::MethodProto, index: u32::from(reader.u16(position + 6)?) });
+            }
             Format::PackedSwitchPayload => {
                 let count = u32::from(reader.u16(position + 2)?);
                 let first_key = reader.i32(position + 4)?;
@@ -758,13 +836,16 @@ fn collect_instructions<'a>(
                 if !matches!(width, 1 | 2 | 4 | 8) {
                     return Err(subject.failure(offset, &format!("Array payload element width {width} is invalid.")));
                 }
-                let bytes = (count as usize).checked_mul(width as usize).ok_or_else(Failure::forward_to_jvm)?;
                 if count > i32::MAX as u32 {
-                    return Err(Failure::forward_to_jvm());
+                    return Err(reader.corrupt(&format!("array payload element count {count} exceeds the signed 32-bit range.")));
                 }
+                let bytes = (count as usize)
+                    .checked_mul(width as usize)
+                    .ok_or_else(|| subject.failure(offset, "Instruction width calculation overflowed."))?;
                 let data = reader.bytes(position + 8, bytes)?;
                 insn.payload = Some(Payload::Array { width, count, data });
-                insn.units = 4 + u32::try_from(bytes.div_ceil(2)).map_err(|_| Failure::forward_to_jvm())?;
+                insn.units = 4 + u32::try_from(bytes.div_ceil(2))
+                    .map_err(|_| subject.failure(offset, "Instruction width calculation overflowed."))?;
             }
         }
         if insn.units == 0 {
@@ -772,7 +853,9 @@ fn collect_instructions<'a>(
         }
         validate_registers(&insn, register_count, subject)?;
         position += insn.units as usize * 2;
-        offset = offset.checked_add(insn.units).ok_or_else(Failure::forward_to_jvm)?;
+        offset = offset
+            .checked_add(insn.units)
+            .ok_or_else(|| subject.failure(offset, "Instruction offset or ordinal overflowed."))?;
         out.push(insn);
     }
     Ok(out)
@@ -981,11 +1064,11 @@ impl<'a> Disassembly<'a> {
         full_payload: bool,
     ) -> Result<Self, Failure> {
         let signature = entry.signature(dex);
-        let buf = dex.raw_buffer().ok_or_else(Failure::forward_to_jvm)?;
-        let reader = Reader { buf };
+        let buf = dex.raw_buffer().ok_or_else(|| internal_error("the DEX has no backing buffer"))?;
+        let subject = Subject { class, signature: &signature };
+        let reader = Reader { buf, subject: &subject, at: std::cell::Cell::new(0) };
         let register_count = u32::from(reader.u16(entry.code_off as usize)?);
         let layout = build_register_layout(dex, entry, class, &signature, register_count)?;
-        let subject = Subject { class, signature: &signature };
         let insns = collect_instructions(buf, entry.code_off, register_count, &subject)?;
         let labels = build_labels(&insns, &subject)?;
         let first_parameter_register = layout.register_count - layout.parameter_register_count;
@@ -1079,6 +1162,9 @@ impl<'a> Disassembly<'a> {
         }
         if let Some(reference) = insn.reference {
             parts.push(self.reference_text(reference, insn.offset)?);
+            if let Some(second) = insn.reference2 {
+                parts.push(self.reference_text(second, insn.offset)?);
+            }
         }
         if let Some(branch) = insn.branch {
             let target = checked_target(&Subject { class: &self.class, signature: &self.signature }, insn.offset, branch, "Branch target")?;
@@ -1095,6 +1181,7 @@ impl<'a> Disassembly<'a> {
             Extra::FieldOffset(value) => parts.push(format!("field@0x{value:x}")),
             Extra::InlineIndex(value) => parts.push(format!("inline@0x{value:x}")),
             Extra::VtableIndex(value) => parts.push(format!("vtable@0x{value:x}")),
+            Extra::Verification(value) => parts.push(format!("0x{value:x}")),
         }
         if let Some(payload) = insn.payload {
             parts.push(self.payload_text(insn, payload)?);
@@ -1102,14 +1189,20 @@ impl<'a> Disassembly<'a> {
         Ok(parts.join(", "))
     }
 
-    /// The pool entry a reference names, or the JVM forward when the index is out of range.
-    fn reference_value(&self, reference: Reference) -> Result<RefValue, Failure> {
+    fn invalid_reference(&self, offset: u32) -> Failure {
+        self.failure(offset, "Reference validation failed: Invalid reference")
+    }
+
+    /// The pool entry a reference names. An out-of-range index is `Reference.validateReference`'s
+    /// `InvalidReferenceException`, reported like the JVM does.
+    fn reference_value(&self, reference: Reference, offset: u32) -> Result<RefValue, Failure> {
         let dex = self.dex;
         let index = reference.index as usize;
+        let invalid = || self.invalid_reference(offset);
         match reference.kind {
             ReferenceKind::String => {
                 if index >= dex.strings().len() {
-                    return Err(Failure::forward_to_jvm());
+                    return Err(invalid());
                 }
                 let idx = reseam_dex::StringIdx(reference.index);
                 let text = dex.strings().get(idx);
@@ -1122,28 +1215,57 @@ impl<'a> Disassembly<'a> {
             }
             ReferenceKind::Type => {
                 if index >= dex.types().len() {
-                    return Err(Failure::forward_to_jvm());
+                    return Err(invalid());
                 }
                 Ok(RefValue::Descriptor("type", dex.type_descriptor(TypeIdx(reference.index)).into_owned()))
             }
             ReferenceKind::Field => {
                 if index >= dex.fields().len() {
-                    return Err(Failure::forward_to_jvm());
+                    return Err(invalid());
                 }
                 Ok(RefValue::Descriptor("field", dex.field_descriptor(FieldIdx(reference.index))))
             }
             ReferenceKind::Method => {
                 if index >= dex.methods().len() {
-                    return Err(Failure::forward_to_jvm());
+                    return Err(invalid());
                 }
                 Ok(RefValue::Descriptor("method", dex.method_descriptor(MethodIdx(reference.index))))
             }
-            _ => Err(Failure::forward_to_jvm()),
+            ReferenceKind::MethodProto => {
+                if index >= dex.prototypes().len() {
+                    return Err(invalid());
+                }
+                Ok(RefValue::Descriptor(
+                    "method_proto",
+                    dex.proto_descriptor(&dex.proto(reseam_dex::ProtoIdx(reference.index))),
+                ))
+            }
+            ReferenceKind::MethodHandle => {
+                if index >= dex.method_handles().len() {
+                    return Err(invalid());
+                }
+                let text = method_handle_text(dex, reseam_dex::MethodHandleIdx(reference.index))
+                    .map_err(|error| self.format_failure(offset, &error))?;
+                Ok(RefValue::Descriptor("method_handle", text))
+            }
+            ReferenceKind::CallSite => {
+                if index >= dex.call_sites().len() {
+                    return Err(invalid());
+                }
+                let text = call_site_text(dex, reseam_dex::CallSiteIdx(reference.index))
+                    .map_err(|error| self.format_failure(offset, &error))?;
+                Ok(RefValue::Descriptor("call_site", text))
+            }
+            ReferenceKind::None => Err(self.failure(offset, "Unsupported dexlib2 reference type none.")),
         }
     }
 
-    fn reference_text(&self, reference: Reference, _offset: u32) -> Result<String, Failure> {
-        Ok(match self.reference_value(reference)? {
+    fn format_failure(&self, offset: u32, error: &str) -> Failure {
+        self.failure(offset, &format!("Could not format reference: {}", crate::server::wire::safe_message(error)))
+    }
+
+    fn reference_text(&self, reference: Reference, offset: u32) -> Result<String, Failure> {
+        Ok(match self.reference_value(reference, offset)? {
             RefValue::Text(units) => format!("\"{}\"", escape_string(&units)),
             RefValue::Descriptor(_, value) => bounded_reference(&value),
         })
@@ -1225,7 +1347,10 @@ impl<'a> Disassembly<'a> {
             None => None,
         };
         if let Some(reference) = insn.reference {
-            operands.insert("reference".into(), self.reference_detail(reference)?);
+            operands.insert("reference".into(), self.reference_detail(reference, insn.offset)?);
+            if let Some(second) = insn.reference2 {
+                operands.insert("reference2".into(), self.reference_detail(second, insn.offset)?);
+            }
         }
         if let Some(branch) = insn.branch {
             let target = checked_target(&Subject { class: &self.class, signature: &self.signature }, insn.offset, branch, "Branch target")?;
@@ -1243,6 +1368,9 @@ impl<'a> Disassembly<'a> {
             Extra::VtableIndex(value) => {
                 operands.insert("vtable_index".into(), json!(value));
             }
+            Extra::Verification(value) => {
+                operands.insert("verification_error".into(), json!(value));
+            }
         }
         if let Some(payload) = insn.payload {
             operands.insert("payload".into(), self.payload_detail(insn, payload)?);
@@ -1256,8 +1384,8 @@ impl<'a> Disassembly<'a> {
         }))
     }
 
-    fn reference_detail(&self, reference: Reference) -> Result<Value, Failure> {
-        let (kind, value) = match self.reference_value(reference)? {
+    fn reference_detail(&self, reference: Reference, offset: u32) -> Result<Value, Failure> {
+        let (kind, value) = match self.reference_value(reference, offset)? {
             RefValue::Text(units) => ("string", String::from_utf16_lossy(&units)),
             RefValue::Descriptor(kind, value) => (kind, value),
         };
@@ -1321,6 +1449,119 @@ impl<'a> Disassembly<'a> {
             }
         }
     }
+}
+
+/// `ReferenceUtil.getMethodHandleString`: `type@member`.
+pub(crate) fn method_handle_text(dex: &DexFile, idx: reseam_dex::MethodHandleIdx) -> Result<String, String> {
+    use reseam_dex::{MethodHandleMember, MethodHandleType};
+    let handle = dex.method_handle(idx).map_err(|error| error.to_string())?;
+    let kind = match handle.handle_type {
+        MethodHandleType::StaticPut => "static-put",
+        MethodHandleType::StaticGet => "static-get",
+        MethodHandleType::InstancePut => "instance-put",
+        MethodHandleType::InstanceGet => "instance-get",
+        MethodHandleType::InvokeStatic => "invoke-static",
+        MethodHandleType::InvokeInstance => "invoke-instance",
+        MethodHandleType::InvokeConstructor => "invoke-constructor",
+        MethodHandleType::InvokeDirect => "invoke-direct",
+        MethodHandleType::InvokeInterface => "invoke-interface",
+    };
+    let member = match handle.member {
+        MethodHandleMember::Field(field) => super::inspect_class::field_descriptor(dex, field),
+        MethodHandleMember::Method(method) => super::inspect_class::method_descriptor(dex, method),
+    };
+    Ok(format!("{kind}@{member}"))
+}
+
+/// `ReferenceUtil.getCallSiteString`: `call_site_N("name", proto, extras...)@bootstrap`.
+pub(crate) fn call_site_text(dex: &DexFile, idx: reseam_dex::CallSiteIdx) -> Result<String, String> {
+    use reseam_dex::{MethodHandleMember, MethodHandleType};
+    let site = dex.call_site(idx).map_err(|error| error.to_string())?;
+    let mut out = format!("call_site_{}(\"", idx.0);
+    write_escaped(&dex.strings().get(site.method_name), &mut out);
+    out.push_str("\",");
+    out.push_str(&dex.proto_descriptor(&dex.proto(site.method_type)));
+    for extra in &site.extra_arguments {
+        out.push(',');
+        write_util_value(dex, extra, &mut out)?;
+    }
+    out.push_str(")@");
+    let handle = dex.method_handle(site.bootstrap_method).map_err(|error| error.to_string())?;
+    if handle.handle_type != MethodHandleType::InvokeStatic {
+        return Err("The linker method handle for a call site must be of type invoke-static".to_string());
+    }
+    match handle.member {
+        MethodHandleMember::Method(method) => out.push_str(&super::inspect_class::method_descriptor(dex, method)),
+        MethodHandleMember::Field(_) => return Err("The linker method handle is not a method".to_string()),
+    }
+    Ok(out)
+}
+
+/// `StringUtils.writeEscapedString`.
+fn write_escaped(value: &str, out: &mut String) {
+    for unit in value.encode_utf16() {
+        match unit {
+            0x08 => out.push_str("\\b"),
+            0x09 => out.push_str("\\t"),
+            0x0a => out.push_str("\\n"),
+            0x0c => out.push_str("\\f"),
+            0x0d => out.push_str("\\r"),
+            0x22 => out.push_str("\\\""),
+            0x5c => out.push_str("\\\\"),
+            0x20..=0x7e => out.push(char::from(unit as u8)),
+            other => out.push_str(&format!("\\u{other:04x}")),
+        }
+    }
+}
+
+/// `EncodedValueUtils.writeEncodedValue`: decimal numbers, quoted strings, member descriptors.
+fn write_util_value(dex: &DexFile, value: &reseam_dex::EncodedValue, out: &mut String) -> Result<(), String> {
+    use reseam_dex::EncodedValue as V;
+    match value {
+        V::Null => out.push_str("null"),
+        V::Boolean(value) => out.push_str(&value.to_string()),
+        V::Byte(value) => out.push_str(&value.to_string()),
+        V::Char(value) => out.push_str(&value.to_string()),
+        V::Short(value) => out.push_str(&value.to_string()),
+        V::Int(value) => out.push_str(&value.to_string()),
+        V::Long(value) => out.push_str(&value.to_string()),
+        V::Float(value) => out.push_str(&super::inspect_class::float_text(*value)),
+        V::Double(value) => out.push_str(&super::inspect_class::double_text(*value)),
+        V::String(index) => {
+            out.push('"');
+            write_escaped(&dex.strings().get(*index), out);
+            out.push('"');
+        }
+        V::Type(index) => out.push_str(&dex.type_descriptor(*index)),
+        V::Field(field) | V::Enum(field) => out.push_str(&super::inspect_class::field_descriptor(dex, *field)),
+        V::Method(method) => out.push_str(&super::inspect_class::method_descriptor(dex, *method)),
+        V::MethodType(proto) => out.push_str(&dex.proto_descriptor(&dex.proto(*proto))),
+        V::MethodHandle(handle) => out.push_str(&method_handle_text(dex, *handle)?),
+        V::Array(values) => {
+            out.push_str("Array[");
+            for (position, element) in values.iter().enumerate() {
+                if position > 0 {
+                    out.push(',');
+                }
+                write_util_value(dex, element, out)?;
+            }
+            out.push(']');
+        }
+        V::Annotation(annotation) => {
+            out.push_str("Annotation[");
+            out.push_str(&dex.type_descriptor(annotation.type_));
+            for element in &annotation.elements {
+                out.push(',');
+                out.push_str(&dex.strings().get(element.name));
+                out.push('=');
+                write_util_value(dex, &element.value, out)?;
+            }
+            out.push(']');
+        }
+        #[allow(unreachable_patterns)]
+        _ => return Err("Unknown encoded value type".to_string()),
+    }
+    Ok(())
 }
 
 enum RefValue {

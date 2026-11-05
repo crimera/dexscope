@@ -797,6 +797,9 @@ impl Renderer<'_> {
         }
         if let Some(reference) = insn.reference {
             operands.push(self.reference(reference.kind, reference.index)?);
+            if let Some(second) = insn.reference2 {
+                operands.push(self.reference(second.kind, second.index)?);
+            }
         }
         if let Some(branch) = insn.branch {
             let target = i64::from(insn.offset) + i64::from(branch);
@@ -844,6 +847,7 @@ impl Renderer<'_> {
             Extra::FieldOffset(value) => operands.push(format!("field@{value}")),
             Extra::InlineIndex(value) => operands.push(format!("inline@{value}")),
             Extra::VtableIndex(value) => operands.push(format!("vtable@{value}")),
+            Extra::Verification(value) => operands.push(format!("verification@{value}")),
         }
         if let Some(Payload::Array { width, count, data }) = insn.payload {
             let width = width as usize;
