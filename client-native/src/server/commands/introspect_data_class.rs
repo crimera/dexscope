@@ -65,7 +65,10 @@ pub fn introspect_data_class(ctx: &Ctx, args: &Args) -> CommandResult {
     let signature = entry.signature(dex);
     let subject = format!("{class_descriptor}->{signature}");
 
-    let disassembly = Disassembly::new(dex, &class_descriptor, &entry, false).map_err(|_| Failure::forward_to_jvm())?;
+    let disassembly = Disassembly::new(dex, &class_descriptor, &entry, false).map_err(|error| {
+        // The JVM's `inspectionFailure` text is not reproduced; the code and status are.
+        introspection_failure(&subject, None, &format!("Could not read the instruction stream: {}", error.message))
+    })?;
     if disassembly.len() > MAX_INSTRUCTIONS {
         return Err(introspection_failure(
             &subject,
@@ -85,7 +88,11 @@ pub fn introspect_data_class(ctx: &Ctx, args: &Args) -> CommandResult {
             continue;
         };
         if reference.index as usize >= dex.strings().len() {
-            return Err(Failure::forward_to_jvm());
+            return Err(introspection_failure(
+                &subject,
+                Some(index),
+                &format!("String reference {} is outside the string pool.", reference.index),
+            ));
         }
         let units = dex.strings().units(reseam_dex::StringIdx(reference.index));
         let Some(label) = extract_label(&units) else { continue };

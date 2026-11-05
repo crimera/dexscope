@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 
 use reseam_dex::DebugBytecode;
 use reseam_dex::{
-    CodeItem, DexError, DexFile, FieldIdx, Instruction, MethodIdx, MethodKind, RefKey, RefQuery, TypeIdx,
+    CodeItem, DexError, DexFile, FieldIdx, MethodIdx, MethodKind, RefKey, RefQuery, TypeIdx,
 };
 use serde_json::{Value, json};
 

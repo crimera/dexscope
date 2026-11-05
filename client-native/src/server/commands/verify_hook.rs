@@ -3,10 +3,10 @@
 //! Ports `VerifyHook.verify` and the `verify_hook` arm of `DaemonServer.kt`. The method is rendered
 //! the way `inspect_method --all` does and each `--expect` regex is tried against every instruction
 //! text. Instructions are matched as they are rendered, so only the hits are kept in memory. A pattern
-//! the Rust `regex` crate rejects is answered by the JVM through `Failure::forward_to_jvm` (it may be
-//! valid Java, and Java's syntax error text cannot be reproduced).
+//! the `regex_compat` engines reject is `INVALID_ARGUMENT`, as for Java's `PatternSyntaxException`; the
+//! syntax error text is ours, not Java's.
 
-use regex::Regex;
+use super::regex_compat::CompatRegex as Regex;
 use serde_json::{Value, json};
 
 use super::disasm::{Disassembly, split_method_arguments};
@@ -46,7 +46,9 @@ pub fn verify_hook(ctx: &Ctx, args: &Args) -> CommandResult {
     }
     let mut compiled = Vec::with_capacity(expectations.len());
     for pattern in &expectations {
-        compiled.push(Regex::new(pattern).map_err(|_| Failure::forward_to_jvm())?);
+        compiled.push(Regex::new(pattern, false).map_err(|message| {
+            invalid(&format!("--expect '{pattern}' is not a valid regular expression: {message}"))
+        })?);
     }
 
     let request = Request {

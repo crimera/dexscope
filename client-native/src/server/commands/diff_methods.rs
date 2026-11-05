@@ -10,9 +10,9 @@
 //!
 //! Through the daemon, `target_method` always falls back to `source_method`, so `target_fingerprint` is
 //! only ever validated here and then rejected as "exactly one of" (the JVM behaves the same way). A
-//! method whose bytecode the shared decoder rejects, an unrenderable reference, a string with a
-//! replacement character, or a similarity below 0.001 (Java prints it in scientific notation) is
-//! answered by the JVM through `Failure::forward_to_jvm`.
+//! method whose bytecode the shared decoder rejects, or an instruction that cannot be rendered, is
+//! `BYTECODE_AMBIGUOUS` as in the JVM. A similarity below 0.001 prints as plain decimal where Java writes
+//! scientific notation (`5.0E-4`); the JSON value is the same number.
 
 use std::sync::Arc;
 
@@ -41,8 +41,13 @@ const MAX_DISPLAY_LINE_LENGTH: usize = 4096;
 const COMPOSER_DESCRIPTOR: &str = "Landroidx/compose/runtime/Composer;";
 const ACCESS_STATIC: u32 = 0x8;
 
-fn forward() -> Failure {
-    Failure::forward_to_jvm()
+/// Marks a render step the JVM's `renderInstruction` throws `IllegalStateException` on (a dangling branch
+/// target, a pool index outside its pool, an unsupported reference). `tokens` turns it into the JVM's
+/// `BYTECODE_AMBIGUOUS`; it never leaves this module.
+const UNRENDERABLE: &str = "RENDER_UNSUPPORTED";
+
+fn unrenderable() -> Failure {
+    Failure::new(UNRENDERABLE, "The instruction cannot be rendered.", "")
 }
 
 fn diff_invalid(message: impl Into<String>) -> Failure {
@@ -381,7 +386,7 @@ fn parse_request(args: &Args) -> Result<Request, Failure> {
     if target_method.is_some() == has_fingerprint {
         return Err(diff_invalid("Provide exactly one of target_method or target_fingerprint."));
     }
-    let target_method = target_method.ok_or_else(forward)?;
+    let target_method = target_method.ok_or_else(|| diff_invalid("Provide exactly one of target_method or target_fingerprint."))?;
 
     let empty = Map::new();
     let options_map = if map.contains_key("options") {
@@ -541,7 +546,14 @@ fn tool_failure(code: String, message: String, recovery: &str) -> Failure {
 }
 
 fn resolve_explicit(ctx: &Ctx, apk: &str, full_descriptor: &str, role: &str) -> Result<Resolved, Failure> {
-    let (class_descriptor, signature) = parse_full_descriptor(full_descriptor).ok_or_else(forward)?;
+    let (class_descriptor, signature) = parse_full_descriptor(full_descriptor).ok_or_else(|| {
+        // `IllegalArgumentException` from `parseFullDescriptor`, caught by the daemon as `DIFF_FAILED`.
+        Failure::new(
+            "DIFF_FAILED",
+            "Method diff failed: invalid method descriptor",
+            "Retry once; if it persists, use inspect_method to verify both method descriptors.",
+        )
+    })?;
     let loaded = ctx.repo.load(apk)?;
     let upper = role.to_uppercase();
     let class = match loaded.find_classes(&class_descriptor) {
@@ -647,7 +659,7 @@ fn normalize_descriptor(descriptor: &str, normalize: bool) -> Result<String, Fai
                 position += 1;
             }
             'L' => {
-                let end = chars[position + 1..].iter().position(|c| *c == ';').ok_or_else(forward)? + position + 1;
+                let end = chars[position + 1..].iter().position(|c| *c == ';').ok_or_else(unrenderable)? + position + 1;
                 let ty: String = chars[position..=end].iter().collect();
                 if is_platform_descriptor(&ty) {
                     result.push_str(&ty);
@@ -706,7 +718,7 @@ impl Renderer<'_> {
     }
 
     fn index_of(&self, target: i64) -> Result<usize, Failure> {
-        let target = u32::try_from(target).map_err(|_| forward())?;
+        let target = u32::try_from(target).map_err(|_| unrenderable())?;
         let (mut low, mut high) = (0usize, self.dis.len());
         while low < high {
             let middle = (low + high) / 2;
@@ -716,7 +728,7 @@ impl Renderer<'_> {
                 std::cmp::Ordering::Greater => high = middle,
             }
         }
-        Err(forward())
+        Err(unrenderable())
     }
 
     fn reference(&self, kind: ReferenceKind, index: u32) -> Result<String, Failure> {
@@ -726,23 +738,26 @@ impl Renderer<'_> {
         match kind {
             ReferenceKind::String => {
                 if position >= dex.strings().len() {
-                    return Err(forward());
+                    return Err(unrenderable());
                 }
-                let text = dex.strings().get(reseam_dex::StringIdx(index));
+                let idx = reseam_dex::StringIdx(index);
+                let text = dex.strings().get(idx);
                 if text.contains('\u{fffd}') {
-                    return Err(forward());
+                    // Invalid MUTF-8 or a lone surrogate: Java holds the raw UTF-16 units. A lone surrogate
+                    // cannot be written out as UTF-8, so it shows as U+FFFD, where the JVM writes `?`.
+                    return Ok(quote(&String::from_utf16_lossy(&dex.strings().units(idx))));
                 }
                 Ok(quote(&text))
             }
             ReferenceKind::Type => {
                 if position >= dex.types().len() {
-                    return Err(forward());
+                    return Err(unrenderable());
                 }
                 normalize_descriptor(&dex.type_descriptor(reseam_dex::TypeIdx(index)), normalize)
             }
             ReferenceKind::Field => {
                 if position >= dex.fields().len() {
-                    return Err(forward());
+                    return Err(unrenderable());
                 }
                 let id = dex.field_id(reseam_dex::FieldIdx(index));
                 let owner_raw = dex.type_descriptor(id.class).into_owned();
@@ -757,7 +772,7 @@ impl Renderer<'_> {
             }
             ReferenceKind::Method => {
                 if position >= dex.methods().len() {
-                    return Err(forward());
+                    return Err(unrenderable());
                 }
                 let id = dex.method_id(reseam_dex::MethodIdx(index));
                 let owner_raw = dex.type_descriptor(id.class).into_owned();
@@ -772,7 +787,7 @@ impl Renderer<'_> {
                 let return_type = normalize_descriptor(&dex.type_descriptor(proto.return_type), normalize)?;
                 Ok(format!("{owner}->{name}({parameters}){return_type}"))
             }
-            _ => Err(forward()),
+            _ => Err(unrenderable()),
         }
     }
 
@@ -804,7 +819,7 @@ impl Renderer<'_> {
         if let Some(branch) = insn.branch {
             let target = i64::from(insn.offset) + i64::from(branch);
             if i32::try_from(target).is_err() {
-                return Err(forward());
+                return Err(unrenderable());
             }
             operands.push(format!(":L_target_{}", self.index_of(target)?));
         }
@@ -816,7 +831,7 @@ impl Renderer<'_> {
                         .iter()
                         .find(|(payload_offset, _)| *payload_offset == insn.offset)
                         .map(|(_, base)| *base)
-                        .ok_or_else(forward)?;
+                        .ok_or_else(unrenderable)?;
                     let mut items = Vec::new();
                     let (count, keys, targets, first_key) = match payload {
                         Payload::Packed { first_key, count, targets } => (count, None, targets, first_key),
@@ -833,7 +848,7 @@ impl Renderer<'_> {
                         };
                         let target = i64::from(base) + i64::from(read(targets, i));
                         if i32::try_from(target).is_err() {
-                            return Err(forward());
+                            return Err(unrenderable());
                         }
                         items.push(format!("{key}->:L_target_{}", self.index_of(target)?));
                     }
@@ -902,7 +917,14 @@ fn register_names(dis: &Disassembly<'_>, layout: &RegisterLayout, normalize: boo
 
 fn read_side(resolved: &Resolved, options: &Options) -> Result<Side, Failure> {
     let dex = resolved.loaded.dex(resolved.class);
-    let dis = Disassembly::new(dex, &resolved.class_descriptor, &resolved.entry, false).map_err(|_| forward())?;
+    let dis = Disassembly::new(dex, &resolved.class_descriptor, &resolved.entry, false).map_err(|failure| {
+        // `ambiguity(resolved, item, detail)`: the decoder's own text, in the JVM's `Could not verify` frame.
+        Failure::new(
+            "BYTECODE_AMBIGUOUS",
+            failure.message.replacen("Could not inspect", "Could not verify", 1),
+            "Replace or re-obtain the APK; diff_methods will not guess over ambiguous bytecode.",
+        )
+    })?;
     let layout = dis.layout();
 
     let mut payload_bases: Vec<(u32, u32)> = Vec::new();
@@ -931,7 +953,20 @@ fn read_side(resolved: &Resolved, options: &Options) -> Result<Side, Failure> {
     for index in 0..dis.len() {
         let insn = dis.insn(index);
         if tokens.len() < options.limit as usize {
-            tokens.push(renderer.render(insn)?);
+            tokens.push(renderer.render(insn).map_err(|failure| {
+                if failure.code != UNRENDERABLE {
+                    return failure;
+                }
+                // `ambiguity(context, item, "Could not render <OPCODE>.")`.
+                Failure::new(
+                    "BYTECODE_AMBIGUOUS",
+                    format!(
+                        "Could not normalize instruction {} at code offset {}: Could not render {}.",
+                        insn.index, insn.offset, insn.info.name
+                    ),
+                    "Use inspect_method to verify the instruction and retry with a readable APK.",
+                )
+            })?);
         }
         code_units += i64::from(insn.units);
         facts.push(Fact {
@@ -1522,9 +1557,6 @@ pub fn diff_methods(ctx: &Ctx, args: &Args) -> CommandResult {
     let denominator = source.tokens.len() + target.tokens.len();
     let similarity =
         if denominator == 0 { 1.0 } else { (2.0 * lcs as f64 / denominator as f64).clamp(0.0, 1.0) };
-    if similarity > 0.0 && similarity < 0.001 {
-        return Err(forward());
-    }
 
     // Signature diff.
     let parameter_edits = myers(&source.parameters, &target.parameters, |left, right| left == right);

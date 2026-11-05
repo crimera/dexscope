@@ -393,7 +393,10 @@ pub(super) fn emulate(
     let used: HashSet<u32> = exclude_registers.iter().copied().collect();
     let discovered = match search.scan(start_index, 0, &used) {
         Ok(discovered) => discovered,
-        Err(ScanError::TooDeep) => return Err(Failure::forward_to_jvm()),
+        // The JVM overflows its stack here (an `Error`, not a `RuntimeException`), which no handler catches.
+        Err(ScanError::TooDeep) => {
+            return Err(crate::server::commands::disasm::internal_error("stack overflow while scanning register flow"));
+        }
         Err(ScanError::Provider(exception)) => return Ok(ProviderResult::failed(requested_count, exception)),
     };
     if discovered.is_empty() {

@@ -21,8 +21,6 @@ const FOUR_BIT_MAX: u32 = 15;
 const EIGHT_BIT_MAX: u32 = 255;
 const MAX_OVERRIDE_LENGTH: usize = 64;
 const MAX_TIMEOUT_MILLIS: i64 = 120_000;
-/// Timeouts below this are answered by the JVM, whose deadline checks can fire on a cold method.
-const NATIVE_MIN_TIMEOUT_MILLIS: i64 = 100;
 const COMPOSE_CHANGED_PARAMETERS_PER_MASK: usize = 10;
 const COMPOSE_DEFAULT_PARAMETERS_PER_MASK: usize = 31;
 const STANDARD_DEFAULT_PARAMETERS_PER_MASK: usize = 32;
@@ -46,9 +44,6 @@ pub(super) fn run(ctx: &Ctx, args: &Args, class_descriptor: String, signature: S
     let timeout = super::optional_int(args, "timeout_millis")?.map_or(30_000, i64::from);
 
     validate_request(&class_descriptor, &signature, target, timeout, &override_value)?;
-    if timeout < NATIVE_MIN_TIMEOUT_MILLIS {
-        return Err(Failure::forward_to_jvm());
-    }
 
     let loaded = ctx.repo.load(&apk)?;
     let class = match loaded.find_classes(&class_descriptor) {
@@ -629,12 +624,16 @@ fn analyze_safety(subject: &Subject, body: &Body, layout: &Layout) -> Result<Saf
 }
 
 /// The part of `verifyInstructionWidth` a decoded body can still fail: an array payload whose element
-/// width dexlib2 rejects. The JVM reports that; the native daemon forwards it.
-fn verify_width(_subject: &Subject, body: &Body, index: usize) -> Result<(), Failure> {
+/// width dexlib2 rejects.
+fn verify_width(subject: &Subject, body: &Body, index: usize) -> Result<(), Failure> {
     if let Instruction::FillArrayDataPayload(data) = body.instruction(index)
         && !matches!(data.element_width, 1 | 2 | 4 | 8)
     {
-        return Err(Failure::forward_to_jvm());
+        return Err(subject.ambiguity(&format!(
+            "{} at instruction {index} has invalid array element width {}.",
+            body.info(index).smali,
+            data.element_width
+        )));
     }
     Ok(())
 }

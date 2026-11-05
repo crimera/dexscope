@@ -403,3 +403,36 @@ pub(crate) fn switch_offsets(reader: &Reader<'_>, payload: Payload) -> Result<Ve
         _ => Ok(Vec::new()),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn units(words: &[u16]) -> Vec<u8> {
+        words.iter().flat_map(|word| word.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn invoke_polymorphic_is_decoded_as_its_real_form() {
+        // invoke-polymorphic {v0, v1}, method@5, proto@3
+        let buf = units(&[0x20fa, 0x0005, 0x0010, 0x0003]);
+        let insn = decode_one(&Reader { buf: &buf }, 0).unwrap();
+        assert_eq!(insn.info.smali, "invoke-polymorphic");
+        assert_eq!(insn.units, 4);
+        assert!(matches!(insn.shape, Shape::Five { count: 2, regs } if regs[0] == 0 && regs[1] == 1));
+        assert_eq!(insn.reference, Some(Ref { kind: ReferenceKind::Method, index: 5 }));
+        // invoke-polymorphic/range {v2 .. v4}, method@7, proto@1
+        let buf = units(&[0x03fb, 0x0007, 0x0002, 0x0001]);
+        let insn = decode_one(&Reader { buf: &buf }, 0).unwrap();
+        assert_eq!(insn.info.smali, "invoke-polymorphic/range");
+        assert!(matches!(insn.shape, Shape::Range { start: 2, count: 3 }));
+    }
+
+    #[test]
+    fn a_read_past_the_buffer_is_an_internal_error() {
+        let buf = units(&[0x0014]);
+        let failure = decode_one(&Reader { buf: &buf }, 0).unwrap_err();
+        assert_eq!(failure.code, "INTERNAL_ERROR");
+        assert_eq!(failure.status, 500);
+    }
+}

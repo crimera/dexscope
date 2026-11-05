@@ -8,11 +8,11 @@
 //!   `exclude_registers[_raw]`, `simulate_alloc` or `liveness`, which runs either the register provider
 //!   ([`provider`]) or the sound liveness analysis ([`cfg`](super::cfg)).
 //!
-//! Only the requested method is decoded. Forwarded to the JVM daemon: a method body the shared `cfg::Body`
-//! cannot reproduce (an ODEX opcode), a class or method body that fails to decode, a malformed branch in
-//! the sound CFG, a provider scan nested more than `MAX_SCAN_DEPTH` deep, a malformed array payload in the
-//! legacy mode, and a legacy `timeout_millis` under 100 (the JVM's deadline is a race that the native
-//! analysis would never lose).
+//! Only the requested method is decoded. A body holding ODEX opcodes is re-framed by `cfg::Body`. A class or
+//! method body that fails to decode, a malformed branch in the sound CFG, and a provider scan nested more
+//! than `MAX_SCAN_DEPTH` deep are `INTERNAL_ERROR`, like the JVM's uncaught exceptions (the CFG text is the
+//! JVM's; the others are our own). A legacy `timeout_millis` is not enforced: the native analysis finishes
+//! before any deadline, where the JVM's deadline can fire on a cold method.
 
 mod legacy;
 mod provider;
@@ -146,7 +146,7 @@ fn analyze(ctx: &Ctx, args: &Args, class_descriptor: String, signature: String) 
                 let handle = std::thread::Builder::new()
                     .stack_size(provider::SCAN_STACK_BYTES)
                     .spawn_scoped(scope, scan)
-                    .map_err(|_| Failure::forward_to_jvm())?;
+                    .map_err(|_| super::disasm::internal_error("could not start the register scan thread"))?;
                 match handle.join() {
                     Ok(result) => result,
                     Err(panic) => std::panic::resume_unwind(panic),
@@ -157,9 +157,9 @@ fn analyze(ctx: &Ctx, args: &Args, class_descriptor: String, signature: String) 
         };
         (Some(result.to_json()), None)
     } else {
-        let mapping = cfg::to_sound_insns_with_formats(&body, dex).map_err(|_| Failure::forward_to_jvm())?;
+        let mapping = cfg::to_sound_insns_with_formats(&body, dex).map_err(|message| super::disasm::internal_error(&message))?;
         let result = cfg::analyze(body.register_count(), &mapping.insns, |index| mapping.format_of(index).to_string(), &excluded)
-            .map_err(|_| Failure::forward_to_jvm())?;
+            .map_err(|message| super::disasm::internal_error(&message))?;
         (None, Some(result.to_json()))
     };
 

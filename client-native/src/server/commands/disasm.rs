@@ -1871,4 +1871,33 @@ mod tests {
         assert_eq!(format_opcode("invoke-virtual/range"), "invoke-virtual/range");
         assert_eq!(format_opcode("CONST_4"), "const-4");
     }
+
+    /// The DEX 038+ forms (0xfa-0xff) in the fixture class `Lfix/Poly;` decode and render natively. The JVM
+    /// reads these bytes as ODEX ops, so there is no parity case; this pins the intended text.
+    #[test]
+    fn dex_038_forms_render_natively() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/parity/fixtures/opcodes.apk");
+        let repository = crate::server::apk::Repository::new(1);
+        let loaded = repository.load(path).expect("the fixture loads");
+        let class = resolve_class(&loaded, "Lfix/Poly;", path).expect("Lfix/Poly; is in the fixture");
+        let dex = loaded.dex(class);
+        let mut lines: Vec<String> = Vec::new();
+        for entry in class_methods(dex, class.index).unwrap() {
+            if entry.has_bytecode() {
+                for (_, text) in render_all(dex, "Lfix/Poly;", &entry).unwrap() {
+                    lines.push(text);
+                }
+            }
+        }
+        for line in &lines {
+            eprintln!("{line}");
+        }
+        let has = |needle: &str| lines.iter().any(|line| line.contains(needle));
+        assert!(has("invoke-polymorphic p0, p1, Ljava/lang/invoke/MethodHandle;->invoke([Ljava/lang/Object;)Ljava/lang/Object;, (I)I"));
+        assert!(has("invoke-polymorphic/range {p0 .. p2}, Ljava/lang/invoke/MethodHandle;->invoke([Ljava/lang/Object;)Ljava/lang/Object;, (II)I"));
+        assert!(has("invoke-custom p0, call_site_1(\"run\",(I)I,\"arg\",1)@Lfix/Poly;->bootstrap("));
+        assert!(has("invoke-custom/range {p0 .. p1}, call_site_0(\"run2\",(II)I)@Lfix/Poly;->bootstrap2("));
+        assert!(has("const-method-handle v0, invoke-static@Lfix/Ops;->helper(ILjava/lang/String;)I"));
+        assert!(has("const-method-type v0, (ILjava/lang/String;)V"));
+    }
 }
