@@ -114,6 +114,8 @@ struct Hit {
     bits: u8,
     /// The element index within a payload, so payload elements keep their order.
     seq: u32,
+    /// The instruction index within the method body.
+    index: u32,
 }
 
 /// A method with at least one hit, and the fields the ordering reads.
@@ -150,6 +152,8 @@ enum Plan {
     Methods(Vec<(u32, u32)>),
     /// Every method; literals equal to a listed value, and payload elements.
     Literals(Vec<i64>),
+    /// Methods that reference any of these string ids (sorted). The hit value is the string id.
+    StrSet(Vec<u32>),
 }
 
 impl Plan {
@@ -157,6 +161,7 @@ impl Plan {
         match self {
             Plan::Str { id } => RefQuery::any_of([RefKey::String(StringIdx(*id))]),
             Plan::Methods(ids) => RefQuery::any_of(ids.iter().map(|(id, _)| RefKey::Method(MethodIdx(*id)))),
+            Plan::StrSet(ids) => RefQuery::any_of(ids.iter().map(|id| RefKey::String(StringIdx(*id)))),
             Plan::Types(_) | Plan::Literals(_) => RefQuery::default(),
         }
     }
@@ -168,6 +173,7 @@ impl Plan {
             Plan::Types(types) => fact.type_ref.is_some_and(|id| lookup(types, id).is_some()),
             Plan::Methods(ids) => fact.method.is_some_and(|id| lookup(ids, id).is_some()),
             Plan::Literals(_) => fact.literal.is_some() || fact.opcode == Some(ARRAY_PAYLOAD),
+            Plan::StrSet(ids) => fact.string.is_some_and(|id| ids.binary_search(&id).is_ok()),
         }
     }
 }
@@ -279,6 +285,60 @@ impl Matches {
         }
         (count, targets)
     }
+}
+
+/// One matching instruction with its instruction index, for callers that print `[N]` sites.
+pub struct Site {
+    pub class_type: String,
+    /// `name(params)ret`.
+    pub signature: String,
+    /// The instruction index within the method body.
+    pub index: u32,
+    /// The DEX entry that holds the method.
+    pub entry: usize,
+    /// The matched literal, or the string id for string-set searches.
+    pub value: i64,
+}
+
+impl Matches {
+    /// Every hit as a site, in match order.
+    pub fn sites(&self) -> Vec<Site> {
+        self.hits
+            .iter()
+            .map(|hit| {
+                let row = &self.methods[hit.method as usize];
+                Site {
+                    class_type: row.class_type.clone(),
+                    signature: row.signature.clone(),
+                    index: hit.index,
+                    entry: row.entry as usize,
+                    value: hit.value,
+                }
+            })
+            .collect()
+    }
+}
+
+/// Every instruction whose integer literal equals one of `values`, ordered by site.
+pub fn search_literals(loaded: &LoadedApk, values: &[i64]) -> Result<Vec<Site>, Failure> {
+    let gathered = scan_all(loaded, None, |_, _| Some(Plan::Literals(values.to_vec())))?;
+    Ok(gathered.finish(Kind::Integer, true).sites())
+}
+
+/// Every instruction that loads a DEX string accepted by `accept`, ordered by site. `value` is
+/// the string id within the site's DEX entry.
+pub fn search_string_set(loaded: &LoadedApk, accept: impl Fn(&str) -> bool) -> Result<Vec<Site>, Failure> {
+    let gathered = scan_all(loaded, None, |_, dex| {
+        let ids: Vec<u32> = dex
+            .strings()
+            .iter()
+            .enumerate()
+            .filter(|(_, text)| accept(text))
+            .map(|(id, _)| id as u32)
+            .collect();
+        (!ids.is_empty()).then_some(Plan::StrSet(ids))
+    })?;
+    Ok(gathered.finish(Kind::String, true).sites())
 }
 
 /// `AnchorIndex.matches`: the ordered matches of `anchor` in `loaded`. `package` is the
@@ -515,6 +575,11 @@ fn scan_method(
                     hits.push(plain_hit(0, offset, opcode));
                 }
             }
+            Plan::StrSet(ids) => {
+                if let Some(id) = fact.string.filter(|id| ids.binary_search(id).is_ok()) {
+                    hits.push(Hit { value: i64::from(id), ..plain_hit(0, offset, opcode) });
+                }
+            }
             Plan::Types(types) => {
                 if let Some(group) = fact.type_ref.and_then(|id| lookup(types, id)) {
                     hits.push(plain_hit(group, offset, opcode));
@@ -530,7 +595,7 @@ fn scan_method(
                     if let Some(group) = values.iter().position(|v| *v == value) {
                         // dexlib2 reads every `const-wide*` form as a wide literal, so it reports 64 bits.
                         let bits = if (CONST_WIDE_16..=CONST_WIDE_HIGH16).contains(&opcode) { 64 } else { 32 };
-                        hits.push(Hit { group: group as u32, method: 0, offset, opcode, value, bits, seq: 0 });
+                        hits.push(Hit { group: group as u32, method: 0, offset, opcode, value, bits, seq: 0, index: 0 });
                     }
                 }
                 if let Some(Instruction::FillArrayDataPayload(payload)) = instructions.and_then(|list| list.get(index)) {
@@ -544,6 +609,7 @@ fn scan_method(
                                 value: element,
                                 bits: (payload.element_width * 8) as u8,
                                 seq: seq as u32,
+                                index: 0,
                             });
                         }
                     }
@@ -553,6 +619,9 @@ fn scan_method(
     }
     if hits.is_empty() {
         return Ok(None);
+    }
+    for hit in &mut hits {
+        hit.index = offsets.iter().position(|o| *o == hit.offset).unwrap_or(0) as u32;
     }
 
     let id = dex.method_id(view.method);
@@ -570,7 +639,7 @@ fn scan_method(
 }
 
 fn plain_hit(group: u32, offset: u32, opcode: u16) -> Hit {
-    Hit { group, method: 0, offset, opcode, value: 0, bits: 0, seq: 0 }
+    Hit { group, method: 0, offset, opcode, value: 0, bits: 0, seq: 0, index: 0 }
 }
 
 /// Code-unit offsets of each instruction. Fixed-width opcodes are sized from their format. A method

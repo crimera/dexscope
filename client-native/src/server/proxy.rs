@@ -13,6 +13,54 @@ use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// Canonical wire names still answered by the JVM sidecar. Entries are removed as their ports land;
+/// a command that is neither native nor listed here or in `JVM_ONLY` is answered `UNKNOWN_COMMAND`.
+pub const NOT_YET_NATIVE: &[&str] = &[
+    "smali",
+    "resolve_resource",
+    "search_color",
+    "verify_method",
+    "verify_class",
+    "verify_diff",
+    "test_patch",
+    "introspect_data_class",
+];
+
+/// Commands that stay on the JVM permanently (`jadx` depends on a JVM-only library).
+/// Kept apart from `NOT_YET_NATIVE` so porting work never removes them.
+pub const JVM_ONLY: &[&str] = &["jadx"];
+
+/// Start of the error `forward` returns when no JVM could start.
+pub const NO_JVM_PREFIX: &str = "no JVM available";
+
+/// How long a failed availability check is remembered.
+const NEGATIVE_CACHE: Duration = Duration::from_secs(30);
+
+static UNAVAILABLE_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// True when `java` is under `$JAVA_HOME/bin` or on PATH.
+fn java_present() -> bool {
+    if env::var_os("JAVA_HOME").is_some_and(|home| Path::new(&home).join("bin/java").is_file()) {
+        return true;
+    }
+    env::var_os("PATH").is_some_and(|path| env::split_paths(&path).any(|dir| dir.join("java").is_file()))
+}
+
+/// Checks that a sidecar could plausibly start: java plus a resolvable server command. A failure is
+/// remembered for about 30 seconds so repeated calls stay instant.
+fn plausible() -> bool {
+    let mut guard = UNAVAILABLE_UNTIL.lock().unwrap_or_else(PoisonError::into_inner);
+    if guard.is_some_and(|until| Instant::now() < until) {
+        return false;
+    }
+    if java_present() && crate::get_server_command().is_some() {
+        *guard = None;
+        return true;
+    }
+    *guard = Some(Instant::now() + NEGATIVE_CACHE);
+    false
+}
+
 const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 600;
 const DEFAULT_STARTUP_TIMEOUT_SECS: u64 = 25;
 const DEFAULT_JVM_IDLE_MINUTES: u64 = 5;
@@ -36,6 +84,11 @@ impl Sidecar {
     /// Sends one request line and returns the sidecar's reply without its trailing newline.
     /// Starts the sidecar first when nothing is listening.
     pub fn forward(&self, line: &str) -> Result<String, String> {
+        if !self.is_live() && !plausible() {
+            return Err(format!(
+                "{NO_JVM_PREFIX}: install a JDK and dexscope-server (or set DEXSCOPE_SERVER_BIN)"
+            ));
+        }
         let stream = match UnixStream::connect(&self.socket) {
             Ok(stream) => stream,
             Err(_) => {

@@ -285,6 +285,41 @@ dexscope verify-hook /data/patched.apk 'LX/Foo;->bar()V' --expect 'invoke-static
 adb logcat -d MyTag:E '*:S' | dexscope stack /data/sample.apk -
 ```
 
+### 12. Navigation: handles, find, caller trees, fingerprint disambiguation
+```bash
+# UI text -> string resources -> layouts/menus using them -> methods loading those ids, plus const-string hits
+dexscope find /data/sample.apk "Playback speed" --limit 5      # --exact = case-sensitive equality
+
+# Caller tree (direction in, method or field target, depth 2-6), labelled entry points
+dexscope xref /data/sample.apk @2 --depth 3 --limit 40
+
+# Ambiguous fingerprint -> which features separate the matches, plus a pasteable flag per candidate
+dexscope dry-run /data/sample.apk --return Z --string download
+dexscope dry-run /data/sample.apk --return Z --string download --called-by 'Lofm;->onClick(Landroid/view/View;)V'
+```
+
+- **Handles.** Compact output tags member descriptors and a line's leading class with `@N`
+  (`@4 Lm4/e;->h(...)V`). Pass `@N` anywhere a descriptor is expected: `inspect-method APK @4`, `xref APK @4`,
+  `--called-by @4`. The same descriptor always gets the same N; the table lives beside the daemon socket
+  (`<socket>.handles.tsv`) and stops growing at 200k entries (delete the file to reset). Unknown handle: exit 2.
+- **`next:`** ends compact output with the obvious follow-up (`inspect-method @N | xref @N --depth 3`,
+  `xref @N --kind field`, `inspect-class @N`). The APK is omitted: it's the one you just used.
+- Turn both off with `--no-hints` or `DEXSCOPE_HINTS=0`. `--json`, smali/dump-class, jadx, `manifest --xml`
+  and `inspect-method --out` are never annotated. Quoted descriptors stay untagged so suggestions paste cleanly.
+- **`find`**: case-insensitive substring over `@string` values in all configs. It reports `loads @string/x`,
+  `loads @id/x` for views/menu items that use the string, and `inflates layout/x`. It skips plurals/arrays and
+  literal (non-reference) `android:text`. For split containers it reads resources from `base.apk` and skips code;
+  run it on the inner APK for code. No hit usually means server-side or runtime-built text.
+- **`xref --depth`** prints a tree with `[insn-index] opcode`. Leaves are labelled `entry: click listener |
+  lifecycle | receiver | provider | callback` or `no callers`. A method with no direct callers expands through the
+  overridden supertype method (`via Lsuper;->m()V`); DI providers/interfaces can make this wide, so keep `--limit`
+  small. `(cycle)` and `(see above)` stop repeats. Calls through a subclass reference to an inherited method are
+  not followed. The first call per APK builds a caller index (~1s on YouTube); later calls take ~15ms.
+- **`dry-run` disambiguation** (2-8 matches, on by default with hints, or `--explain`): `they differ by: …`, then
+  `to pick X: --string … or --called-by '…'`. Prefer `--string` and framework `--call` suggestions: obfuscated
+  `--called-by`/`--class` values change between versions, so re-check across every APK. `--called-by METHOD`
+  (repeatable, exact reference) keeps methods that METHOD invokes.
+
 ## Playbook: "why is this surface still colour X?"
 1. `dexscope color APK '#RRGGBB'` first. It covers resources AND code; resource edits never reach Compose,
    whose palettes are usually hard-coded constants (`const-wide 0x00000000AARRGGBB` then `shl-long 32`).

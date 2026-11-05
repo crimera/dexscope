@@ -1041,7 +1041,7 @@ impl<'a> Disassembly<'a> {
     }
 
     /// `DisassemblyFormatter.matches`: whether `pattern` matches the opcode name, its formatted form, or the operands.
-    pub(crate) fn matches(&self, index: usize, pattern: &regex::Regex) -> Result<bool, Failure> {
+    pub(crate) fn matches(&self, index: usize, pattern: &super::regex_compat::CompatRegex) -> Result<bool, Failure> {
         let insn = &self.insns[index];
         let opcode = insn.info.smali;
         let formatted = format_opcode(opcode);

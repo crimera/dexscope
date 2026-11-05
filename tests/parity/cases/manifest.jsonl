@@ -22,3 +22,7 @@
 {"name": "manifest_non_apk_file", "request": {"cmd": "manifest", "apk": "/etc/hosts"}}
 {"name": "manifest_invalid_type", "request": {"cmd": "manifest", "apk": "${YT}", "args": {"type": "bogus"}}}
 {"name": "manifest_xml_flag", "request": {"cmd": "manifest", "apk": "${YT}", "args": {"xml": true}}}
+{"name": "manifest_xml_flag_ytm", "request": {"cmd": "manifest", "apk": "${YTM}", "args": {"xml": true}}}
+{"name": "manifest_xml_flag_ytmsplit", "request": {"cmd": "manifest", "apk": "${YTMSPLIT}", "args": {"xml": true}}}
+{"name": "manifest_xml_type_ytm", "request": {"cmd": "manifest", "apk": "${YTM}", "args": {"type": "xml"}}}
+{"name": "manifest_xml_non_apk_file", "request": {"cmd": "manifest", "apk": "/etc/hosts", "args": {"xml": true}}}

@@ -286,6 +286,12 @@ impl Repository {
         Ok(loaded)
     }
 
+    /// The cached `(resolved path, loaded APK)` pairs in LRU order, most recently used first.
+    pub fn loaded_apks(&self) -> Vec<(String, Arc<LoadedApk>)> {
+        let cache = self.cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.iter().map(|(key, _, apk)| (key.clone(), Arc::clone(apk))).collect()
+    }
+
     pub fn clear(&self) {
         self.cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
     }
