@@ -21,7 +21,9 @@ pub mod opcodes;
 pub mod regex_compat;
 pub mod search_classes;
 pub mod stack;
+pub mod test_patch;
 pub mod trace_arg;
+pub mod verify;
 pub mod verify_hook;
 
 pub type Op = fn(&Ctx, &Args) -> CommandResult;
@@ -43,7 +45,9 @@ pub fn lookup(command: &str) -> Option<Op> {
         "search_classes" => Some(search_classes::search_classes),
         "stack" => Some(stack::stack),
         "trace_arg" => Some(trace_arg::trace_arg),
+        "verify_class" => Some(verify::verify_class),
         "verify_hook" => Some(verify_hook::verify_hook),
+        "verify_method" => Some(verify::verify_method),
         _ => None,
     }
 }
@@ -55,6 +59,8 @@ pub fn lookup_whole(command: &str) -> Option<Op> {
         "check_anchor_stability" => Some(check_stability::check_anchor_stability),
         "diff_methods" => Some(diff_methods::diff_methods),
         "dry_run_fingerprint" => Some(dry_run::dry_run_fingerprint),
+        "test_patch" => Some(test_patch::test_patch),
+        "verify_diff" => Some(verify::verify_diff),
         _ => None,
     }
 }

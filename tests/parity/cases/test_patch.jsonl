@@ -1,0 +1,14 @@
+{"name": "tp_valid_paths", "request": {"cmd": "test_patch", "args": {"patch": "${FIX}", "apk": "${FIX}"}}}
+{"name": "tp_valid_yt", "request": {"cmd": "test_patch", "args": {"patch": "${FIX}", "apk": "${YT}"}}}
+{"name": "tp_missing_patch", "request": {"cmd": "test_patch", "args": {"apk": "${FIX}"}}}
+{"name": "tp_missing_apk", "request": {"cmd": "test_patch", "args": {"patch": "${FIX}"}}}
+{"name": "tp_patch_nonexistent", "request": {"cmd": "test_patch", "args": {"patch": "/nonexistent/p.patch", "apk": "${FIX}"}}}
+{"name": "tp_apk_nonexistent", "request": {"cmd": "test_patch", "args": {"patch": "${FIX}", "apk": "/nonexistent/a.apk"}}}
+{"name": "tp_patch_directory", "request": {"cmd": "test_patch", "args": {"patch": "/tmp", "apk": "${FIX}"}}}
+{"name": "tp_apk_directory", "request": {"cmd": "test_patch", "args": {"patch": "${FIX}", "apk": "/tmp"}}}
+{"name": "tp_patch_blank", "request": {"cmd": "test_patch", "args": {"patch": "  ", "apk": "${FIX}"}}}
+{"name": "tp_apk_blank", "request": {"cmd": "test_patch", "args": {"patch": "${FIX}", "apk": "  "}}}
+{"name": "tp_patch_number", "request": {"cmd": "test_patch", "args": {"patch": 5, "apk": "${FIX}"}}}
+{"name": "tp_both_missing", "request": {"cmd": "test_patch", "args": {}}}
+{"name": "tp_relative_patch", "request": {"cmd": "test_patch", "args": {"patch": "relative/p.patch", "apk": "${FIX}"}}}
+{"name": "tp_tilde_patch", "request": {"cmd": "test_patch", "args": {"patch": "~/definitely-missing.patch", "apk": "${FIX}"}}}
