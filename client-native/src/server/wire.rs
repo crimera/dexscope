@@ -16,10 +16,9 @@ const MAX_JSON_DEPTH: usize = 32;
 const MAX_JSON_OBJECT_FIELDS: usize = 128;
 const MAX_JSON_ARRAY_ITEMS: usize = 256;
 const MAX_JSON_STRING_CHARS: usize = 16 * 1024;
+const MAX_JSON_NUMBER_CHARS: usize = 128;
 pub const MAX_BATCH_APKS: usize = 10;
 pub const MAX_DIAGNOSTIC_LENGTH: usize = 500;
-/// Code of the marker a native handler returns when the JVM daemon must answer the whole request.
-pub const FORWARD_TO_JVM: &str = "FORWARD_TO_JVM";
 pub const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_RESPONSE_CHARS: usize = (MAX_RESPONSE_BYTES - 1) / 4;
 
@@ -69,15 +68,6 @@ impl Failure {
     pub fn diagnostics(mut self, diagnostics: Value) -> Self {
         self.diagnostics = Some(diagnostics);
         self
-    }
-
-    /// The marker for a request the native daemon cannot reproduce; the JVM daemon answers it instead.
-    pub fn forward_to_jvm() -> Self {
-        Self::new(FORWARD_TO_JVM, "handled by the JVM daemon", "")
-    }
-
-    pub fn is_forward(&self) -> bool {
-        self.code == FORWARD_TO_JVM
     }
 
     fn error_object(&self, with_status: bool) -> Value {
@@ -277,43 +267,302 @@ pub struct Request {
     pub format: Format,
 }
 
-/// Parses a request the native daemon may answer itself. `None` means the line
-/// is malformed or exceeds a wire limit; the caller forwards it to the JVM daemon
-/// so the client sees the canonical error text.
-pub fn parse_request(line: &str) -> Option<Request> {
+const INVALID_JSON_RECOVERY: &str = "Send exactly one JSON object per line.";
+const JACKSON_SOURCE: &str = "[Source: REDACTED (`StreamReadFeature.INCLUDE_SOURCE_IN_LOCATION` disabled); line: 1, column: ";
+
+fn invalid_json(detail: &str) -> Failure {
+    Failure::new("INVALID_JSON", format!("Request is not valid JSON: {}", safe_message(detail)), INVALID_JSON_RECOVERY)
+}
+
+fn too_deep() -> Failure {
+    Failure::new(
+        "REQUEST_TOO_DEEP",
+        format!("JSON nesting exceeds the maximum depth of {MAX_JSON_DEPTH}."),
+        format!("Flatten the request and send no more than {MAX_JSON_DEPTH} nested objects or arrays."),
+    )
+}
+
+/// Jackson's stream constraints exceptions word an over-long name as `Name length (N) exceeds ...`, which
+/// `classifyStreamConstraint` maps to `REQUEST_STRING_TOO_LARGE`.
+fn name_too_large() -> Failure {
+    Failure::new(
+        "REQUEST_STRING_TOO_LARGE",
+        format!("A JSON string exceeds the maximum of {MAX_JSON_STRING_CHARS} characters."),
+        "Shorten request strings before retrying.",
+    )
+}
+
+/// Jackson's 1-based column for the byte offset `offset` of `line`: UTF-16 code units.
+fn jackson_column(line: &str, offset: usize) -> usize {
+    let prefix = line.get(..offset.min(line.len())).unwrap_or(line);
+    prefix.encode_utf16().count() + 1
+}
+
+/// Byte offset and length of the first number token longer than Jackson's `maxNumberLength`, if any.
+fn oversized_number(line: &str) -> Option<(usize, usize)> {
+    let bytes = line.as_bytes();
+    let (mut in_string, mut escaped) = (false, false);
+    let mut start: Option<usize> = None;
+    for (index, &byte) in bytes.iter().enumerate() {
+        if in_string {
+            match (escaped, byte) {
+                (true, _) => escaped = false,
+                (false, b'\\') => escaped = true,
+                (false, b'"') => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        if matches!(byte, b'0'..=b'9' | b'+' | b'-' | b'.' | b'e' | b'E') {
+            start.get_or_insert(index);
+            continue;
+        }
+        if let Some(from) = start.take()
+            && index - from > MAX_JSON_NUMBER_CHARS
+        {
+            return Some((from, index - from));
+        }
+        in_string = byte == b'"';
+    }
+    start.filter(|from| bytes.len() - from > MAX_JSON_NUMBER_CHARS).map(|from| (from, bytes.len() - from))
+}
+
+/// Column of the innermost container that is still open at the end of `line` (string-aware scan).
+fn innermost_open_container(line: &str) -> Option<usize> {
+    let (mut in_string, mut escaped) = (false, false);
+    let mut open = Vec::new();
+    for (offset, byte) in line.bytes().enumerate() {
+        if in_string {
+            match (escaped, byte) {
+                (true, _) => escaped = false,
+                (false, b'\\') => escaped = true,
+                (false, b'"') => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'{' | b'[' => open.push(offset),
+            b'}' | b']' => {
+                open.pop();
+            }
+            _ => {}
+        }
+    }
+    open.last().map(|&offset| jackson_column(line, offset))
+}
+
+/// Jackson's wording for unexpected end of input; any other serde syntax error keeps serde's own wording
+/// (the code, status and recovery still match the JVM, the detail text and column do not).
+fn syntax_failure(line: &str, message: &str, error: &serde_json::Error) -> Failure {
+    let end_column = jackson_column(line, line.len());
+    let location = |column: usize| format!("\n at {JACKSON_SOURCE}{column}]");
+    match message {
+        "EOF while parsing an object" | "EOF while parsing a list" => {
+            let kind = if message.ends_with("object") { "Object" } else { "Array" };
+            let start = innermost_open_container(line).unwrap_or(1);
+            invalid_json(&format!(
+                "Unexpected end-of-input: expected close marker for {kind} (start marker at {JACKSON_SOURCE}{start}]){}",
+                location(end_column)
+            ))
+        }
+        "EOF while parsing a string" => invalid_json(&format!(
+            "Unexpected end-of-input: was expecting closing quote for a string value{}",
+            location(end_column)
+        )),
+        _ => invalid_json(&format!("{message}{}", location(jackson_column_of(line, error)))),
+    }
+}
+
+/// The `INVALID_JSON` Jackson reports for a number token over `maxNumberLength`, when it starts before `limit`.
+fn oversized_number_failure(line: &str, limit: usize) -> Option<Failure> {
+    let (offset, length) = oversized_number(line)?;
+    (offset < limit).then(|| {
+        invalid_json(&format!(
+            "Number value length ({length}) exceeds the maximum allowed ({MAX_JSON_NUMBER_CHARS}, from `StreamReadConstraints.getMaxNumberLength()`)"
+        ))
+    })
+}
+
+/// Maps a failed strict parse to the failure `parseRequest` throws. Our `StrictVisitor` tags its own
+/// errors with `@`-prefixed messages; everything else is a serde syntax error.
+fn classify_parse_error(line: &str, error: &serde_json::Error) -> Failure {
+    let text = error.to_string();
+    let message = text.rsplit_once(" at line ").map_or(text.as_str(), |(head, _)| head);
+    let column = jackson_column_of(line, error);
+    if let Some(failure) = oversized_number_failure(line, column_to_offset(line, error)) {
+        return failure;
+    }
+    match message {
+        "@deep" => too_deep(),
+        "@name" => name_too_large(),
+        _ => {
+            if let Some(length) = message.strip_prefix("@string:") {
+                return invalid_json(&format!(
+                    "String value length ({length}) exceeds the maximum allowed ({MAX_JSON_STRING_CHARS}, from `StreamReadConstraints.getMaxStringLength()`)"
+                ));
+            }
+            match message.strip_prefix("@dup:") {
+                Some(key) => invalid_json(&format!("Duplicate field '{key}'\n at {JACKSON_SOURCE}{column}]")),
+                None => syntax_failure(line, message, error),
+            }
+        }
+    }
+}
+
+/// Byte offset of serde's reported position (its column counts bytes, 1-based).
+fn column_to_offset(line: &str, error: &serde_json::Error) -> usize {
+    error.column().saturating_sub(1).min(line.len())
+}
+
+fn jackson_column_of(line: &str, error: &serde_json::Error) -> usize {
+    jackson_column(line, column_to_offset(line, error) + 1)
+}
+
+/// `Trailing token (of type X) found after value ...` for the text after the root value, as Jackson words it.
+fn trailing_token_failure(line: &str, error: &serde_json::Error) -> Failure {
+    let offset = column_to_offset(line, error);
+    let column = jackson_column(line, offset);
+    let rest = &line[offset.min(line.len())..];
+    let token_type = match rest.chars().next() {
+        Some('{') => Some("START_OBJECT"),
+        Some('[') => Some("START_ARRAY"),
+        Some('"') => Some("VALUE_STRING"),
+        Some('-' | '0'..='9') => Some(if rest.split(|c: char| !"+-.eE0123456789".contains(c)).next().is_some_and(|n| n.contains(['.', 'e', 'E'])) {
+            "VALUE_NUMBER_FLOAT"
+        } else {
+            "VALUE_NUMBER_INT"
+        }),
+        _ if rest.starts_with("true") => Some("VALUE_TRUE"),
+        _ if rest.starts_with("false") => Some("VALUE_FALSE"),
+        _ if rest.starts_with("null") => Some("VALUE_NULL"),
+        _ => None,
+    };
+    match token_type {
+        Some(kind) => invalid_json(&format!(
+            "Trailing token (of type {kind}) found after value (bound as `com.fasterxml.jackson.databind.JsonNode`): not allowed as per `DeserializationFeature.FAIL_ON_TRAILING_TOKENS`\n at {JACKSON_SOURCE}{column}]"
+        )),
+        None => invalid_json(&format!("Unexpected trailing characters\n at {JACKSON_SOURCE}{column}]")),
+    }
+}
+
+/// `validateRequestNode`: the field and item counts, checked on the finished tree (string, name and number
+/// lengths are Jackson stream constraints, enforced while reading).
+fn validate_request_node(node: &Value, depth: usize) -> Result<(), Failure> {
+    if depth > MAX_JSON_DEPTH {
+        return Err(too_deep());
+    }
+    match node {
+        Value::Object(fields) => {
+            if fields.len() > MAX_JSON_OBJECT_FIELDS {
+                return Err(Failure::new(
+                    "REQUEST_OBJECT_TOO_LARGE",
+                    format!("A JSON object contains more than {MAX_JSON_OBJECT_FIELDS} fields."),
+                    "Send only supported command arguments.",
+                ));
+            }
+            fields.values().try_for_each(|value| validate_request_node(value, depth + 1))
+        }
+        Value::Array(items) => {
+            if items.len() > MAX_JSON_ARRAY_ITEMS {
+                return Err(Failure::new(
+                    "REQUEST_ARRAY_TOO_LARGE",
+                    format!("A JSON array contains more than {MAX_JSON_ARRAY_ITEMS} items."),
+                    "Send fewer items per request.",
+                ));
+            }
+            items.iter().try_for_each(|item| validate_request_node(item, depth + 1))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn invalid_request(message: &str, recovery: &str) -> Failure {
+    Failure::new("INVALID_REQUEST", message, recovery)
+}
+
+/// Parses one request line exactly as `DaemonServer.parseRequest` does. Every failure the JVM reports for a
+/// bad line is reported here with the same code, message and recovery; the JVM always answers such a failure
+/// with a null id and compact format (the id and format are only adopted after a successful parse), so the
+/// caller encodes it that way.
+pub fn parse_request(line: &str) -> Result<Request, Failure> {
     let mut deserializer = serde_json::Deserializer::from_str(line);
-    let root = StrictValue::deserialize_root(&mut deserializer).ok()?;
-    deserializer.end().ok()?;
-    let Value::Object(mut root) = root else { return None };
+    let root = match StrictValue::deserialize_root(&mut deserializer) {
+        Ok(root) => root,
+        Err(error) => return Err(classify_parse_error(line, &error)),
+    };
+    if let Err(error) = deserializer.end() {
+        let offset = column_to_offset(line, &error);
+        return Err(oversized_number_failure(line, offset).unwrap_or_else(|| trailing_token_failure(line, &error)));
+    }
+    if let Some(failure) = oversized_number_failure(line, line.len() + 1) {
+        return Err(failure);
+    }
+    validate_request_node(&root, 0)?;
+    let Value::Object(mut root) = root else {
+        return Err(invalid_request(
+            "Request must be a JSON object.",
+            "Send an object containing id, cmd, args, and optional format.",
+        ));
+    };
 
     let id = root.get("id").cloned().unwrap_or(Value::Null);
     let command = match root.get("cmd") {
         Some(Value::String(cmd)) if !cmd.trim().is_empty() => cmd.trim().to_string(),
-        _ => return None,
+        _ => {
+            return Err(invalid_request(
+                "cmd must be a non-empty string.",
+                "Provide a supported command name in the cmd property.",
+            ));
+        }
     };
     let mut args = match root.shift_remove("args") {
         None | Some(Value::Null) => Map::new(),
         Some(Value::Object(args)) => args,
-        Some(_) => return None,
+        Some(_) => {
+            return Err(invalid_request(
+                "args must be a JSON object.",
+                "Put command-specific arguments inside the args object.",
+            ));
+        }
     };
     if let Some(apk) = root.get("apk") {
-        match apk {
-            Value::String(apk) if !apk.trim().is_empty() && !args.contains_key("apk") => {
-                args.insert("apk".into(), json!(apk));
+        let apk = match apk {
+            Value::String(apk) if !apk.trim().is_empty() => apk,
+            _ => {
+                return Err(Failure::new(
+                    "INVALID_ARGUMENT",
+                    "apk must be a non-empty string when provided at the request level.",
+                    "Provide an absolute or relative path to an existing APK/container file.",
+                ));
             }
-            _ => return None,
+        };
+        if args.contains_key("apk") {
+            return Err(invalid_request(
+                "apk must be provided either at the request level or inside args, not both.",
+                "Send one unambiguous apk path.",
+            ));
         }
+        args.insert("apk".into(), json!(apk));
     }
+    let format_error = || {
+        Failure::new(
+            "INVALID_ARGUMENT",
+            "format must be compact or json.",
+            "Omit format for compact output or set it to json.",
+        )
+    };
     let format = match root.get("format") {
         None | Some(Value::Null) => Format::Compact,
-        Some(Value::String(text)) => match text.trim().to_ascii_lowercase().as_str() {
+        Some(Value::String(text)) => match text.to_lowercase().as_str() {
             "compact" => Format::Compact,
             "json" => Format::Json,
-            _ => return None,
+            _ => return Err(format_error()),
         },
-        Some(_) => return None,
+        Some(_) => return Err(format_error()),
     };
-    Some(Request { id, command, args: Args(args), format })
+    Ok(Request { id, command, args: Args(args), format })
 }
 
 /// The command aliases accepted by `DaemonServer.canonicalCommand`.
@@ -446,7 +695,6 @@ pub fn dispatch_for_apks(
                 compact.push(format!("# apk: {apk}\n{body}"));
                 rows.push((apk.clone(), true, result.compact));
             }
-            Err(failure) if failure.is_forward() => return Err(failure),
             Err(failure) => {
                 structured.push(json!({
                     "apk": apk, "ok": false, "result": null, "error": failure.error_object(true),
@@ -531,8 +779,9 @@ pub fn compact_no_matches(compact: String, table: bool) -> String {
     if compact.is_empty() && !table { "0 matches".to_string() } else { compact }
 }
 
-/// A JSON value parsed with Jackson's limits: duplicate keys, depth, field,
-/// item, and string-length bounds are all rejected.
+/// A JSON value parsed with Jackson's stream-level limits: duplicate keys, nesting depth and string/name
+/// length are rejected while reading (errors are `@`-tagged for `classify_parse_error`); field and item
+/// counts are checked on the finished tree by `validate_request_node`.
 struct StrictValue;
 
 impl StrictValue {
@@ -553,9 +802,6 @@ impl<'de> de::DeserializeSeed<'de> for Nested {
     type Value = Value;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
-        if self.depth > MAX_JSON_DEPTH {
-            return Err(de::Error::custom("nesting too deep"));
-        }
         deserializer.deserialize_any(StrictVisitor { depth: self.depth })
     }
 }
@@ -584,8 +830,9 @@ impl<'de> Visitor<'de> for StrictVisitor {
     }
 
     fn visit_str<E: de::Error>(self, value: &str) -> Result<Value, E> {
-        if value.chars().count() > MAX_JSON_STRING_CHARS {
-            return Err(E::custom("string too long"));
+        let length = value.encode_utf16().count();
+        if length > MAX_JSON_STRING_CHARS {
+            return Err(E::custom(format!("@string:{length}")));
         }
         Ok(Value::String(value.to_string()))
     }
@@ -603,27 +850,27 @@ impl<'de> Visitor<'de> for StrictVisitor {
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err(de::Error::custom("@deep"));
+        }
         let mut items = Vec::new();
         while let Some(item) = seq.next_element_seed(Nested { depth: self.depth + 1 })? {
-            if items.len() >= MAX_JSON_ARRAY_ITEMS {
-                return Err(de::Error::custom("array too large"));
-            }
             items.push(item);
         }
         Ok(Value::Array(items))
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err(de::Error::custom("@deep"));
+        }
         let mut object = Map::new();
         while let Some(key) = map.next_key::<String>()? {
-            if key.chars().count() > MAX_JSON_STRING_CHARS {
-                return Err(de::Error::custom("name too long"));
+            if key.encode_utf16().count() > MAX_JSON_STRING_CHARS {
+                return Err(de::Error::custom("@name"));
             }
             if object.contains_key(&key) {
-                return Err(de::Error::custom("duplicate field"));
-            }
-            if object.len() >= MAX_JSON_OBJECT_FIELDS {
-                return Err(de::Error::custom("object too large"));
+                return Err(de::Error::custom(format!("@dup:{key}")));
             }
             let value = map.next_value_seed(Nested { depth: self.depth + 1 })?;
             object.insert(key, value);
@@ -636,16 +883,55 @@ impl<'de> Visitor<'de> for StrictVisitor {
 mod tests {
     use super::*;
 
+    fn parse_error(line: &str) -> Failure {
+        parse_request(line).err().expect("the line must be rejected")
+    }
+
     #[test]
-    fn rejects_duplicate_keys_and_trailing_tokens() {
-        assert!(parse_request(r#"{"cmd":"ping","cmd":"x"}"#).is_none());
-        assert!(parse_request(r#"{"cmd":"ping"} {}"#).is_none());
-        assert!(parse_request(r#"{"cmd":"ping"}"#).is_some());
+    fn rejects_duplicate_keys_and_trailing_tokens_like_jackson() {
+        let dup = parse_error(r#"{"cmd":"ping","cmd":"x"}"#);
+        assert_eq!(dup.code, "INVALID_JSON");
+        assert!(dup.message.starts_with("Request is not valid JSON: Duplicate field 'cmd'\n at [Source: REDACTED"));
+        assert!(dup.message.ends_with("line: 1, column: 20]"), "{}", dup.message);
+        let trailing = parse_error(r#"{"cmd":"ping"} {}"#);
+        assert!(trailing.message.contains("Trailing token (of type START_OBJECT)"));
+        assert!(trailing.message.ends_with("line: 1, column: 16]"), "{}", trailing.message);
+        assert!(parse_request(r#"{"cmd":"ping"}"#).is_ok());
+    }
+
+    #[test]
+    fn request_limits_and_shape_errors_use_the_jvm_codes() {
+        let deep = format!("{}{}", "[".repeat(33), "]".repeat(33));
+        assert_eq!(parse_error(&deep).code, "REQUEST_TOO_DEEP");
+        let ok_depth = format!(r#"{{"cmd":"ping","a":{}{}}}"#, "[".repeat(30), "]".repeat(30));
+        assert!(parse_request(&ok_depth).is_ok());
+        let long = "x".repeat(MAX_JSON_STRING_CHARS + 1);
+        assert!(parse_error(&format!(r#"{{"cmd":"{long}"}}"#)).message.contains("String value length (16385)"));
+        assert_eq!(parse_error(&format!(r#"{{"{long}":1}}"#)).code, "REQUEST_STRING_TOO_LARGE");
+        let number = "1".repeat(MAX_JSON_NUMBER_CHARS + 1);
+        assert!(parse_error(&format!(r#"{{"cmd":"ping","n":{number}}}"#)).message.contains("Number value length (129)"));
+        assert_eq!(parse_error("[1,2]").code, "INVALID_REQUEST");
+        assert_eq!(parse_error(r#"{"cmd":" "}"#).message, "cmd must be a non-empty string.");
+        assert_eq!(parse_error(r#"{"cmd":"a","args":[]}"#).message, "args must be a JSON object.");
+        assert_eq!(parse_error(r#"{"cmd":"a","apk":" "}"#).code, "INVALID_ARGUMENT");
+        assert_eq!(parse_error(r#"{"cmd":"a","apk":"x","args":{"apk":"y"}}"#).code, "INVALID_REQUEST");
+        assert_eq!(parse_error(r#"{"cmd":"a","format":"xml"}"#).message, "format must be compact or json.");
+        assert_eq!(parse_error(r#"{"cmd":"a","format":" json"}"#).code, "INVALID_ARGUMENT");
+        // Syntax errors other than end of input keep serde's wording but the JVM's code and recovery.
+        for line in ["abc", r#"{"cmd":ping}"#, "{'a':1}", r#"{"cmd":"ping",}"#, r#"{"a":01}"#, r#"{"cmd":"ping"}}"#] {
+            let failure = parse_error(line);
+            assert_eq!(failure.code, "INVALID_JSON", "{line}");
+            assert_eq!(failure.status, 400);
+            assert_eq!(failure.recovery, "Send exactly one JSON object per line.");
+            assert!(failure.message.starts_with("Request is not valid JSON: "), "{line}");
+        }
+        assert!(parse_error("{").message.contains("expected close marker for Object (start marker at"));
     }
 
     #[test]
     fn request_level_apk_moves_into_args() {
         let request = parse_request(r#"{"id":"1","cmd":"search_classes","apk":"/a.apk","args":{"query":"x"},"format":"json"}"#)
+            .ok()
             .unwrap();
         assert_eq!(request.args.required_string(&["apk"]).unwrap(), "/a.apk");
         assert!(request.format == Format::Json);
@@ -681,25 +967,6 @@ mod tests {
             &Failure::invalid_argument("name \u{1f} is bad"),
         );
         assert!(body.contains(r#""message":"name \u001F is bad""#), "{body}");
-    }
-
-    #[test]
-    fn forward_marker_aborts_the_whole_batch() {
-        let args = Args(json!({"apks": ["/a.apk", "/b.apk"]}).as_object().unwrap().clone());
-        let calls = std::cell::Cell::new(0);
-        let forwarded = dispatch_for_apks(&args, |apk| Ok(apk.to_string()), |_| {
-            calls.set(calls.get() + 1);
-            Err(Failure::forward_to_jvm())
-        });
-        let failure = forwarded.err().expect("the forward marker must propagate");
-        assert!(failure.is_forward());
-        assert_eq!(calls.get(), 1, "no further APK may run after the marker");
-
-        let rows = dispatch_for_apks(&args, |apk| Ok(apk.to_string()), |_| {
-            Err(Failure::new("INVALID_ARGUMENT", "bad", "fix it"))
-        });
-        let rows = rows.ok().expect("ordinary failures stay per-APK rows");
-        assert_eq!(rows.structured.as_array().map(Vec::len), Some(2));
     }
 
     #[test]

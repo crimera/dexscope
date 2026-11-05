@@ -48,8 +48,9 @@ def load_cases(path):
             except ValueError as error:
                 raise UsageError(f"{path}:{number}: invalid JSON: {error}")
             if not isinstance(case, dict) or not isinstance(case.get("name"), str) \
-                    or not isinstance(case.get("request"), dict):
-                raise UsageError(f'{path}:{number}: each line needs "name" (string) and "request" (object)')
+                    or not (isinstance(case.get("request"), dict) != isinstance(case.get("raw"), str)):
+                raise UsageError(f'{path}:{number}: each line needs "name" (string) and exactly one of '
+                                 '"request" (object) or "raw" (string)')
             normalize = case.get("normalize", [])
             if not isinstance(normalize, list) or any(
                 not isinstance(pair, list) or len(pair) != 2 or not all(isinstance(s, str) for s in pair)
@@ -148,10 +149,23 @@ def first_difference(jvm_raw, native_raw):
     )
 
 
+REPEAT = re.compile(r"\$\{REPEAT:(.):(\d+)\}")
+
+
+def raw_payload(raw, fmt, apks):
+    """A "raw" case line is sent verbatim; only ${FORMAT}, ${REPEAT:c:n} and ${NAME} are expanded."""
+    raw = raw.replace("${FORMAT}", fmt)
+    raw = REPEAT.sub(lambda match: match.group(1) * int(match.group(2)), raw)
+    return substitute(raw, apks).encode("utf-8")
+
+
 def run_case(case, fmt, apks, jvm_socket, native_socket):
-    request = substitute(case["request"], apks)
-    request["format"] = fmt
-    payload = json.dumps(request, ensure_ascii=False).encode("utf-8")
+    if "raw" in case:
+        payload = raw_payload(case["raw"], fmt, apks)
+    else:
+        request = substitute(case["request"], apks)
+        request["format"] = fmt
+        payload = json.dumps(request, ensure_ascii=False).encode("utf-8")
     jvm_raw, jvm_time = send(jvm_socket, payload)
     # ${JVM_SOCK} and ${NAT_SOCK} in normalize pairs stand for this run's sockets (see DSP_SOCK_PREFIX).
     sockets = {"${JVM_SOCK}": jvm_socket, "${NAT_SOCK}": native_socket}

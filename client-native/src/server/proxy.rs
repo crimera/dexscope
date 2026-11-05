@@ -1,6 +1,6 @@
-//! The JVM sidecar: a `dexscope server` process started on demand and reached
-//! over `<public socket>.jvm`. Requests the native daemon does not answer are
-//! forwarded to it verbatim.
+//! The optional JVM sidecar for `jadx`: a `dexscope server` process started on demand and reached
+//! over `<public socket>.jvm`. `jadx` requests (and `trim_cache`, when the sidecar is already live)
+//! are forwarded to it verbatim; every other command is answered natively.
 
 use std::env;
 use std::io::{Read, Write};
@@ -13,13 +13,8 @@ use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// Canonical wire names still answered by the JVM sidecar. Entries are removed as their ports land;
-/// a command that is neither native nor listed here or in `JVM_ONLY` is answered `UNKNOWN_COMMAND`.
-pub const NOT_YET_NATIVE: &[&str] = &[
-];
-
-/// Commands that stay on the JVM permanently (`jadx` depends on a JVM-only library).
-/// Kept apart from `NOT_YET_NATIVE` so porting work never removes them.
+/// Commands answered by the JVM sidecar. Everything else is native; a command that is neither native nor
+/// listed here is answered `UNKNOWN_COMMAND`. `jadx` depends on a JVM-only library, so it stays here.
 pub const JVM_ONLY: &[&str] = &["jadx"];
 
 /// Start of the error `forward` returns when no JVM could start.

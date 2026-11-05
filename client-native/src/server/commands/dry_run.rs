@@ -1859,19 +1859,6 @@ fn compact_table(results: &[ApkResult]) -> String {
 
 /// `dispatchDryRunFingerprint`. Takes its own `apks` list, so it runs through `commands::lookup_whole`.
 pub fn dry_run_fingerprint(ctx: &Ctx, args: &Args) -> CommandResult {
-    let outcome = run(ctx, args);
-    // The JVM daemon does not know `called_by`, so a request carrying it is never forwarded.
-    match outcome {
-        Err(failure) if failure.is_forward() && args.contains("called_by") => Err(Failure::new(
-            "NATIVE_ONLY_ARGUMENT",
-            "called_by cannot be answered natively for this APK or fingerprint, and the JVM daemon does not support it.",
-            "Remove called_by (--called-by) and filter the result by caller with xref instead.",
-        )),
-        other => other,
-    }
-}
-
-fn run(ctx: &Ctx, args: &Args) -> CommandResult {
     let filters = parse_filters(args)?;
     let apks = if args.contains("apks") {
         args.string_list("apks")?

@@ -464,11 +464,15 @@ fn write_response(stream: &mut UnixStream, payload: String) -> io::Result<()> {
 /// Answers one request line. Returns the encoded response and whether the daemon should stop.
 pub fn handle_line(ctx: &Ctx, line: &str) -> (String, bool) {
     let _activity = Activity::begin();
-    let request = wire::parse_request(line);
-    let hints = request.as_ref().is_some_and(wants_hints);
+    let request = match wire::parse_request(line) {
+        Ok(request) => request,
+        // The JVM reports a request-parse failure with a null id and compact format.
+        Err(failure) => return (wire::encode_failure(&Value::Null, Format::Compact, &failure), false),
+    };
+    let hints = wants_hints(&request);
     // The JVM sidecar never sees the opt-in flag.
     let forwarded = if hints { strip_hints(line) } else { line.to_string() };
-    let (payload, shutdown) = dispatch_line(ctx, &forwarded, request.as_ref());
+    let (payload, shutdown) = dispatch_line(ctx, &forwarded, &request);
     if hints {
         return (annotate_response(ctx, payload), shutdown);
     }
@@ -504,11 +508,7 @@ fn annotate_response(ctx: &Ctx, payload: String) -> String {
     }
 }
 
-fn dispatch_line(ctx: &Ctx, line: &str, request: Option<&Request>) -> (String, bool) {
-    let Some(request) = request else {
-        let format = if line.contains("\"format\":\"json\"") { Format::Json } else { Format::Compact };
-        return (forward_or_unavailable(ctx, line, &Value::Null, format), false);
-    };
+fn dispatch_line(ctx: &Ctx, line: &str, request: &Request) -> (String, bool) {
     let command = wire::canonical_command(&request.command);
     let outcome = match command.as_str() {
         "ping" => Ok(DispatchResult::new(
@@ -532,9 +532,7 @@ fn dispatch_line(ctx: &Ctx, line: &str, request: Option<&Request>) -> (String, b
             Some(op) => run_whole(ctx, request, op),
             None => match commands::lookup(&command) {
                 Some(op) => run_native(ctx, request, op),
-                None if proxy::NOT_YET_NATIVE.contains(&command.as_str())
-                    || proxy::JVM_ONLY.contains(&command.as_str()) =>
-                {
+                None if proxy::JVM_ONLY.contains(&command.as_str()) => {
                     return (forward_or_unavailable(ctx, line, &request.id, request.format), false);
                 }
                 None => Err(Failure::new(
@@ -545,10 +543,6 @@ fn dispatch_line(ctx: &Ctx, line: &str, request: Option<&Request>) -> (String, b
             },
         },
     };
-    // The analysis permit was released by `run_guarded`, so the JVM answer does not hold it.
-    if matches!(&outcome, Err(failure) if failure.is_forward()) {
-        return (forward_or_unavailable(ctx, line, &request.id, request.format), false);
-    }
     let shutdown = matches!(&outcome, Ok(result) if result.shutdown);
     (encode(request, outcome), shutdown)
 }
@@ -589,10 +583,10 @@ fn encode(request: &Request, outcome: wire::CommandResult) -> String {
     }
 }
 
+/// Forwards a `jadx` line to the sidecar; without Java the answer is a fast `JVM_UNAVAILABLE`.
 fn forward_or_unavailable(ctx: &Ctx, line: &str, id: &Value, format: Format) -> String {
     ctx.jvm.forward(line).unwrap_or_else(|message| {
-        let is_jadx = wire::parse_request(line).is_some_and(|r| wire::canonical_command(&r.command) == "jadx");
-        let message = if is_jadx && message.starts_with(proxy::NO_JVM_PREFIX) {
+        let message = if message.starts_with(proxy::NO_JVM_PREFIX) {
             "jadx needs Java: install a JDK and dexscope-server (or set DEXSCOPE_SERVER_BIN)".to_string()
         } else {
             message
