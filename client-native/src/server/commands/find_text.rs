@@ -14,15 +14,15 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{Cursor, Read};
 use std::path::Path;
-use std::sync::Arc;
 
 use reseam_apk::axml::{AxmlDocument, AxmlEvent};
 use reseam_apk::resources::{ResourceTable, StringEntries};
-use reseam_apk::{Bytes, ResValue};
+use reseam_apk::ResValue;
 use reseam_dex::StringIdx;
 use serde_json::{Value, json};
 
 use super::anchor_index::{self, Site};
+use super::arsc::{self, ResTable};
 use crate::server::Ctx;
 use crate::server::apk;
 use crate::server::wire::{Args, CommandResult, DispatchResult, Failure};
@@ -121,16 +121,16 @@ fn open_resource_zip(path: &Path, apk: &str) -> Result<(Zip, Option<String>), Fa
 // ---------------------------------------------------------------------------------------------
 // The per-APK resource index.
 
-struct ResIndex {
-    table: ResourceTable,
-    entries: StringEntries,
+#[derive(Clone, Copy)]
+struct ResIndex<'a> {
+    table: &'a ResourceTable,
+    entries: &'a StringEntries,
 }
 
-fn build_index(zip: &mut Zip) -> Result<ResIndex, String> {
-    let arsc = zip.read_name(ARSC).ok_or_else(|| "resources.arsc is unreadable".to_string())?;
-    let table = ResourceTable::parse(Bytes::from_vec(arsc)).map_err(|e| e.to_string())?;
-    let entries = table.string_entries().map_err(|e| e.to_string())?;
-    Ok(ResIndex { table, entries })
+/// The string index of a table parsed by the shared `arsc` layer.
+fn index_of(res: &ResTable) -> Result<ResIndex<'_>, String> {
+    let entries = res.string_entries().map_err(str::to_string)?;
+    Ok(ResIndex { table: &res.table, entries })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -177,7 +177,7 @@ fn type_and_name(table: &ResourceTable, res_id: u32) -> Option<(String, String)>
     Some((name.type_name, name.entry))
 }
 
-fn find_string_hits(index: &ResIndex, matcher: &Matcher) -> Vec<StringHit> {
+fn find_string_hits(index: &ResIndex<'_>, matcher: &Matcher) -> Vec<StringHit> {
     let pool = index.table.global_strings();
     let mut by_id: BTreeMap<u32, (String, String)> = BTreeMap::new();
     for (i, text) in pool.iter().enumerate() {
@@ -389,11 +389,28 @@ pub fn find_text(ctx: &Ctx, args: &Args) -> CommandResult {
     if let Some(inner) = &nested {
         notes.push(format!("resources read from {inner} inside the container; other splits are not searched"));
     }
-    let index: Arc<Result<ResIndex, String>> = match (&loaded, &nested) {
-        (Some(loaded), None) => loaded.cached::<Result<ResIndex, String>>(|_| build_index(&mut zip)),
-        _ => Arc::new(build_index(&mut zip)),
+    // One parse of resources.arsc per APK, shared with `res` and `color` through `arsc::res_table`.
+    let cached;
+    let local;
+    let res: Result<&ResTable, String> = match (&loaded, &nested) {
+        (Some(loaded), None) => {
+            cached = arsc::res_table(loaded);
+            match &*cached {
+                Ok(Some(table)) => Ok(table),
+                Ok(None) => Err("resources.arsc is unreadable".to_string()),
+                Err(detail) => Err(detail.clone()),
+            }
+        }
+        _ => {
+            local = zip
+                .read_name(ARSC)
+                .ok_or_else(|| "resources.arsc is unreadable".to_string())
+                .and_then(|bytes| ResTable::parse(bytes, None));
+            local.as_ref().map_err(Clone::clone)
+        }
     };
-    let index = match &*index {
+    let index = res.and_then(index_of);
+    let index = match index {
         Ok(index) => Some(index),
         Err(detail) => {
             notes.push(format!("string resources unavailable: {detail}"));
@@ -401,7 +418,7 @@ pub fn find_text(ctx: &Ctx, args: &Args) -> CommandResult {
         }
     };
 
-    let mut all_hits = index.map(|i| find_string_hits(i, &matcher)).unwrap_or_default();
+    let mut all_hits = index.map(|i| find_string_hits(&i, &matcher)).unwrap_or_default();
     let total_hits = all_hits.len();
     all_hits.truncate(limit);
 
@@ -411,7 +428,7 @@ pub fn find_text(ctx: &Ctx, args: &Args) -> CommandResult {
     let mut reports: Vec<HitReport> = all_hits.into_iter().map(|hit| HitReport { hit, uses: Vec::new() }).collect();
     if let Some(index) = index {
         let wanted_paths: HashSet<String> = xml_uses.iter().map(|u| u.file.clone()).collect();
-        let containers = containers_for(index, &wanted_paths);
+        let containers = containers_for(&index, &wanted_paths);
         for usage in xml_uses {
             let view = usage.view_id.and_then(|id| type_and_name(&index.table, id).map(|(_, name)| (name, id)));
             let container = containers.get(usage.file.as_str()).cloned().unwrap_or_default();
@@ -447,7 +464,7 @@ pub fn find_text(ctx: &Ctx, args: &Args) -> CommandResult {
 }
 
 /// For each XML path, the resources (layout, menu, ...) whose value is that file.
-fn containers_for(index: &ResIndex, paths: &HashSet<String>) -> HashMap<String, Vec<Container>> {
+fn containers_for(index: &ResIndex<'_>, paths: &HashSet<String>) -> HashMap<String, Vec<Container>> {
     let mut out: HashMap<String, Vec<Container>> = HashMap::new();
     if paths.is_empty() {
         return out;

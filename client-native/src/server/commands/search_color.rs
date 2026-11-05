@@ -2,9 +2,8 @@
 //!
 //! Ports `ColorSearch.kt` and `dispatchColor`. The bytecode scan follows the Kotlin code
 //! instruction by instruction (including its block-local constant tracking); the resource half
-//! is `ResolveResource.searchResolvedValues` with style items. Output the Rust side cannot
-//! reproduce, such as ART-only opcodes that dexlib2's default table reads differently, is
-//! answered by the JVM daemon through `Failure::forward_to_jvm`.
+//! is `ResolveResource.searchResolvedValues` with style items. Bytecode this port cannot decode
+//! the way dexlib2 does, such as ART-only opcodes, is reported as `DEX_PARSE_FAILED`.
 
 use std::collections::{HashMap, HashSet};
 
@@ -24,8 +23,13 @@ const UINT32_MASK: i64 = 0xffff_ffff;
 
 type R<T> = Result<T, Failure>;
 
-fn forward() -> Failure {
-    super::arsc::forward()
+/// A method body or class the scan cannot decode the way dexlib2 does.
+fn unsupported() -> Failure {
+    Failure::new(
+        "DEX_PARSE_FAILED",
+        "Could not scan DEX classes: unsupported or malformed bytecode.",
+        "Replace or re-obtain the APK, then retry the search.",
+    )
 }
 
 const SETS_REGISTER: &[u16] = &[
@@ -127,7 +131,7 @@ pub fn search_color(ctx: &Ctx, args: &Args) -> CommandResult {
     let mut groups: Vec<Vec<Occurrence>> = vec![Vec::new(); GROUPS.len()];
     scan_classes(&loaded, argb, &mut groups)?;
 
-    let matches = match search_resolved_values(&apk, &format_color(argb), None, true) {
+    let matches = match search_resolved_values(ctx, &apk, &format_color(argb), None, true) {
         Ok(matches) => matches,
         Err(failure) if failure.code == "NO_RESOURCES" => Vec::new(),
         Err(failure) => return Err(failure),
@@ -293,10 +297,10 @@ fn scan_classes(loaded: &LoadedApk, argb: i32, groups: &mut [Vec<Occurrence>]) -
     let mut classes: Vec<(String, crate::server::apk::ClassRef)> =
         loaded.classes().map(|class| (loaded.descriptor(class), class)).collect();
     classes.sort_by(|a, b| a.0.cmp(&b.0));
-    let color_text = Regex::new(r"(?i)^#(?:[0-9a-f]{6}|[0-9a-f]{8})$").map_err(|_| forward())?;
+    let color_text = Regex::new(r"(?i)^#(?:[0-9a-f]{6}|[0-9a-f]{8})$").map_err(|_| unsupported())?;
     for (descriptor, class) in classes {
         let dex = loaded.dex(class);
-        let def = dex.classes().read(class.index, dex.parse_options()).map_err(|_| forward())?;
+        let def = dex.classes().read(class.index, dex.parse_options()).map_err(|_| unsupported())?;
         let Some(data) = def.class_data.as_deref() else { continue };
         let mut methods: Vec<(String, &EncodedMethod)> = data
             .direct_methods
@@ -372,11 +376,11 @@ fn scan_method(
     let mut offset = 0u32;
     for instruction in instructions {
         // ART-only and ODEX opcodes decode differently under dexlib2's default table.
-        let opcode = instruction.opcode().ok_or_else(forward)?;
+        let opcode = instruction.opcode().ok_or_else(unsupported)?;
         if (0xe3..0x100).contains(&opcode) {
-            return Err(forward());
+            return Err(unsupported());
         }
-        let info = dexlib2_opcode_info(opcode).ok_or_else(forward)?;
+        let info = dexlib2_opcode_info(opcode).ok_or_else(unsupported)?;
         located.push(Located {
             offset,
             instruction,
@@ -458,7 +462,7 @@ fn scan_method(
         if let Instruction::FillArrayDataPayload(data) = instruction {
             let width = usize::from(data.element_width);
             if !matches!(width, 1 | 2 | 4 | 8) || data.data.len() % width != 0 {
-                return Err(forward());
+                return Err(unsupported());
             }
             for (array_index, element) in data.data.chunks_exact(width).enumerate() {
                 let mut bytes = [0u8; 8];

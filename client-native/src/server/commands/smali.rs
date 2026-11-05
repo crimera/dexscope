@@ -9,8 +9,8 @@
 //!
 //! Inputs baksmali handles with commented-out or duplicated output (duplicate members, shared
 //! switch payloads, unreferenced payloads, invalid pool references, hidden-API data, names with
-//! Unicode space separators in instruction operands) and anything reseam refuses are answered by
-//! the JVM daemon through `Failure::forward_to_jvm`, so they keep baksmali's exact behaviour.
+//! Unicode space separators in instruction operands) and anything reseam refuses are
+//! reported as `SMALI_DISASSEMBLY_FAILED`.
 
 pub mod javafmt;
 
@@ -29,8 +29,14 @@ use crate::server::wire::{Args, CommandResult, DispatchResult, Failure, MAX_BATC
 
 type R<T> = Result<T, Failure>;
 
-fn forward() -> Failure {
-    super::arsc::forward()
+/// Input baksmali renders in a way this port does not reproduce: duplicate members, shared switch
+/// payloads, invalid pool references, hidden-API data and the like.
+fn unsupported() -> Failure {
+    Failure::new(
+        "SMALI_DISASSEMBLY_FAILED",
+        "Could not disassemble class: the class uses constructs this dump does not support.",
+        "Replace or re-obtain the APK, then retry the smali dump.",
+    )
 }
 
 /// `dispatchSmali`.
@@ -197,16 +203,16 @@ fn type_name(descriptor: &str) -> R<String> {
             '[' => out.push('['),
             c @ ('Z' | 'B' | 'S' | 'C' | 'I' | 'J' | 'F' | 'D' | 'V') => {
                 if at != chars.len() - 1 {
-                    return Err(forward());
+                    return Err(unsupported());
                 }
                 out.push(c);
                 return Ok(out);
             }
-            _ => return Err(forward()),
+            _ => return Err(unsupported()),
         }
         at += 1;
     }
-    Err(forward())
+    Err(unsupported())
 }
 
 fn write_class(chars: &[char], out: &mut String) -> R<()> {
@@ -229,7 +235,7 @@ fn write_class(chars: &[char], out: &mut String) -> R<()> {
             has_space = true;
         } else if c == '/' {
             if i == start {
-                return Err(forward());
+                return Err(unsupported());
             }
             quote(&chars[start..i], has_space, out);
             out.push('/');
@@ -237,7 +243,7 @@ fn write_class(chars: &[char], out: &mut String) -> R<()> {
             start = i + 1;
         } else if c == ';' {
             if i == start {
-                return Err(forward());
+                return Err(unsupported());
             }
             quote(&chars[start..i], has_space, out);
             out.push(';');
@@ -246,7 +252,7 @@ fn write_class(chars: &[char], out: &mut String) -> R<()> {
         i += 1;
     }
     if i != chars.len() - 1 || chars[i] != ';' {
-        return Err(forward());
+        return Err(unsupported());
     }
     Ok(())
 }
@@ -293,7 +299,7 @@ fn int_or_long(value: i64) -> String {
 }
 
 fn parse_failed<E>(_: E) -> Failure {
-    forward()
+    unsupported()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -302,7 +308,7 @@ fn parse_failed<E>(_: E) -> Failure {
 
 fn render_class(dex: &DexFile, class_index: usize) -> R<String> {
     if dex.hidden_api().is_some() {
-        return Err(forward());
+        return Err(unsupported());
     }
     let class = dex.classes().read(class_index, dex.parse_options()).map_err(parse_failed)?;
     let annotations = class.annotations.as_ref().map(|metadata| metadata.read()).transpose().map_err(parse_failed)?;
@@ -434,11 +440,11 @@ impl Writer<'_> {
                 let id = dex.method_id(method.method);
                 let key = (id.name, id.proto);
                 if !local.insert(key) {
-                    return Err(forward());
+                    return Err(unsupported());
                 }
                 // A virtual method that shares its signature with a direct one gets a comment.
                 if header == "virtual methods" && seen.contains(&key) {
-                    return Err(forward());
+                    return Err(unsupported());
                 }
                 self.method(&mut w, method)?;
             }
@@ -448,7 +454,7 @@ impl Writer<'_> {
     }
 
     /// One field section. Returns the (name, type) pairs written. A duplicate within the section,
-    /// or an instance field repeating a static one, gets a comment from baksmali, so it is forwarded.
+    /// or an instance field repeating a static one, gets a comment from baksmali, so it is reported as unsupported.
     fn field_section(
         &self,
         w: &mut Out,
@@ -467,7 +473,7 @@ impl Writer<'_> {
             w.put("\n");
             let id = self.dex.field_id(field.field);
             if !seen.insert((id.name, id.type_)) || earlier.contains(&(id.name, id.type_)) {
-                return Err(forward());
+                return Err(unsupported());
             }
             self.field(w, field, set_in_clinit.contains(&field.field))?;
         }
@@ -591,9 +597,9 @@ impl Writer<'_> {
             EncodedValue::Method(idx) => w.put(&self.method_ref(*idx)?),
             EncodedValue::Type(idx) => w.put(&self.type_of(*idx)?),
             EncodedValue::MethodType(idx) => w.put(&self.proto_ref(&self.dex.proto(*idx))?),
-            EncodedValue::MethodHandle(_) => return Err(forward()),
+            EncodedValue::MethodHandle(_) => return Err(unsupported()),
             EncodedValue::Null => w.put("null"),
-            _ => return Err(forward()),
+            _ => return Err(unsupported()),
         }
         Ok(())
     }
@@ -638,7 +644,7 @@ impl Writer<'_> {
         };
         if let Some(code) = code {
             if u32::from(code.ins_size()) != parameter_registers || code.registers_size() < code.ins_size() {
-                return Err(forward());
+                return Err(unsupported());
             }
             w.put(&format!(".registers {}\n", code.registers_size()));
         }
@@ -706,13 +712,13 @@ impl Writer<'_> {
         let dex = self.dex;
         let instructions = code.instructions();
         if instructions.is_empty() {
-            return Err(forward());
+            return Err(unsupported());
         }
         let mut addresses = Vec::with_capacity(instructions.len() + 1);
         let mut address = 0u32;
         for instruction in instructions {
             addresses.push(address);
-            address = address.checked_add(instruction.code_units()).ok_or_else(forward)?;
+            address = address.checked_add(instruction.code_units()).ok_or_else(unsupported)?;
         }
         let code_size = address;
         addresses.push(code_size);
@@ -729,7 +735,7 @@ impl Writer<'_> {
             };
             let target = i64::from(addresses[index]) + i64::from(offset);
             if !payload_targets.insert((packed, target)) {
-                return Err(forward());
+                return Err(unsupported());
             }
             referenced.insert(target);
         }
@@ -737,10 +743,10 @@ impl Writer<'_> {
             if matches!(instruction, Instruction::PackedSwitchPayload(_) | Instruction::SparseSwitchPayload(_))
                 && !referenced.contains(&i64::from(addresses[index]))
             {
-                return Err(forward());
+                return Err(unsupported());
             }
             if matches!(instruction, Instruction::Raw { .. }) {
-                return Err(forward());
+                return Err(unsupported());
             }
         }
 
@@ -752,7 +758,7 @@ impl Writer<'_> {
         let mut pending: Vec<String> = Vec::new();
         let mut texts: Vec<(usize, String)> = Vec::with_capacity(instructions.len());
         let mut register_label = |name: &str, index: usize| -> R<()> {
-            let (prefix, _) = name.trim_start_matches(':').rsplit_once('_').ok_or_else(forward)?;
+            let (prefix, _) = name.trim_start_matches(':').rsplit_once('_').ok_or_else(unsupported)?;
             if matches!(prefix, "try_start" | "try_end" | "catch" | "catchall") {
                 return Ok(());
             }
@@ -792,13 +798,13 @@ impl Writer<'_> {
         let mut extra_labels: BTreeSet<(u32, i32, String, String)> = BTreeSet::new();
         for item in code.tries() {
             let start = item.start_addr;
-            let end = start.checked_add(u32::from(item.insn_count)).ok_or_else(forward)?;
+            let end = start.checked_add(u32::from(item.insn_count)).ok_or_else(unsupported)?;
             if start >= code_size || end > code_size || item.insn_count == 0 {
-                return Err(forward());
+                return Err(unsupported());
             }
             let covered = addresses[..instructions.len()].partition_point(|&a| a <= end - 1) - 1;
             let last_covered = addresses[covered];
-            let handler = code.catch_handlers().get(item.handler_idx).ok_or_else(forward)?;
+            let handler = code.catch_handlers().get(item.handler_idx).ok_or_else(unsupported)?;
             let start_label = format!(":try_start_{start:x}");
             let end_label = format!(":try_end_{end:x}");
             extra_labels.insert((start, 0, "try_start_".into(), start_label.clone()));
@@ -810,7 +816,7 @@ impl Writer<'_> {
             }
             for (exception, handler_address) in handlers {
                 if handler_address >= code_size {
-                    return Err(forward());
+                    return Err(unsupported());
                 }
                 let (prefix, text) = match exception {
                     Some(exception) => (
@@ -864,7 +870,7 @@ impl Writer<'_> {
         }
         if self.names_have_space(instruction) {
             // Operand names holding a space separator are quoted differently by baksmali.
-            return Err(forward());
+            return Err(unsupported());
         }
         let text = if instruction.branch_offset().is_some() || is_payload_reference(instruction) {
             relabel(&text, renames)
@@ -935,7 +941,7 @@ impl Writer<'_> {
         }
         let parameter_index = parameters.len();
         if parameter_index > register_count {
-            return Err(forward());
+            return Err(unsupported());
         }
         for (slot, parameter) in locals.iter_mut().zip(parameters) {
             *slot = parameter;
@@ -1165,7 +1171,7 @@ fn relabel(text: &str, renames: &HashMap<String, String>) -> String {
 fn array_data(width: u16, data: &[u8]) -> R<String> {
     let width = usize::from(width);
     if !matches!(width, 1 | 2 | 4 | 8) || data.len() % width != 0 {
-        return Err(forward());
+        return Err(unsupported());
     }
     let mut text = format!(".array-data {width}\n");
     for element in data.chunks_exact(width) {

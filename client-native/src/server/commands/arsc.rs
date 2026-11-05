@@ -5,12 +5,11 @@
 //! The table itself is parsed lazily by reseam-apk (`ResourceTable`); this layer adds ARSCLib's
 //! conventions on top. Anything ARSCLib handles in a way this port does not reproduce (several
 //! packages, split-type offsets, multi-span styled strings, malformed entries) is answered by
-//! the JVM daemon through `Failure::forward_to_jvm`.
+//! reported as `RESOURCE_PARSE_FAILED`.
 
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
@@ -18,23 +17,23 @@ use reseam_apk::resources::{EntryValue, ResEntry, ResPackage, ResType};
 use reseam_apk::{ResValue, ResourceTable};
 
 use super::smali::javafmt;
-use crate::server::wire::Failure;
+use crate::server::Ctx;
+use crate::server::apk::{self, LoadedApk};
+use crate::server::wire::{Failure, safe_message};
 
 pub type R<T> = Result<T, Failure>;
 
-/// Hands the request to the JVM daemon. `DEXSCOPE_TRACE_FORWARD=1` logs where from, to find the
-/// requests that still need the sidecar.
-pub fn forward() -> Failure {
-    if std::env::var_os("DEXSCOPE_TRACE_FORWARD").is_some() {
-        let trace = std::backtrace::Backtrace::force_capture().to_string();
-        let frames: Vec<&str> = trace.lines().filter(|line| line.contains("client_native::server::commands")).take(4).collect();
-        eprintln!("forward_to_jvm from {}", frames.join(" <- "));
-    }
-    Failure::forward_to_jvm()
+/// A table this port cannot model (several packages, malformed chunks): ARSCLib's decode error.
+pub fn malformed(detail: &str) -> Failure {
+    Failure::new(
+        "RESOURCE_PARSE_FAILED",
+        format!("Could not decode resources.arsc: {detail}"),
+        "Replace or re-obtain the APK, then retry the resource lookup.",
+    )
 }
 
-fn parse_error<E>(_: E) -> Failure {
-    forward()
+fn parse_error<E: std::fmt::Display>(error: E) -> Failure {
+    malformed(&error.to_string())
 }
 
 pub const RESOURCES_ENTRY: &str = "resources.arsc";
@@ -149,10 +148,11 @@ fn framework_for(version: Option<i32>) -> R<Vec<Arc<Arsc>>> {
     if let Some(packages) = parsed.get(&wanted) {
         return Ok(packages.clone());
     }
-    let (_, apk) = FRAMEWORKS.iter().find(|(version, _)| *version == wanted).ok_or_else(forward)?;
+    let (_, apk) = FRAMEWORKS.iter().find(|(version, _)| *version == wanted).ok_or_else(|| malformed("unexpected table layout"))?;
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(*apk)).map_err(parse_error)?;
     let mut bytes = Vec::new();
     archive.by_name(RESOURCES_ENTRY).map_err(parse_error)?.read_to_end(&mut bytes).map_err(parse_error)?;
+    sort_sparse_indexes(&mut bytes);
     let raw = reseam_apk::Bytes::from_vec(bytes);
     let table = Arc::new(ResourceTable::parse(raw.clone()).map_err(parse_error)?);
     let packages: Vec<Arc<Arsc>> = (0..table.packages().len())
@@ -160,6 +160,48 @@ fn framework_for(version: Option<i32>) -> R<Vec<Arc<Arsc>>> {
         .collect::<R<_>>()?;
     parsed.insert(wanted, packages.clone());
     Ok(packages)
+}
+
+/// The bundled tables store sparse type indexes in descending order, which ARSCLib reads by scanning
+/// but reseam binary-searches. Each record carries its own offset, so ordering them ascending leaves
+/// the entries as they were.
+fn sort_sparse_indexes(table: &mut [u8]) {
+    let (Some(mut at), true) = (u16_at(table, 2).map(usize::from), table.len() >= 8) else { return };
+    while at + 8 <= table.len() {
+        let (Some(kind), Some(size)) = (u16_at(table, at), u32_at(table, at + 4).map(|size| size as usize)) else { return };
+        if size == 0 {
+            return;
+        }
+        if kind == 0x0200 {
+            let Some(header) = u16_at(table, at + 2).map(usize::from) else { return };
+            let end = (at + size).min(table.len());
+            let mut child = at + header;
+            while child + 20 <= end {
+                let (Some(child_kind), Some(child_header), Some(child_size)) =
+                    (u16_at(table, child), u16_at(table, child + 2), u32_at(table, child + 4))
+                else {
+                    return;
+                };
+                let (child_header, child_size) = (usize::from(child_header), child_size as usize);
+                if child_size == 0 {
+                    return;
+                }
+                if child_kind == 0x0201 && table[child + 9] & 1 != 0 {
+                    let count = u32_at(table, child + 12).unwrap_or(0) as usize;
+                    let start = child + child_header;
+                    if let Some(records) = table.get_mut(start..start + count * 4) {
+                        let mut sorted: Vec<[u8; 4]> = records.chunks_exact(4).map(|r| [r[0], r[1], r[2], r[3]]).collect();
+                        sorted.sort_by_key(|record| u16::from_le_bytes([record[0], record[1]]));
+                        for (slot, record) in records.chunks_exact_mut(4).zip(sorted) {
+                            slot.copy_from_slice(&record);
+                        }
+                    }
+                }
+                child += child_size;
+            }
+        }
+        at += size;
+    }
 }
 
 /// `ApkModule.getAndroidFrameworkVersion`: the larger of the compile and target SDK versions.
@@ -214,36 +256,59 @@ fn framework_version(manifest: &[u8]) -> R<Option<i32>> {
     Ok(version)
 }
 
-type Slot = (String, (u64, i64, i64), Arc<Arsc>);
-
-fn cache() -> &'static Mutex<Vec<Slot>> {
-    static CACHE: OnceLock<Mutex<Vec<Slot>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(Vec::new()))
+/// One parse of an APK's `resources.arsc`, shared by `find`, `res` and `color`: the table, the
+/// string-entry index `find` reads, and the ARSCLib-style model `res` and `color` read, each built
+/// on first use.
+pub struct ResTable {
+    pub table: Arc<ResourceTable>,
+    raw: reseam_apk::Bytes,
+    manifest: Option<Vec<u8>>,
+    entries: OnceLock<Result<reseam_apk::resources::StringEntries, String>>,
+    model: OnceLock<R<Arc<Arsc>>>,
 }
 
-const MAX_CACHED_TABLES: usize = 2;
-
-/// The table of `path`, parsed once and kept for the next requests. `Ok(None)` when the archive
-/// has no `resources.arsc`.
-pub fn load(path: &Path) -> R<Option<Arc<Arsc>>> {
-    let key = path.to_string_lossy().into_owned();
-    let metadata = std::fs::symlink_metadata(path).map_err(parse_error)?;
-    let stamp = (metadata.size(), metadata.mtime(), metadata.mtime_nsec());
-    let mut cache = cache().lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(position) = cache.iter().position(|(cached, _, _)| *cached == key) {
-        let slot = cache.remove(position);
-        if slot.1 == stamp {
-            let table = Arc::clone(&slot.2);
-            cache.insert(0, slot);
-            return Ok(Some(table));
-        }
+impl ResTable {
+    /// Parses `resources.arsc`; `manifest` is the binary `AndroidManifest.xml`, which picks the
+    /// framework table.
+    pub fn parse(arsc: Vec<u8>, manifest: Option<Vec<u8>>) -> Result<Self, String> {
+        let raw = reseam_apk::Bytes::from_vec(arsc);
+        let table = Arc::new(ResourceTable::parse(raw.clone()).map_err(|error| error.to_string())?);
+        Ok(Self { table, raw, manifest, entries: OnceLock::new(), model: OnceLock::new() })
     }
+
+    pub fn string_entries(&self) -> Result<&reseam_apk::resources::StringEntries, &str> {
+        self.entries.get_or_init(|| self.table.string_entries().map_err(|error| error.to_string())).as_ref().map_err(String::as_str)
+    }
+
+    /// The ARSCLib-style model, with the framework tables the manifest's SDK versions select.
+    pub fn model(&self) -> R<Arc<Arsc>> {
+        self.model.get_or_init(|| self.build_model()).clone()
+    }
+
+    fn build_model(&self) -> R<Arc<Arsc>> {
+        // ARSCLib searches every package in turn; one package is the case this port reproduces.
+        if self.table.packages().len() != 1 {
+            return Err(malformed("the table has several packages"));
+        }
+        let version = match &self.manifest {
+            Some(manifest) => framework_version(manifest)?,
+            None => None,
+        };
+        // An APK that is itself the Android framework gets none.
+        let own_package = self.table.packages().first().map(ResPackage::id);
+        let framework = if own_package == Some(1) { Vec::new() } else { framework_for(version)? };
+        Ok(Arc::new(Arsc::new(Arc::clone(&self.table), 0, self.raw.clone(), framework)?))
+    }
+}
+
+/// `resources.arsc` and `AndroidManifest.xml` of the archive at `path`; `None` without the table.
+fn read_parts(path: &Path) -> R<Option<(Vec<u8>, Option<Vec<u8>>)>> {
     let mut archive = zip::ZipArchive::new(File::open(path).map_err(parse_error)?).map_err(parse_error)?;
-    let bytes = {
+    let arsc = {
         let mut entry = match archive.by_name(RESOURCES_ENTRY) {
             Ok(entry) => entry,
             Err(zip::result::ZipError::FileNotFound) => return Ok(None),
-            Err(_) => return Err(forward()),
+            Err(error) => return Err(parse_error(error)),
         };
         let mut bytes = Vec::with_capacity(entry.size() as usize);
         entry.read_to_end(&mut bytes).map_err(parse_error)?;
@@ -256,26 +321,46 @@ pub fn load(path: &Path) -> R<Option<Arc<Arsc>>> {
             Some(manifest)
         }
         Err(zip::result::ZipError::FileNotFound) => None,
-        Err(_) => return Err(forward()),
+        Err(error) => return Err(parse_error(error)),
     };
-    let raw = reseam_apk::Bytes::from_vec(bytes);
-    let table = ResourceTable::parse(raw.clone()).map_err(parse_error)?;
-    // ARSCLib searches every package in turn; one package is the case this port reproduces.
-    if table.packages().len() != 1 {
-        return Err(forward());
+    Ok(Some((arsc, manifest)))
+}
+
+/// The single per-APK resource table: `resources.arsc` is parsed once for as long as the APK
+/// stays loaded. `Ok(None)` when the archive has no `resources.arsc`.
+pub fn res_table(loaded: &LoadedApk) -> Arc<Result<Option<ResTable>, String>> {
+    loaded.cached(|loaded| {
+        let path = apk::resolve(&loaded.apk).map_err(|failure| failure.message)?;
+        match read_parts(&path) {
+            Ok(Some((arsc, manifest))) => ResTable::parse(arsc, manifest).map(Some),
+            Ok(None) => Ok(None),
+            Err(failure) => Err(failure.message),
+        }
+    })
+}
+
+/// The model of `apk`'s table, or `None` without `resources.arsc`. An APK the repository loads
+/// shares the cached parse; any other archive (no DEX, a split bundle) is parsed for this request.
+pub fn load(ctx: &Ctx, apk: &str) -> R<Option<Arc<Arsc>>> {
+    let parse_failed = |detail: &str| {
+        Failure::new(
+            "RESOURCE_PARSE_FAILED",
+            format!("Could not load resources.arsc from APK '{apk}': {}", safe_message(detail)),
+            "Replace or re-obtain the APK, then retry the resource lookup.",
+        )
+    };
+    if let Ok(loaded) = ctx.repo.load(apk) {
+        return match &*res_table(&loaded) {
+            Ok(Some(table)) => table.model().map(Some),
+            Ok(None) => Ok(None),
+            Err(detail) => Err(parse_failed(detail)),
+        };
     }
-    let table = Arc::new(table);
-    let version = match manifest {
-        Some(manifest) => framework_version(&manifest)?,
-        None => None,
+    let path = apk::resolve(apk)?;
+    let Some((arsc, manifest)) = read_parts(&path).map_err(|failure| parse_failed(&failure.message))? else {
+        return Ok(None);
     };
-    // An APK that is itself the Android framework gets none.
-    let own_package = table.packages().first().map(ResPackage::id);
-    let framework = if own_package == Some(1) { Vec::new() } else { framework_for(version)? };
-    let loaded = Arc::new(Arsc::new(table, 0, raw, framework)?);
-    cache.insert(0, (key, stamp, Arc::clone(&loaded)));
-    cache.truncate(MAX_CACHED_TABLES);
-    Ok(Some(loaded))
+    ResTable::parse(arsc, manifest).map_err(|detail| parse_failed(&detail))?.model().map(Some)
 }
 
 /// One entry of a resource in one configuration.
@@ -315,11 +400,11 @@ impl Entry<'_> {
 
 impl Arsc {
     fn new(table: Arc<ResourceTable>, package: usize, raw: reseam_apk::Bytes, framework: Vec<Arc<Arsc>>) -> R<Self> {
-        let package_ref = table.packages().get(package).ok_or_else(forward)?;
-        let type_offset = package_type_offset(raw.as_bytes(), package).ok_or_else(forward)?;
+        let package_ref = table.packages().get(package).ok_or_else(|| malformed("unexpected table layout"))?;
+        let type_offset = package_type_offset(raw.as_bytes(), package).ok_or_else(|| malformed("unexpected table layout"))?;
         let mut types: BTreeMap<u8, Vec<usize>> = BTreeMap::new();
         for (index, res_type) in package_ref.types().iter().enumerate() {
-            let effective = u8::try_from(u32::from(res_type.id()) + type_offset).map_err(|_| forward())?;
+            let effective = u8::try_from(u32::from(res_type.id()) + type_offset).map_err(|_| malformed("unexpected table layout"))?;
             types.entry(effective).or_default().push(index);
         }
         Ok(Self { table, package, type_offset, types, raw, framework })
@@ -335,6 +420,12 @@ impl Arsc {
 
     pub fn package_name(&self) -> String {
         self.package().name()
+    }
+
+    /// `ResourceEntry.getPackageName`: the package that owns `id`, which is a framework package
+    /// for an `android` resource.
+    pub fn package_name_of(&self, id: u32) -> String {
+        self.owner(id).map_or_else(|| self.package_name(), Arsc::package_name)
     }
 
     fn configs(&self, type_id: u8) -> impl Iterator<Item = &ResType> {
@@ -363,10 +454,15 @@ impl Arsc {
         }
         // `getAllPackages` offers each framework package in turn; the first that holds the entry wins.
         let (type_id, index) = ((id >> 16) as u8, (id & 0xffff) as usize);
-        self.framework
-            .iter()
-            .map(Arc::as_ref)
-            .find(|framework| framework.package_id() == id >> 24 && index < framework.entry_count(type_id))
+        let candidates = || self.framework.iter().map(Arc::as_ref).filter(|framework| framework.package_id() == id >> 24);
+        candidates()
+            .find(|framework| framework.defines(type_id, index))
+            .or_else(|| candidates().find(|framework| index < framework.entry_count(type_id)))
+    }
+
+    /// True when some configuration of the type holds a non-null entry at `index`.
+    fn defines(&self, type_id: u8, index: usize) -> bool {
+        self.configs(type_id).any(|res_type| res_type.entry(index).is_ok_and(|entry| entry.is_some()))
     }
 
     /// `TableBlock.getResource(id) != null`.
@@ -422,18 +518,18 @@ impl Arsc {
         match spans.as_slice() {
             [] => Ok(Some(text.into_owned())),
             [span] => Ok(Some(self.render_span(&text, span)?)),
-            _ => Err(forward()),
+            _ => Err(malformed("unexpected table layout")),
         }
     }
 
     fn pool_layout(&self) -> R<PoolLayout> {
         let bytes = self.raw.as_bytes();
-        let header_size = usize::from(u16_at(bytes, 2).ok_or_else(forward)?);
+        let header_size = usize::from(u16_at(bytes, 2).ok_or_else(|| malformed("unexpected table layout"))?);
         let base = header_size;
-        let string_count = u32_at(bytes, base + 8).ok_or_else(forward)? as usize;
-        let style_count = u32_at(bytes, base + 12).ok_or_else(forward)? as usize;
-        let pool_header = usize::from(u16_at(bytes, base + 2).ok_or_else(forward)?);
-        let styles_start = u32_at(bytes, base + 24).ok_or_else(forward)? as usize;
+        let string_count = u32_at(bytes, base + 8).ok_or_else(|| malformed("unexpected table layout"))? as usize;
+        let style_count = u32_at(bytes, base + 12).ok_or_else(|| malformed("unexpected table layout"))? as usize;
+        let pool_header = usize::from(u16_at(bytes, base + 2).ok_or_else(|| malformed("unexpected table layout"))?);
+        let styles_start = u32_at(bytes, base + 24).ok_or_else(|| malformed("unexpected table layout"))? as usize;
         Ok(PoolLayout {
             style_count: style_count as u32,
             offsets: base + pool_header + string_count * 4,
@@ -447,15 +543,15 @@ impl Arsc {
         let length = units.len() as u64;
         let (first, last) = (u64::from(span.first), u64::from(span.last));
         if span.first > i32::MAX as u32 || span.last > i32::MAX as u32 {
-            return Err(forward());
+            return Err(malformed("unexpected table layout"));
         }
         if first >= length + 1 || last >= length + 1 {
             return Ok(text.to_string());
         }
-        let tag = self.table.get_string(span.name).map_err(parse_error)?.ok_or_else(forward)?;
+        let tag = self.table.get_string(span.name).map_err(parse_error)?.ok_or_else(|| malformed("unexpected table layout"))?;
         let name = split_tag_name(&tag);
         if name.contains(':') || name.is_empty() {
-            return Err(forward());
+            return Err(malformed("unexpected table layout"));
         }
         let attributes = decode_span_attributes(split_attribute(&tag).as_deref());
         let mut open = format!("<{name}");
@@ -539,18 +635,18 @@ struct Span {
 impl PoolLayout {
     fn spans(&self, raw: &reseam_apk::Bytes, index: u32) -> R<Vec<Span>> {
         let bytes = raw.as_bytes();
-        let offset = u32_at(bytes, self.offsets + index as usize * 4).ok_or_else(forward)? as usize;
+        let offset = u32_at(bytes, self.offsets + index as usize * 4).ok_or_else(|| malformed("unexpected table layout"))? as usize;
         let mut at = self.styles + offset;
         let mut spans = Vec::new();
         loop {
-            let name = u32_at(bytes, at).ok_or_else(forward)?;
+            let name = u32_at(bytes, at).ok_or_else(|| malformed("unexpected table layout"))?;
             if name == u32::MAX {
                 return Ok(spans);
             }
             spans.push(Span {
                 name,
-                first: u32_at(bytes, at + 4).ok_or_else(forward)?,
-                last: u32_at(bytes, at + 8).ok_or_else(forward)?,
+                first: u32_at(bytes, at + 4).ok_or_else(|| malformed("unexpected table layout"))?,
+                last: u32_at(bytes, at + 8).ok_or_else(|| malformed("unexpected table layout"))?,
             });
             at += 12;
         }
@@ -739,7 +835,7 @@ pub fn qualifiers(config: &[u8]) -> R<String> {
     }
     if value_bytes(config).iter().skip(48).any(|&b| b != 0) {
         // Unknown trailing bytes are rendered by ARSCLib in a form not reproduced here.
-        return Err(forward());
+        return Err(malformed("unexpected table layout"));
     }
     let mut out = String::new();
     let number = |out: &mut String, prefix: &str, value: u32| {

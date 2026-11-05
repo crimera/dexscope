@@ -11,12 +11,11 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
-use regex::{Regex, RegexBuilder};
 use reseam_apk::axml::{AxmlDocument, AxmlEvent};
 use reseam_apk::ResValue;
 use serde_json::{Map, Value, json};
 
-use super::arsc::{self, Arsc, Entry, EntryKind, Kind, MapItem, R, config_label, forward, hex_id};
+use super::arsc::{self, Arsc, Entry, EntryKind, Kind, MapItem, R, config_label, hex_id, malformed};
 use crate::server::Ctx;
 use crate::server::apk;
 use crate::server::wire::{Args, CommandResult, DispatchResult, Failure};
@@ -94,23 +93,23 @@ fn parse_match_mode(value: Option<&str>, default: MatchMode) -> R<MatchMode> {
 }
 
 /// `dispatchResolveResource`.
-pub fn resolve_resource(_ctx: &Ctx, args: &Args) -> CommandResult {
+pub fn resolve_resource(ctx: &Ctx, args: &Args) -> CommandResult {
     let apk = args.required_string(&["apk"])?;
     let operation = args.optional_string(&["operation"])?;
     match operation.as_deref().map(str::to_lowercase).as_deref() {
         Some("values") => {
             let query = args.required_string(&["target", "query", "resource"])?;
             let flatten = args.boolean("flatten", false)?;
-            return values_operation(&apk, &query, flatten);
+            return values_operation(ctx, &apk, &query, flatten);
         }
         Some("references" | "refs") => {
             let query = args.required_string(&["target", "query", "resource"])?;
-            return references_operation(&apk, &query);
+            return references_operation(ctx, &apk, &query);
         }
         Some("search") => {
             let value = args.required_string(&["value", "query"])?;
             let type_filter = args.optional_string(&["type"])?;
-            return search_operation(&apk, &value, type_filter.as_deref());
+            return search_operation(ctx, &apk, &value, type_filter.as_deref());
         }
         None => {}
         Some(_) => {
@@ -136,12 +135,12 @@ pub fn resolve_resource(_ctx: &Ctx, args: &Args) -> CommandResult {
         }
         let queries = args.string_list("queries")?;
         let match_mode = parse_match_mode(args.optional_string(&["match_mode"])?.as_deref(), MatchMode::Exact)?;
-        return batch(&apk, queries, by, match_mode, type_filter.as_deref(), limit);
+        return batch(ctx, &apk, queries, by, match_mode, type_filter.as_deref(), limit);
     }
 
     let query = args.required_string(&["query", "resource"])?;
     let match_mode = parse_match_mode(args.optional_string(&["match_mode"])?.as_deref(), MatchMode::Contains)?;
-    single(&apk, &query, by, match_mode, type_filter.as_deref(), limit)
+    single(ctx, &apk, &query, by, match_mode, type_filter.as_deref(), limit)
 }
 
 fn no_resources(apk: &str) -> Failure {
@@ -153,9 +152,8 @@ fn no_resources(apk: &str) -> Failure {
 }
 
 /// `loadCachedTable`: the path is resolved and the table loaded, or `NO_RESOURCES`.
-pub fn load_table(apk: &str) -> R<std::sync::Arc<Arsc>> {
-    let path = apk::resolve(apk)?;
-    arsc::load(&path)?.ok_or_else(|| no_resources(apk))
+pub fn load_table(ctx: &Ctx, apk: &str) -> R<std::sync::Arc<Arsc>> {
+    arsc::load(ctx, apk)?.ok_or_else(|| no_resources(apk))
 }
 
 fn invalid_argument(message: &str, recovery: &str) -> Failure {
@@ -178,7 +176,7 @@ fn validate_common_options(type_filter: Option<&str>, limit: i32) -> R<()> {
     Ok(())
 }
 
-fn single(apk: &str, query: &str, by: By, mode: MatchMode, type_filter: Option<&str>, limit: i32) -> CommandResult {
+fn single(ctx: &Ctx, apk: &str, query: &str, by: By, mode: MatchMode, type_filter: Option<&str>, limit: i32) -> CommandResult {
     if query.is_empty() {
         return Err(invalid_argument(
             "query must be a non-empty string.",
@@ -186,7 +184,7 @@ fn single(apk: &str, query: &str, by: By, mode: MatchMode, type_filter: Option<&
         ));
     }
     validate_common_options(type_filter, limit)?;
-    let table = load_table(apk)?;
+    let table = load_table(ctx, apk)?;
     let resolver = Resolver::new(&table);
     let resources = resolver.resolve_query(apk, query, by, mode, type_filter, limit as usize)?;
     let structured = json!({
@@ -199,6 +197,7 @@ fn single(apk: &str, query: &str, by: By, mode: MatchMode, type_filter: Option<&
 }
 
 fn batch(
+    ctx: &Ctx,
     apk: &str,
     queries: Vec<String>,
     by: By,
@@ -221,7 +220,7 @@ fn batch(
         }
     }
     validate_common_options(type_filter, limit)?;
-    let table = load_table(apk)?;
+    let table = load_table(ctx, apk)?;
     let resolver = Resolver::new(&table);
     let mut results: Vec<Resource> = Vec::new();
     let mut unmapped: Vec<String> = Vec::new();
@@ -388,7 +387,7 @@ impl<'a> Resolver<'a> {
         if matches!(Kind::of(item.value), Some(Kind::Dec | Kind::Hex)) {
             if (0x0100_0000..=0x0100_0009).contains(&item.name_id) {
                 // The attribute-type pseudo names decode their data as format lists.
-                return Err(forward());
+                return Err(malformed("unexpected table layout"));
             }
             if let Some(text) = self.decode_attribute_data(item.name_id, item.value.data)? {
                 return Ok(Rendered::literal(text));
@@ -548,7 +547,7 @@ impl<'a> Resolver<'a> {
 
     fn entry_strings(&self, entry: &Entry<'_>, out: &mut Vec<Option<String>>, depth: u32) -> R<()> {
         let Some(value) = entry.scalar() else { return Ok(()) };
-        let Some(kind) = Kind::of(value) else { return Err(forward()) };
+        let Some(kind) = Kind::of(value) else { return Err(malformed("unexpected table layout")) };
         if kind == Kind::String {
             out.push(entry.owner.string_xml(value.data)?);
             return Ok(());
@@ -557,7 +556,7 @@ impl<'a> Resolver<'a> {
             return Ok(());
         }
         if depth > 32 {
-            return Err(forward());
+            return Err(malformed("unexpected table layout"));
         }
         for resolved in self.resolve_all(value.data)? {
             self.entry_strings(&resolved, out, depth + 1)?;
@@ -619,7 +618,7 @@ impl<'a> Resolver<'a> {
             By::Id => self.resolve_by_id(apk, query, type_filter),
             By::Name => self.resolve_by_name(apk, type_filter, &matcher, limit),
             By::Value => self.resolve_by_value(apk, type_filter, &matcher, limit),
-            By::Auto => Err(forward()),
+            By::Auto => Err(malformed("unexpected table layout")),
         }
     }
 
@@ -705,7 +704,7 @@ impl<'a> Resolver<'a> {
                 unique
             }
         };
-        Ok(Resource { id, kind, name, package: self.table.package_name(), values })
+        Ok(Resource { id, kind, name, package: self.table.package_name_of(id), values })
     }
 }
 
@@ -767,7 +766,9 @@ enum Matcher {
     Contains(String),
     Exact(String),
     Prefix(String),
-    Regex(Regex),
+    Regex(regex::bytes::Regex),
+    /// A pattern only `fancy_regex` accepts (lookaround, back-references).
+    Fancy(super::regex_compat::CompatRegex),
 }
 
 impl Matcher {
@@ -776,10 +777,21 @@ impl Matcher {
             MatchMode::Contains => Self::Contains(query.to_lowercase()),
             MatchMode::Exact => Self::Exact(query.to_lowercase()),
             MatchMode::Prefix => Self::Prefix(query.to_lowercase()),
-            // A pattern the Rust engine rejects may be valid Java, or fail with Java's message.
-            MatchMode::Regex => Self::Regex(
-                RegexBuilder::new(query).case_insensitive(true).unicode(false).build().map_err(|_| forward())?,
-            ),
+            // Java's IGNORE_CASE and `\w` are ASCII-only, so the bytes engine runs without Unicode.
+            MatchMode::Regex => match regex::bytes::RegexBuilder::new(query).case_insensitive(true).unicode(false).build() {
+                Ok(regex) => Self::Regex(regex),
+                Err(_) => match super::regex_compat::CompatRegex::new(query, true) {
+                    Ok(regex) => Self::Fancy(regex),
+                    Err(detail) => {
+                        let detail = detail.rsplit_once("': ").map_or(detail.as_str(), |(_, rest)| rest);
+                        return Err(Failure::new(
+                            "INVALID_ARGUMENT",
+                            format!("query is not a valid regular expression: {}", detail.lines().next().unwrap_or_default()),
+                            "Correct the regular expression or use contains, exact, or prefix matching.",
+                        ));
+                    }
+                },
+            },
         })
     }
 
@@ -788,7 +800,8 @@ impl Matcher {
             Self::Contains(query) => candidate.to_lowercase().contains(query.as_str()),
             Self::Exact(query) => candidate.to_lowercase() == *query,
             Self::Prefix(query) => candidate.to_lowercase().starts_with(query.as_str()),
-            Self::Regex(regex) => regex.is_match(candidate),
+            Self::Regex(regex) => regex.is_match(candidate.as_bytes()),
+            Self::Fancy(regex) => regex.is_match(candidate),
         }
     }
 }
@@ -968,9 +981,9 @@ fn parse_layout_bundle(value: &str) -> Option<LayoutBundle> {
     })
 }
 
-fn values_operation(apk: &str, query: &str, flatten: bool) -> CommandResult {
+fn values_operation(ctx: &Ctx, apk: &str, query: &str, flatten: bool) -> CommandResult {
     validate_detail_query(query)?;
-    let table = load_table(apk)?;
+    let table = load_table(ctx, apk)?;
     let resolver = Resolver::new(&table);
     let targets = find_target_resources(&resolver, query, apk)?;
     let mut details = Vec::new();
@@ -1061,7 +1074,7 @@ fn detailed_resource(resolver: &Resolver<'_>, id: u32, flatten: bool) -> R<Detai
         let mut parent = None;
         if style {
             // `StyleBag.create` is null for a scalar entry of a style type, which Kotlin dereferences.
-            let EntryKind::Complex { parent: parent_id, .. } = &entry.value else { return Err(forward()) };
+            let EntryKind::Complex { parent: parent_id, .. } = &entry.value else { return Err(malformed("unexpected table layout")) };
             if *parent_id != 0 {
                 parent = Some(match table.exists(*parent_id) {
                     true => table.name(*parent_id)?.unwrap_or_else(|| hex_id(*parent_id)),
@@ -1105,7 +1118,7 @@ fn detailed_resource(resolver: &Resolver<'_>, id: u32, flatten: bool) -> R<Detai
         });
     }
     configurations.sort_by(|a, b| cmp_utf16(&a.label, &b.label));
-    Ok(Detailed { id, kind, name, package: table.package_name(), configurations })
+    Ok(Detailed { id, kind, name, package: table.package_name_of(id), configurations })
 }
 
 fn style_items(resolver: &Resolver<'_>, style_entry: &Entry<'_>, config: &[u8], flatten: bool) -> R<Vec<StyleItem>> {
@@ -1126,7 +1139,7 @@ fn style_items(resolver: &Resolver<'_>, style_entry: &Entry<'_>, config: &[u8], 
         if !visited.insert(current.resource_id) {
             return Ok(());
         }
-        let EntryKind::Complex { parent, items: bag } = &current.value else { return Err(forward()) };
+        let EntryKind::Complex { parent, items: bag } = &current.value else { return Err(malformed("unexpected table layout")) };
         if flatten && *parent != 0 && resolver.table.exists(*parent) {
             if let Some(parent_entry) = resolver.matching_entry(*parent, config)? {
                 if is_style_entry(resolver, parent_entry.resource_id)? {
@@ -1166,7 +1179,7 @@ fn unknown_name(resolver: &Resolver<'_>, id: u32) -> R<String> {
     let is_resource_id = id != 0 && id & 0x00ff_0000 != 0 && id & 0xff00_0000 != 0;
     if !is_resource_id {
         // `getAttributeType()` of special names decides here; not reproduced.
-        return if id == 0 { Ok(hex_id(id)) } else { Err(forward()) };
+        return if id == 0 { Ok(hex_id(id)) } else { Err(malformed("unexpected table layout")) };
     }
     if resolver.table.exists(id) {
         // Declared but unnamed: ARSCLib's `isDeclared` is false, so the unknown-name form applies.
@@ -1226,9 +1239,9 @@ struct ReferenceHit {
     reference: String,
 }
 
-fn references_operation(apk: &str, query: &str) -> CommandResult {
+fn references_operation(ctx: &Ctx, apk: &str, query: &str) -> CommandResult {
     validate_detail_query(query)?;
-    let table = load_table(apk)?;
+    let table = load_table(ctx, apk)?;
     let resolver = Resolver::new(&table);
     let targets: HashSet<u32> = find_target_resources(&resolver, query, apk)?.into_iter().collect();
     let mut hits: Vec<ReferenceHit> = Vec::new();
@@ -1391,11 +1404,11 @@ fn scan_xml_references(
         }
     }
 
-    let mut archive = zip::ZipArchive::new(File::open(path).map_err(|_| forward())?).map_err(|_| forward())?;
+    let mut archive = zip::ZipArchive::new(File::open(path).map_err(|_| malformed("unexpected table layout"))?).map_err(|_| malformed("unexpected table layout"))?;
     let mut scanned = 0usize;
     let mut skipped = 0usize;
     for position in 0..archive.len() {
-        let name = archive.name_for_index(position).ok_or_else(forward)?.to_string();
+        let name = archive.name_for_index(position).ok_or_else(|| malformed("unexpected table layout"))?.to_string();
         let Some(indexes) = by_text.get(&name) else { continue };
         for index in indexes {
             let file = ResFile { users: by_string[index].clone() };
@@ -1403,7 +1416,7 @@ fn scan_xml_references(
                 continue;
             }
             let mut bytes = Vec::new();
-            archive.by_index(position).map_err(|_| forward())?.read_to_end(&mut bytes).map_err(|_| forward())?;
+            archive.by_index(position).map_err(|_| malformed("unexpected table layout"))?.read_to_end(&mut bytes).map_err(|_| malformed("unexpected table layout"))?;
             let binary = bytes.len() >= 8 && bytes[0] == 3 && bytes[1] == 0 && bytes[2] == 8 && bytes[3] == 0;
             if !binary {
                 skipped += 1;
@@ -1515,8 +1528,8 @@ fn normalize_comparable_value(value: &str) -> String {
     }
 }
 
-fn search_operation(apk: &str, value: &str, type_filter: Option<&str>) -> CommandResult {
-    let matches = search_resolved_values(apk, value, type_filter, false)?;
+fn search_operation(ctx: &Ctx, apk: &str, value: &str, type_filter: Option<&str>) -> CommandResult {
+    let matches = search_resolved_values(ctx, apk, value, type_filter, false)?;
     let structured = json!({
         "operation": "search",
         "apk": apk,
@@ -1558,6 +1571,7 @@ fn search_operation(apk: &str, value: &str, type_filter: Option<&str>) -> Comman
 
 /// `searchResolvedValues`: resources whose resolved value equals `value` in some configuration.
 pub fn search_resolved_values(
+    ctx: &Ctx,
     apk: &str,
     value: &str,
     type_filter: Option<&str>,
@@ -1571,7 +1585,7 @@ pub fn search_resolved_values(
         ));
     }
     let expected = normalize_comparable_value(value);
-    let table = load_table(apk)?;
+    let table = load_table(ctx, apk)?;
     let resolver = Resolver::new(&table);
     let mut matches: Vec<ValueMatch> = Vec::new();
     for id in table.all_resource_ids() {
@@ -1607,7 +1621,7 @@ pub fn search_resolved_values(
                             id,
                             kind: kind.clone().unwrap_or_default(),
                             name: name.clone(),
-                            package: table.package_name(),
+                            package: table.package_name_of(id),
                             configuration: config_label(config)?,
                             value: rendered.value,
                             reference: rendered.reference,
@@ -1626,7 +1640,7 @@ pub fn search_resolved_values(
                         id,
                         kind: kind.clone().unwrap_or_default(),
                         name: name.clone(),
-                        package: table.package_name(),
+                        package: table.package_name_of(id),
                         configuration: config_label(config)?,
                         value: rendered.value,
                         reference: rendered.reference,
