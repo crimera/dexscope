@@ -16,9 +16,6 @@ use std::time::{Duration, Instant};
 /// Canonical wire names still answered by the JVM sidecar. Entries are removed as their ports land;
 /// a command that is neither native nor listed here or in `JVM_ONLY` is answered `UNKNOWN_COMMAND`.
 pub const NOT_YET_NATIVE: &[&str] = &[
-    "smali",
-    "resolve_resource",
-    "search_color",
 ];
 
 /// Commands that stay on the JVM permanently (`jadx` depends on a JVM-only library).
