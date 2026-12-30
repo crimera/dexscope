@@ -200,6 +200,19 @@ dexscope verify-diff /data/original.apk /data/patched.apk
 
 Verification commands exit with status code `1` when verification fails (`INVALID`), enabling fail-fast gating in patch and build scripts before running `adb install`.
 
+#### R8 churn testing
+```bash
+# Mutate an APK the way an R8 upgrade might, then patch the original and the copy
+dexscope churn /data/app.apk -o /tmp/churned.apk --mode names --scope Lcom/example/ --map /tmp/map.json
+
+# Compare the hooks each patched APK received; exits 1 on lost hooks or cleared-register reads
+dexscope hook-diff /tmp/app-patched.apk /tmp/churned-patched.apk --map /tmp/map.json
+```
+
+Modes: `names`, `members`, `repack`, `append-i`, `swap`, `hoist`, `decoy`, `nop`; combine with commas.
+Patches that failed loudly also lose their hooks. To see only silent failures, leave them out of the
+baseline too, or pass `--exclude-hook PREFIX`. See `docs/cli/CHURN.md`.
+
 ### 7. Jadx Decompilation & Resources
 ```bash
 # On-demand Java source slice

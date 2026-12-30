@@ -3,6 +3,7 @@ package app.dexscope.analysis.daemon
 import app.dexscope.analysis.AnalyzeRegisters
 import app.dexscope.analysis.ApkPathResolver
 import app.dexscope.analysis.CheckAnchorStability
+import app.dexscope.analysis.ChurnApk
 import app.dexscope.analysis.ColorSearch
 import app.dexscope.analysis.compactNoMatches
 import app.dexscope.analysis.DexAnalysisFailure
@@ -15,6 +16,7 @@ import app.dexscope.analysis.ConstructorFields
 import app.dexscope.analysis.EnumInspection
 import app.dexscope.analysis.FindReferences
 import app.dexscope.analysis.GrepInstructions
+import app.dexscope.analysis.HookDiff
 import app.dexscope.analysis.InspectClass
 import app.dexscope.analysis.InspectManifest
 import app.dexscope.analysis.InspectMethod
@@ -175,6 +177,8 @@ class DaemonServer(
     private val colorSearch = ColorSearch(dexRepository, resolveResource)
     private val inspectSourceJadx = InspectSourceJadx(dexRepository)
     private val verifyBytecode = VerifyBytecode(dexRepository)
+    private val churnApk = ChurnApk(apkPathResolver)
+    private val hookDiff = HookDiff(apkPathResolver)
 
     init {
         require(!idleTimeout.isZero && !idleTimeout.isNegative) {
@@ -881,6 +885,8 @@ class DaemonServer(
             "verify_method" -> dispatchForApks(args, ::dispatchVerifyMethod)
             "verify_class" -> dispatchForApks(args, ::dispatchVerifyClass)
             "verify_diff" -> dispatchVerifyDiff(args)
+            "churn" -> dispatchChurn(args)
+            "hook_diff" -> dispatchHookDiff(args)
             "test_patch" -> dispatchTestPatch(args)
             "index_stats" -> dispatchIndexStats()
             "index_list" -> dispatchIndexList()
@@ -2412,6 +2418,35 @@ class DaemonServer(
         return DispatchResult(result.toStructuredContent(), compactVerification(result))
     }
 
+    private fun dispatchChurn(args: Arguments): DispatchResult {
+        val result = churnApk.churn(
+            ChurnApk.Request(
+                apk = requiredApk(args),
+                output = args.requiredString("output"),
+                modes = args.stringList("modes").mapTo(linkedSetOf(), ChurnApk.Mode::parse),
+                scopes = args.stringList("scopes"),
+                seed = args.long("seed", ChurnApk.DEFAULT_SEED),
+                repackTo = args.optionalString("repack_to"),
+                map = args.optionalString("map"),
+            ),
+        )
+        return DispatchResult(result.toStructuredContent(), result.toCompact())
+    }
+
+    private fun dispatchHookDiff(args: Arguments): DispatchResult {
+        val result = hookDiff.diff(
+            HookDiff.Request(
+                baselineApk = normalizeApk(args.requiredString("baseline_apk")),
+                churnedApk = normalizeApk(args.requiredString("churned_apk")),
+                map = args.requiredString("map"),
+                hookPrefix = args.requiredString("hook_prefix"),
+                excludedHooks = args.stringList("exclude_hooks"),
+                limit = args.int("limit", HookDiff.DEFAULT_LIMIT),
+            ),
+        )
+        return DispatchResult(result.toStructuredContent(), result.toCompact())
+    }
+
     private fun dispatchTestPatch(args: Arguments): DispatchResult {
         val patch = validatePatchPath(args.requiredString("patch"))
         val apk = validateApkPathForPatch(args.requiredString("apk"))
@@ -3119,6 +3154,13 @@ class DaemonServer(
             } ?: throw invalid("$name must be an integer.")
             return parsed.toIntOrNull() ?: throw invalid("$name is outside the supported integer range.")
         }
+
+        fun long(name: String, default: Long): Long = when (val value = values[name]) {
+            null -> default
+            is Byte, is Short, is Int, is Long -> (value as Number).toLong()
+            is String -> value.toLongOrNull()
+            else -> null
+        } ?: throw invalid("$name must be a 64-bit integer.")
 
         fun boolean(name: String, default: Boolean): Boolean {
             if (!values.containsKey(name) || values[name] == null) return default

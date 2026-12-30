@@ -460,6 +460,40 @@ class DexscopeClientTest {
     }
 
     @Test
+    fun churnAndHookDiffBuildExpectedPayloads() {
+        val apk = temporaryRoot.resolve("source.apk")
+        val output = temporaryRoot.resolve("out.apk")
+        val map = temporaryRoot.resolve("map.json")
+
+        val churn = buildRequest(
+            "churn",
+            listOf(
+                apk.toString(), "-o", output.toString(), "--mode", "names,swap", "--mode", "hoist",
+                "--scope", "Lcom/x/", "--seed", "-7", "--map", map.toString(),
+            ),
+        )
+        assertEquals("churn", churn["cmd"])
+        assertEquals(apk.toString(), churn["apk"])
+        val churnArgs = churn["args"] as Map<*, *>
+        assertEquals(output.toString(), churnArgs["output"])
+        assertEquals(listOf("names", "swap", "hoist"), churnArgs["modes"])
+        assertEquals(listOf("Lcom/x/"), churnArgs["scopes"])
+        assertEquals(-7L, churnArgs["seed"])
+
+        val diff = buildRequest("hook-diff", listOf(apk.toString(), output.toString(), "--map", map.toString()))
+        assertEquals("hook_diff", diff["cmd"])
+        val diffArgs = diff["args"] as Map<*, *>
+        assertEquals(apk.toString(), diffArgs["baseline_apk"])
+        assertEquals(output.toString(), diffArgs["churned_apk"])
+        assertEquals("Lapp/morphe/extension/", diffArgs["hook_prefix"])
+
+        val failure = assertFailsWith<InvocationTargetException> {
+            buildRequest("churn", listOf(apk.toString(), "-o", output.toString()))
+        }
+        assertTrue(failure.targetException.message.orEmpty().contains("--mode"))
+    }
+
+    @Test
     fun verifyDiffRequiresTwoApksAndBuildsExpectedPayload() {
         val apk1 = temporaryRoot.resolve("source.apk")
         val apk2 = temporaryRoot.resolve("target.apk")

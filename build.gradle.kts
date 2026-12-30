@@ -178,6 +178,9 @@ tasks.register<org.gradle.api.tasks.Copy>("installNativeClient") {
     from(layout.projectDirectory.file("client-native/target/release/client-native"))
     into(File(System.getProperty("user.home"), ".local/bin"))
     rename { "dexscope" }
+    // macOS kills a binary that was overwritten in place while a daemon runs it, so write a new file.
+    val installed = File(System.getProperty("user.home"), ".local/bin/dexscope")
+    doFirst { installed.delete() }
     filePermissions {
         user {
             read = true

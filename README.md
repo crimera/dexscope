@@ -44,6 +44,8 @@ dexscope anchors ./app.apk --string 'anchor'
 dexscope color ./app.apk '#0C1014'
 dexscope xref ./app.apk 'Lcom/example/Main;->render()V'
 dexscope jadx ./app.apk 'Lcom/example/Main;' --limit 40
+dexscope churn ./app.apk -o churned.apk --mode names --map map.json
+dexscope hook-diff patched.apk churned-patched.apk --map map.json
 dexscope smali ./app.apk 'Lcom/example/Main;' > Main.smali
 dexscope dump-class ./app.apk 'Lcom/example/Main;' --color always
 ```

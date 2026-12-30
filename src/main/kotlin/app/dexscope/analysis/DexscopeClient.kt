@@ -46,6 +46,7 @@ object DexscopeClient {
     private const val DEFAULT_FALLBACK_SOCKET = "/tmp/dexscope.sock"
     private const val DEFAULT_STARTUP_TIMEOUT_SECONDS = 25.0
     private const val DEFAULT_REQUEST_TIMEOUT_SECONDS = 120.0
+    private const val DEFAULT_HOOK_PREFIX = "Lapp/morphe/extension/"
     private const val DEFAULT_LOG_LINES = 200
     private const val MAX_LOG_LINES = 2_000
     private const val MAX_DAEMON_LOG_BYTES = 512L * 1024L
@@ -281,7 +282,7 @@ object DexscopeClient {
         val (requestTokens, outputFile) = if (command == "inspect-method") extractOutputFile(tokens) else tokens to null
         val effectiveTokens = if (outputFile == null || "--all" in requestTokens) requestTokens else requestTokens + "--all"
         val request = buildAnalysisRequest(command, effectiveTokens, json)
-        val timeout = if (request["cmd"] == "index_prewarm") 600_000L else null
+        val timeout = if (request["cmd"] in setOf("index_prewarm", "churn", "hook_diff")) 600_000L else null
         val response = request(request, transportTimeoutMillis = timeout)
         if (response.ok) {
             if (outputFile == null) {
@@ -304,7 +305,8 @@ object DexscopeClient {
             }
             if (
                 (command in setOf("verify-method", "verify-class", "verify-diff") && isVerificationFailed(response.body, json)) ||
-                (command == "verify-hook" && isHookFailed(response.body, json))
+                (command == "verify-hook" && isHookFailed(response.body, json)) ||
+                (command in setOf("churn", "hook-diff") && isChurnFailed(response.body, json))
             ) {
                 return 1
             }
@@ -364,6 +366,15 @@ object DexscopeClient {
             }
         } catch (_: Exception) {
             false
+        }
+    }
+
+    private fun isChurnFailed(body: String, json: Boolean): Boolean {
+        if (!json) return body.startsWith("FAILED:")
+        return try {
+            mapper.readTree(body)["result"]?.get("status")?.asText() != "OK"
+        } catch (_: Exception) {
+            true
         }
     }
 
@@ -1076,6 +1087,52 @@ object DexscopeClient {
                     json,
                 )
             }
+            "churn" -> {
+                val options = parseOptions(
+                    tokens,
+                    setOf("-o", "--output", "--mode", "--scope", "--seed", "--repack-to", "--map"),
+                )
+                val apk = requireExactly(options.positionals, 1, "churn requires one APK").single()
+                val output = aliasedValue(options, listOf("-o", "--output"), "output")
+                    ?: throw CliError("churn requires -o OUT_APK")
+                val modes = options.allValues("--mode").flatMap { it.split(',') }.map(String::trim).filter(String::isNotEmpty)
+                if (modes.isEmpty()) throw CliError("churn requires at least one --mode")
+                requestWithApk(
+                    "churn",
+                    apk,
+                    buildMap {
+                        put("output", normalizeInputPath(output, "output"))
+                        put("modes", modes)
+                        put("scopes", options.allValues("--scope"))
+                        options.value("--seed")?.let {
+                            put("seed", it.toLongOrNull() ?: throw CliError("--seed must be a 64-bit integer"))
+                        }
+                        options.value("--repack-to")?.let { put("repack_to", it) }
+                        options.value("--map")?.let { put("map", normalizeInputPath(it, "map")) }
+                    },
+                )
+            }
+            "hook-diff" -> {
+                val options = parseOptions(tokens, setOf("--map", "--hook-prefix", "--exclude-hook", "--limit"))
+                val positional = requireExactly(
+                    options.positionals,
+                    2,
+                    "hook-diff requires baseline-patched APK and churned-patched APK",
+                )
+                val map = options.value("--map") ?: throw CliError("hook-diff requires --map")
+                makeRequest(
+                    "hook_diff",
+                    buildMap {
+                        put("baseline_apk", normalizeApk(positional[0]))
+                        put("churned_apk", normalizeApk(positional[1]))
+                        put("map", normalizeInputPath(map, "map"))
+                        put("hook_prefix", options.value("--hook-prefix") ?: DEFAULT_HOOK_PREFIX)
+                        put("exclude_hooks", options.allValues("--exclude-hook"))
+                        options.value("--limit")?.let { put("limit", parsePositiveInt(it, "--limit")) }
+                    },
+                    json,
+                )
+            }
             "test-patch" -> {
                 val options = parseOptions(tokens, setOf("--patch", "--apk"))
                 if (options.positionals.isNotEmpty()) throw CliError("test-patch takes only --patch and --apk")
@@ -1622,6 +1679,7 @@ object DexscopeClient {
                     it.startsWith("-") && !(
                         name in setOf(
                             "--value", "--limit", "--literal", "--at-index", "--at-offset", "--simulate-alloc",
+                            "--seed",
                         ) && isSignedIntegerLiteral(it)
                     )
                 } ?: throw CliError("option '$name' requires a value")
@@ -2195,6 +2253,11 @@ Commands:
   verify-method APK METHOD [--table] (or --apk APK ... METHOD)
   verify-class APK CLASS [--table] (or --apk APK ... CLASS)
   verify-diff APK1 APK2 [--table]
+  churn APK -o OUT_APK --mode MODE[,MODE...] [--mode MODE ...] [--scope PREFIX ...]
+        [--seed N] [--repack-to PACKAGE] [--map FILE]
+        (modes: names, members, repack, append-i, swap, hoist, decoy, nop)
+  hook-diff BASELINE_PATCHED_APK CHURNED_PATCHED_APK --map FILE [--hook-prefix PREFIX]
+        [--exclude-hook PREFIX ...] [--limit N]   (exits 1 on lost or clobbered hooks)
   test-patch --patch PATH --apk APK  (validation only; patch engine unavailable)
   index stats|list [--json]
   index verify [--apk APK] [--scope SCOPE]

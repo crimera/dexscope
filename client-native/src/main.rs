@@ -14,6 +14,9 @@ mod server;
 const VERSION: &str = "0.1.0";
 const DEFAULT_FALLBACK_SOCKET_NAME: &str = "dexscope.sock";
 const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 120;
+/// For commands that rewrite or scan whole APKs.
+const LONG_REQUEST_TIMEOUT_SECS: u64 = 600;
+const DEFAULT_HOOK_PREFIX: &str = "Lapp/morphe/extension/";
 const DEFAULT_STARTUP_TIMEOUT_SECS: u64 = 25;
 const MAX_STACK_TEXT_CHARS: usize = 16 * 1024;
 const MAX_DAEMON_RESPONSE_BYTES: usize = server::wire::MAX_RESPONSE_BYTES;
@@ -83,6 +86,11 @@ Commands:
   verify-method APK METHOD [--table]
   verify-class APK CLASS [--table]
   verify-diff APK1 APK2 [--table]
+  churn APK -o OUT_APK --mode MODE[,MODE...] [--mode MODE ...] [--scope PREFIX ...]
+        [--seed N] [--repack-to PACKAGE] [--map FILE]
+        (modes: names, members, repack, append-i, swap, hoist, decoy, nop)
+  hook-diff BASELINE_PATCHED_APK CHURNED_PATCHED_APK --map FILE [--hook-prefix PREFIX]
+        [--exclude-hook PREFIX ...] [--limit N]   (exits 1 on lost or clobbered hooks)
   test-patch --patch FILE --apk APK
   index stats|list|verify|gc|prewarm
   daemon status|start|stop|restart|trim|logs [--tail N]
@@ -1249,7 +1257,7 @@ fn main() {
     let req_res = build_request(&command, &request_tokens, json_output);
     let req = match req_res {
         Ok(mut r) => {
-            if hints && !json_output && output_file.is_none() && !matches!(command.as_str(), "smali" | "jadx") {
+            if hints && !json_output && output_file.is_none() && !matches!(command.as_str(), "smali" | "jadx" | "churn" | "hook-diff") {
                 if let Some(args) = r.get_mut("args").and_then(|a| a.as_object_mut()) {
                     if args.get("type").and_then(|t| t.as_str()) != Some("xml") {
                         args.insert("hints".to_string(), serde_json::json!(true));
@@ -1264,8 +1272,10 @@ fn main() {
         }
     };
 
-    let timeout_secs = if command == "index" && request_tokens.first().map(|s| s.as_str()) == Some("prewarm") {
-        600
+    let timeout_secs = if matches!(command.as_str(), "churn" | "hook-diff")
+        || (command == "index" && request_tokens.first().map(|s| s.as_str()) == Some("prewarm"))
+    {
+        LONG_REQUEST_TIMEOUT_SECS
     } else {
         env::var("DEXSCOPE_REQUEST_TIMEOUT")
             .ok()
@@ -1300,6 +1310,9 @@ fn main() {
                     exit(1);
                 }
                 if command == "verify-hook" && is_hook_failed(&resp.body, json_output) {
+                    exit(1);
+                }
+                if matches!(command.as_str(), "churn" | "hook-diff") && is_churn_failed(&resp.body, json_output) {
                     exit(1);
                 }
                 exit(0);
@@ -1400,6 +1413,15 @@ fn read_stack_text(source: Option<&str>) -> Result<String, String> {
         return Err(format!("stack trace exceeds {} characters", MAX_STACK_TEXT_CHARS));
     }
     Ok(text)
+}
+
+fn is_churn_failed(body: &str, json: bool) -> bool {
+    if !json {
+        return body.starts_with("FAILED:");
+    }
+    // An unreadable result must not pass a CI gate.
+    serde_json::from_str::<serde_json::Value>(body)
+        .map_or(true, |root| root["result"]["status"].as_str() != Some("OK"))
 }
 
 fn is_verification_failed(body: &str, json: bool) -> bool {
@@ -2036,6 +2058,69 @@ fn build_request(command: &str, tokens: &[String], json: bool) -> Result<serde_j
             }
             Ok(make_request("verify_diff", vec![], args, json))
         }
+        "churn" => {
+            let opts = parse_options(
+                tokens,
+                &["-o", "--output", "--mode", "--scope", "--seed", "--repack-to", "--map"],
+                &[],
+            )?;
+            let [apk] = opts.positionals.as_slice() else {
+                return Err("churn requires one APK".to_string());
+            };
+            let output = opts
+                .value("-o")
+                .or_else(|| opts.value("--output"))
+                .ok_or_else(|| "churn requires -o OUT_APK".to_string())?;
+            let modes: Vec<String> = opts
+                .all_values("--mode")
+                .iter()
+                .flat_map(|value| value.split(','))
+                .map(|mode| mode.trim().to_string())
+                .filter(|mode| !mode.is_empty())
+                .collect();
+            if modes.is_empty() {
+                return Err("churn requires at least one --mode".to_string());
+            }
+            let mut args = serde_json::Map::new();
+            args.insert("output".to_string(), serde_json::json!(normalize_apk_path(output)?));
+            args.insert("modes".to_string(), serde_json::json!(modes));
+            args.insert("scopes".to_string(), serde_json::json!(opts.all_values("--scope")));
+            if let Some(seed) = opts.value("--seed") {
+                let seed = seed.parse::<i64>().map_err(|_| "--seed must be a 64-bit integer".to_string())?;
+                args.insert("seed".to_string(), serde_json::json!(seed));
+            }
+            if let Some(package) = opts.value("--repack-to") {
+                args.insert("repack_to".to_string(), serde_json::json!(package));
+            }
+            if let Some(map) = opts.value("--map") {
+                args.insert("map".to_string(), serde_json::json!(normalize_apk_path(map)?));
+            }
+            Ok(make_request("churn", vec![normalize_apk_path(apk)?], args, json))
+        }
+        "hook-diff" => {
+            let opts = parse_options(tokens, &["--map", "--hook-prefix", "--exclude-hook", "--limit"], &[])?;
+            let [baseline, churned] = opts.positionals.as_slice() else {
+                return Err("hook-diff requires baseline-patched APK and churned-patched APK".to_string());
+            };
+            let map = opts.value("--map").ok_or_else(|| "hook-diff requires --map".to_string())?;
+            let mut args = serde_json::Map::new();
+            args.insert("baseline_apk".to_string(), serde_json::json!(normalize_apk_path(baseline)?));
+            args.insert("churned_apk".to_string(), serde_json::json!(normalize_apk_path(churned)?));
+            args.insert("map".to_string(), serde_json::json!(normalize_apk_path(map)?));
+            args.insert(
+                "hook_prefix".to_string(),
+                serde_json::json!(opts.value("--hook-prefix").unwrap_or(DEFAULT_HOOK_PREFIX)),
+            );
+            args.insert("exclude_hooks".to_string(), serde_json::json!(opts.all_values("--exclude-hook")));
+            if let Some(limit) = opts.value("--limit") {
+                let limit = parse_non_negative_int(limit, "--limit")?;
+                if limit == 0 {
+                    return Err("--limit must be positive".to_string());
+                }
+                args.insert("limit".to_string(), serde_json::json!(limit));
+            }
+            Ok(make_request("hook_diff", vec![], args, json))
+        }
         "test-patch" => {
             let opts = parse_options(tokens, &["--patch", "--apk"], &[])?;
             let patch = opts.value("--patch").ok_or_else(|| "test-patch requires --patch".to_string())?;
@@ -2258,6 +2343,60 @@ mod tests {
         assert_eq!(grep_request["cmd"], "grep_insns");
         assert_eq!(grep_request["args"]["package_prefix"], "fixture/");
         assert_eq!(grep_request["args"]["method_name"], "switchOn");
+    }
+
+    #[test]
+    fn churn_builds_a_sidecar_request() {
+        let request = build_request(
+            "churn",
+            &tokens(&[
+                "/tmp/app.apk", "-o", "/tmp/out.apk", "--mode", "names,swap", "--mode", "hoist",
+                "--scope", "Lcom/x/", "--seed", "-7", "--map", "/tmp/map.json",
+            ]),
+            true,
+        )
+        .unwrap();
+        assert_eq!(request["cmd"], "churn");
+        assert_eq!(request["apk"], "/tmp/app.apk");
+        assert_eq!(request["args"]["output"], "/tmp/out.apk");
+        assert_eq!(request["args"]["modes"], serde_json::json!(["names", "swap", "hoist"]));
+        assert_eq!(request["args"]["scopes"], serde_json::json!(["Lcom/x/"]));
+        assert_eq!(request["args"]["seed"], -7);
+        assert_eq!(request["args"]["map"], "/tmp/map.json");
+        assert!(server::proxy::JVM_ONLY.contains(&"churn"));
+
+        let error = |values: &[&str]| build_request("churn", &tokens(values), false).unwrap_err();
+        assert!(error(&["/tmp/app.apk", "--mode", "names"]).contains("-o"));
+        assert!(error(&["/tmp/app.apk", "-o", "/tmp/out.apk"]).contains("--mode"));
+        assert!(error(&["/tmp/app.apk", "-o", "/tmp/o.apk", "--mode", "names", "--seed", "x"]).contains("--seed"));
+    }
+
+    #[test]
+    fn hook_diff_builds_a_sidecar_request() {
+        let request = build_request(
+            "hook-diff",
+            &tokens(&["/tmp/a.apk", "/tmp/b.apk", "--map", "/tmp/map.json", "--exclude-hook", "Lapp/one/"]),
+            false,
+        )
+        .unwrap();
+        assert_eq!(request["cmd"], "hook_diff");
+        assert_eq!(request["args"]["baseline_apk"], "/tmp/a.apk");
+        assert_eq!(request["args"]["churned_apk"], "/tmp/b.apk");
+        assert_eq!(request["args"]["hook_prefix"], DEFAULT_HOOK_PREFIX);
+        assert_eq!(request["args"]["exclude_hooks"], serde_json::json!(["Lapp/one/"]));
+        assert!(server::proxy::JVM_ONLY.contains(&"hook_diff"));
+
+        assert!(build_request("hook-diff", &tokens(&["/tmp/a.apk", "/tmp/b.apk"]), false).is_err());
+        assert!(build_request("hook-diff", &tokens(&["/tmp/a.apk", "--map", "/tmp/m"]), false).is_err());
+    }
+
+    #[test]
+    fn churn_failures_are_detected_in_both_formats() {
+        assert!(is_churn_failed("FAILED: 1 missing hook call(s)", false));
+        assert!(!is_churn_failed("OK: 0 missing hook call(s)", false));
+        assert!(is_churn_failed(r#"{"status":200,"result":{"status":"REGRESSED"}}"#, true));
+        assert!(!is_churn_failed(r#"{"status":200,"result":{"status":"OK"}}"#, true));
+        assert!(is_churn_failed("not json", true));
     }
 
     #[test]

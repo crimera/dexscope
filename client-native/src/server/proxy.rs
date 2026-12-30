@@ -1,6 +1,6 @@
-//! The optional JVM sidecar for `jadx`: a `dexscope server` process started on demand and reached
-//! over `<public socket>.jvm`. `jadx` requests (and `trim_cache`, when the sidecar is already live)
-//! are forwarded to it verbatim; every other command is answered natively.
+//! The optional JVM sidecar for the commands in [`JVM_ONLY`]: a `dexscope server` process started on demand and reached
+//! over `<public socket>.jvm`. Their requests (and `trim_cache`, when the sidecar is already
+//! live) are forwarded to it verbatim; every other command is answered natively.
 
 use std::env;
 use std::io::{Read, Write};
@@ -14,8 +14,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 /// Commands answered by the JVM sidecar. Everything else is native; a command that is neither native nor
-/// listed here is answered `UNKNOWN_COMMAND`. `jadx` depends on a JVM-only library, so it stays here.
-pub const JVM_ONLY: &[&str] = &["jadx"];
+/// listed here is answered `UNKNOWN_COMMAND`. `jadx` and the DEX writer behind
+/// `churn` are JVM-only libraries; `hook_diff` reads the map `churn` writes.
+pub const JVM_ONLY: &[&str] = &["jadx", "churn", "hook_diff"];
 
 /// Start of the error `forward` returns when no JVM could start.
 pub const NO_JVM_PREFIX: &str = "no JVM available";

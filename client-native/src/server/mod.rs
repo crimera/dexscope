@@ -486,7 +486,7 @@ fn wants_hints(request: &Request) -> bool {
         return false;
     }
     let command = wire::canonical_command(&request.command);
-    if matches!(command.as_str(), "smali" | "dump_class" | "jadx") {
+    if matches!(command.as_str(), "smali" | "dump_class" | "jadx" | "churn" | "hook_diff") {
         return false;
     }
     !(command == "manifest" && request.args.get("type").and_then(Value::as_str) == Some("xml"))
@@ -533,7 +533,7 @@ fn dispatch_line(ctx: &Ctx, line: &str, request: &Request) -> (String, bool) {
             None => match commands::lookup(&command) {
                 Some(op) => run_native(ctx, request, op),
                 None if proxy::JVM_ONLY.contains(&command.as_str()) => {
-                    return (forward_or_unavailable(ctx, line, &request.id, request.format), false);
+                    return (forward_or_unavailable(ctx, &command, line, &request.id, request.format), false);
                 }
                 None => Err(Failure::new(
                     "UNKNOWN_COMMAND",
@@ -583,11 +583,14 @@ fn encode(request: &Request, outcome: wire::CommandResult) -> String {
     }
 }
 
-/// Forwards a `jadx` line to the sidecar; without Java the answer is a fast `JVM_UNAVAILABLE`.
-fn forward_or_unavailable(ctx: &Ctx, line: &str, id: &Value, format: Format) -> String {
+/// Forwards a line for a JVM-only command to the sidecar; without Java the answer is a fast `JVM_UNAVAILABLE`.
+fn forward_or_unavailable(ctx: &Ctx, command: &str, line: &str, id: &Value, format: Format) -> String {
     ctx.jvm.forward(line).unwrap_or_else(|message| {
         let message = if message.starts_with(proxy::NO_JVM_PREFIX) {
-            "jadx needs Java: install a JDK and dexscope-server (or set DEXSCOPE_SERVER_BIN)".to_string()
+            format!(
+                "{} needs Java: install a JDK and dexscope-server (or set DEXSCOPE_SERVER_BIN)",
+                command.replace('_', "-")
+            )
         } else {
             message
         };
