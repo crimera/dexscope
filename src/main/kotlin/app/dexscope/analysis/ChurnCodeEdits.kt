@@ -28,6 +28,7 @@ import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction3rc
 import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction45cc
 import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction4rcc
 import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction51l
+import com.android.tools.smali.dexlib2.iface.ClassDef
 import com.android.tools.smali.dexlib2.iface.ExceptionHandler
 import com.android.tools.smali.dexlib2.iface.Method
 import com.android.tools.smali.dexlib2.iface.MethodImplementation
@@ -170,7 +171,10 @@ internal object RegisterRemapper {
 
     /** Applies [map] in place. Returns false, leaving [body] unusable, when an instruction cannot follow. */
     fun remap(body: MutableMethodImplementation, map: (Int) -> Int): Boolean {
-        for (index in body.instructions.indices) {
+        // Widening an instruction can add or drop the alignment `nop` before a later payload, so the
+        // size is read again on every step. Instructions already visited never move.
+        var index = -1
+        while (++index < body.instructions.size) {
             val instruction = body.instructions[index]
             if (!touches(instruction, map)) continue
             if (!pairsFollow(instruction, map)) return false
@@ -273,19 +277,44 @@ internal object RegisterRemapper {
 }
 
 /**
- * Changes the prototypes of static methods and rewrites every call to them.
+ * Changes the prototypes of static methods and lambda constructors, and rewrites every call to them.
  *
- * Callers gain scratch registers between their locals and their arguments when a call has to be
- * rebuilt as a range call. A method is left alone when any caller cannot be re-encoded.
+ * Callers gain scratch registers between their locals and their arguments when a call needs a new
+ * value or has to be rebuilt as a range call. A method is left alone when it or any caller cannot
+ * be re-encoded.
  */
 internal class ChurnPrototypeEdits(
     private val index: ChurnClassIndex,
     private val inScope: (Method) -> Boolean,
     private val swap: Boolean,
     private val append: Boolean,
+    private val prepend: Boolean,
     private val seed: Long,
 ) {
-    class Edit(val method: MethodId, val order: List<Int>?, val append: Boolean, val parameters: List<String>)
+    /** @property appendAt where among the original parameters the extra `I` goes, or null for none */
+    class Edit(val method: MethodId, val order: List<Int>?, appendAt: Int?, val prepend: Boolean) {
+        val append: Boolean = appendAt != null
+
+        /** The original index of each new parameter, or null for one this edit adds. */
+        val sources: List<Int?> = (order ?: method.parameters.indices.toList()).toMutableList<Int?>().also {
+            if (appendAt != null) it.add(appendAt, null)
+            if (prepend) it.add(0, null)
+        }
+
+        /** Where the extra `I` is among [parameters]. */
+        val appendedIndex: Int? = appendAt?.let { if (prepend) it + 1 else it }
+
+        val parameters: List<String> = sources.mapIndexed { index, source ->
+            source?.let(method.parameters::get) ?: if (index == appendedIndex) "I" else "Z"
+        }
+        val constructor: Boolean get() = method.name == CONSTRUCTOR
+
+        /** Argument words added to every call. */
+        val added: Int get() = sources.count { it == null }
+
+        /** True when existing parameters move to other registers. */
+        val movesParameters: Boolean = order != null || prepend || (append && appendedIndex != sources.lastIndex)
+    }
 
     /** Edited callees by class, then signature. The class lookup rejects most call sites cheaply. */
     private val edits = HashMap<String, HashMap<MethodId, Edit>>()
@@ -302,32 +331,63 @@ internal class ChurnPrototypeEdits(
         dropUnencodable()
     }
 
-    private fun planClass(classDef: com.android.tools.smali.dexlib2.iface.ClassDef) {
+    private fun planClass(classDef: ClassDef) {
         var taken: HashSet<MethodId>? = null
+        val editConstructor = prepend && hasLambdaConstructor(classDef)
         for (method in classDef.methods) {
-            if (!isStatic(method.accessFlags) || method.implementation == null) continue
-            if (!ChurnNames.isShort(method.name) || !inScope(method)) continue
-            val id = MethodId.of(method)
-            var parameters = id.parameters
-            val order = if (swap) swapOrder(id) ?: continue else null
-            if (order != null) parameters = order.map(id.parameters::get)
-            if (append) {
-                // Calls pass an existing int again, as R8 does with a second Compose change mask.
-                if ("I" !in parameters) continue
-                parameters = parameters + "I"
+            if (method.implementation == null || !inScope(method)) continue
+            val edit = when {
+                isStatic(method.accessFlags) && ChurnNames.isShort(method.name) -> staticEdit(method) ?: continue
+                editConstructor && method.name == CONSTRUCTOR ->
+                    Edit(MethodId.of(method), order = null, appendAt = null, prepend = true)
+                else -> continue
             }
             candidates++
-            if (order != null && !RegisterRemapper.canRemap(method.implementation!!, swapMap(method, order))) {
+            if (!canMoveParameters(method, edit)) {
                 skipped++
                 continue
             }
             val signatures = taken ?: classDef.methods.mapTo(HashSet(), MethodId::of).also { taken = it }
-            if (!signatures.add(id.copy(parameters = parameters))) {
+            if (!signatures.add(edit.method.copy(parameters = edit.parameters))) {
                 skipped++
                 continue
             }
-            edits.getOrPut(classDef.type, ::HashMap)[id] = Edit(id, order, append, parameters)
+            edits.getOrPut(classDef.type, ::HashMap)[edit.method] = edit
         }
+    }
+
+    private fun staticEdit(method: Method): Edit? {
+        val id = MethodId.of(method)
+        val order = if (swap) swapOrder(id) else null
+        // Calls pass an existing int again, as R8 does with a second Compose change mask.
+        val appended = append && "I" in id.parameters
+        // Prepending fits any method, so it does not depend on the other modes finding a match.
+        if (!prepend && ((swap && order == null) || (append && !appended))) return null
+        return Edit(id, order, if (appended) appendPosition(id.parameters) else null, prepend)
+    }
+
+    /**
+     * Compose adds `$changed1` between `$changed` and `$default`, so a composable that has both gets
+     * the new mask before the last one. A swap never moves an int, so the position survives it.
+     */
+    private fun appendPosition(parameters: List<String>): Int {
+        val masks = parameters.drop(parameters.lastIndexOf(COMPOSER) + 1)
+        val composable = masks.size < parameters.size && masks.size >= 2 && masks.all("I"::equals)
+        return if (composable) parameters.size - 1 else parameters.size
+    }
+
+    /**
+     * True for a Kotlin function object or a synthetic class with exactly one constructor that is
+     * not a bare R8 HorizontalClassMerger switch dispatcher (`<init>(I)` or `<init>(B)`).
+     */
+    private fun hasLambdaConstructor(classDef: ClassDef): Boolean {
+        if (classDef.accessFlags and SYNTHETIC == 0 && classDef.interfaces.none { it.startsWith(FUNCTION_PREFIX) }) {
+            return false
+        }
+        val constructors = classDef.methods.filter { it.name == CONSTRUCTOR }
+        if (constructors.size != 1) return false
+        val params = constructors.single().parameterTypes.map(CharSequence::toString)
+        return params != listOf("I") && params != listOf("B")
     }
 
     /** Picks one adjacent pair of different reference parameters. */
@@ -355,9 +415,9 @@ internal class ChurnPrototypeEdits(
             val byId = group.associateBy(Edit::method)
             index.classes.getValue(type).methods.forEach { method ->
                 val edit = byId[MethodId.of(method)] ?: return@forEach
-                val order = edit.order ?: return@forEach
+                if (!edit.movesParameters) return@forEach
                 val called = editCalls(method) ?: return@forEach
-                if (!RegisterRemapper.canRemap(called.implementation!!, swapMap(called, order))) rejected += edit.method
+                if (!canMoveParameters(called, edit)) rejected += edit.method
             }
         }
         drop(rejected)
@@ -373,11 +433,11 @@ internal class ChurnPrototypeEdits(
         val scratchUsers = ArrayList<MethodId>()
         var scratch = 0
         body.instructions.forEach { instruction ->
-            if (!isStaticInvoke(instruction.opcode)) return@forEach
+            if (!isEditableInvoke(instruction)) return@forEach
             val reference = (instruction as ReferenceInstruction).reference as MethodReference
             val edit = find(reference)
             if (edit == null) {
-                rejectInherited(reference, rejected)
+                if (isStaticInvoke(instruction.opcode)) rejectInherited(reference, rejected)
                 return@forEach
             }
             val needed = scratchFor(instruction, edit, locals)
@@ -399,6 +459,9 @@ internal class ChurnPrototypeEdits(
         if (found.owner.type != reference.definingClass) find(found.member)?.let { rejected += it.method }
     }
 
+    private fun isEditableInvoke(instruction: Instruction): Boolean =
+        isStaticInvoke(instruction.opcode) || (prepend && isDirectInvoke(instruction.opcode))
+
     private fun find(reference: MethodReference): Edit? =
         edits[reference.definingClass]?.get(MethodId.of(reference))
 
@@ -411,21 +474,28 @@ internal class ChurnPrototypeEdits(
 
     private fun editPrototype(method: Method, edit: Edit): Method {
         var body = MutableMethodImplementation(method.implementation!!)
-        body = RegisterRemapper.resize(body, body.registerCount + if (edit.append) 1 else 0)
-        edit.order?.let {
-            check(RegisterRemapper.remap(body, swapMap(method, it))) { "Cannot reorder parameters of ${edit.method}" }
+        body = RegisterRemapper.resize(body, body.registerCount + edit.added)
+        if (edit.movesParameters) {
+            check(RegisterRemapper.remap(body, parameterMap(method, edit))) { "Cannot move parameters of ${edit.method}" }
         }
         return EditedMethod(method, edit.parameters.map { ImmutableMethodParameter(it, null, null) }, body)
     }
 
-    private fun swapMap(method: Method, order: List<Int>): (Int) -> Int {
-        val first = method.implementation!!.registerCount - incomingRegisters(method)
-        val types = method.parameterTypes.map(CharSequence::toString)
-        val offsets = parameterOffsets(types)
+    private fun canMoveParameters(method: Method, edit: Edit): Boolean =
+        !edit.movesParameters || RegisterRemapper.canRemap(method.implementation!!, parameterMap(method, edit))
+
+    /** Maps each register of [method] to its place under the new prototype. The receiver never moves. */
+    private fun parameterMap(method: Method, edit: Edit): (Int) -> Int {
+        val receiver = if (edit.constructor) 1 else 0
+        val first = method.implementation!!.registerCount - incomingRegisters(method) + receiver
         val moved = HashMap<Int, Int>()
+        val offsets = parameterOffsets(edit.method.parameters)
         var next = first
-        order.forEach { parameter ->
-            repeat(registerWidth(types[parameter])) { moved[first + offsets[parameter] + it] = next++ }
+        edit.sources.forEachIndexed { index, source ->
+            repeat(registerWidth(edit.parameters[index])) {
+                if (source != null) moved[first + offsets[source] + it] = next
+                next++
+            }
         }
         return { moved[it] ?: it }
     }
@@ -436,20 +506,29 @@ internal class ChurnPrototypeEdits(
     /** Scratch registers needed to rebuild one call; [locals] is the caller's first argument register. */
     private fun scratchFor(instruction: Instruction, edit: Edit, locals: Int): Int {
         val registers = SoundCfgMapper.registersOf(instruction)
-        val added = if (edit.append) 1 else 0
+        val total = registers.size + edit.added
         return when {
-            instruction is FiveRegisterInstruction -> if (registers.size + added > 5) registers.size + added else 0
-            edit.order == null && registers.last() == locals - 1 -> added
-            else -> registers.size + added
+            instruction is FiveRegisterInstruction && total <= MAX_LISTED_ARGUMENTS -> when {
+                !edit.prepend -> 0
+                // The new argument is a constant, which needs a register that the short form can name.
+                locals <= MAX_4BIT -> 1
+                else -> total
+            }
+            canExtendRange(instruction, edit, registers, locals) -> edit.added
+            else -> total
         }
     }
+
+    /** True when an appended argument can go in the register right after the existing range. */
+    private fun canExtendRange(instruction: Instruction, edit: Edit, registers: List<Int>, locals: Int): Boolean =
+        instruction is RegisterRangeInstruction && !edit.movesParameters && registers.last() == locals - 1
 
     private fun editCalls(method: Method): Method? {
         val source = method.implementation ?: return null
         val locals = source.registerCount - incomingRegisters(method)
         var scratch = -1
         source.instructions.forEach { instruction ->
-            if (!isStaticInvoke(instruction.opcode)) return@forEach
+            if (!isEditableInvoke(instruction)) return@forEach
             val edit = find((instruction as ReferenceInstruction).reference as MethodReference) ?: return@forEach
             scratch = maxOf(scratch, scratchFor(instruction, edit, locals))
         }
@@ -464,7 +543,7 @@ internal class ChurnPrototypeEdits(
         }
         for (position in body.instructions.size - 1 downTo 0) {
             val instruction = body.instructions[position]
-            if (!isStaticInvoke(instruction.opcode)) continue
+            if (!isEditableInvoke(instruction)) continue
             val reference = (instruction as ReferenceInstruction).reference as MethodReference
             val edit = find(reference) ?: continue
             rebuildCall(instruction, edit, locals).forEachIndexed { offset, replacement ->
@@ -482,43 +561,62 @@ internal class ChurnPrototypeEdits(
             edit.parameters,
             edit.method.returnType,
         )
+        val short = if (edit.constructor) Opcode.INVOKE_DIRECT else Opcode.INVOKE_STATIC
+        val range = if (edit.constructor) Opcode.INVOKE_DIRECT_RANGE else Opcode.INVOKE_STATIC_RANGE
         val original = SoundCfgMapper.registersOf(instruction)
-        val arguments = edit.order?.let { order ->
-            val types = edit.method.parameters
-            val offsets = parameterOffsets(types)
-            order.flatMap { parameter ->
-                List(registerWidth(types[parameter])) { original[offsets[parameter] + it] }
-            }
-        } ?: original
-        val total = arguments.size + if (edit.append) 1 else 0
+        val arguments = newArguments(original, edit)
 
-        if (instruction is FiveRegisterInstruction && total <= 5) {
-            val v = if (edit.append) arguments + arguments[firstIntOffset(edit)] else arguments
-            fun at(position: Int) = v.getOrElse(position) { 0 }
-            return listOf(
-                BuilderInstruction35c(Opcode.INVOKE_STATIC, v.size, at(0), at(1), at(2), at(3), at(4), target),
-            )
+        if (instruction is FiveRegisterInstruction && arguments.size <= MAX_LISTED_ARGUMENTS &&
+            (!edit.prepend || locals <= MAX_4BIT)
+        ) {
+            val v = arguments.toMutableList()
+            edit.appendedIndex?.let { added ->
+                val offsets = parameterOffsets(edit.parameters)
+                v[offsets[added]] = v[offsets[edit.parameters.indexOf("I")]]
+            }
+            fun at(position: Int) = if (position < v.size) v[position] ?: locals else 0
+            val call = BuilderInstruction35c(short, v.size, at(0), at(1), at(2), at(3), at(4), target)
+            return if (edit.prepend) listOf(BuilderInstruction11n(Opcode.CONST_4, locals, 0), call) else listOf(call)
         }
-        if (instruction is RegisterRangeInstruction && edit.order == null && original.last() == locals - 1) {
-            return listOf(
-                zero(locals),
-                BuilderInstruction3rc(Opcode.INVOKE_STATIC_RANGE, original.first(), total, target),
-            )
+        if (canExtendRange(instruction, edit, original, locals)) {
+            return listOf(zero(locals), BuilderInstruction3rc(range, original.first(), arguments.size, target))
         }
         return buildList {
             var word = 0
-            edit.parameters.forEach { type ->
-                if (word >= arguments.size) return@forEach
-                add(BuilderInstruction22x(ChurnCodeEdits.moveFrom16(type), locals + word, arguments[word]))
+            val types = if (edit.constructor) listOf(edit.method.definingClass) + edit.parameters else edit.parameters
+            types.forEach { type ->
+                val source = arguments[word]
+                add(
+                    if (source == null) zero(locals + word)
+                    else BuilderInstruction22x(ChurnCodeEdits.moveFrom16(type), locals + word, source),
+                )
                 word += registerWidth(type)
             }
-            if (edit.append) add(zero(locals + word))
-            add(BuilderInstruction3rc(Opcode.INVOKE_STATIC_RANGE, locals, total, target))
+            add(BuilderInstruction3rc(range, locals, arguments.size, target))
         }
     }
 
-    private fun firstIntOffset(edit: Edit): Int =
-        parameterOffsets(edit.parameters)[edit.parameters.indexOf("I")]
+    /** The register for each argument word of the edited call, or null for a word the edit added. */
+    private fun newArguments(original: List<Int>, edit: Edit): List<Int?> = buildList {
+        val receiver = if (edit.constructor) 1 else 0
+        addAll(original.take(receiver))
+        val offsets = parameterOffsets(edit.method.parameters)
+        edit.sources.forEachIndexed { index, source ->
+            repeat(registerWidth(edit.parameters[index])) {
+                add(source?.let { parameter -> original[receiver + offsets[parameter] + it] })
+            }
+        }
+    }
 
     private fun zero(register: Int): BuilderInstruction = BuilderInstruction21s(Opcode.CONST_16, register, 0)
+
+    private companion object {
+        const val CONSTRUCTOR = "<init>"
+        const val FUNCTION_PREFIX = "Lkotlin/jvm/functions/Function"
+        const val COMPOSER = "Landroidx/compose/runtime/Composer;"
+        const val SYNTHETIC = 0x1000
+
+        /** The most argument words a non-range invoke can name. */
+        const val MAX_LISTED_ARGUMENTS = 5
+    }
 }

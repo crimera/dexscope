@@ -40,6 +40,7 @@ class ChurnApk(private val apkPathResolver: ApkPathResolver) {
         MEMBERS("members"),
         REPACK("repack"),
         APPEND_I("append-i"),
+        PREPEND_PARAM("prepend-param"),
         SWAP("swap"),
         HOIST("hoist"),
         DECOY("decoy"),
@@ -47,13 +48,28 @@ class ChurnApk(private val apkPathResolver: ApkPathResolver) {
         ;
 
         /** True when the mode changes instructions rather than names. */
-        val editsCode: Boolean get() = this == APPEND_I || this == SWAP || this == HOIST || this == NOP
+        val editsCode: Boolean get() = editsPrototypes || this == HOIST || this == NOP
+
+        /** True when the mode changes parameter lists and the calls that use them. */
+        val editsPrototypes: Boolean get() = this == APPEND_I || this == PREPEND_PARAM || this == SWAP
 
         companion object {
+            private val PRESETS: Map<String, Set<Mode>> = mapOf(
+                "strict" to linkedSetOf(NAMES, APPEND_I, HOIST, DECOY),
+                "stress" to linkedSetOf(NAMES, APPEND_I, HOIST, DECOY, SWAP, PREPEND_PARAM),
+            )
+
             fun parse(value: String): Mode = entries.firstOrNull { it.option == value.trim().lowercase() }
                 ?: throw IllegalArgumentException(
-                    "Unknown churn mode '$value'. Use ${entries.joinToString { it.option }}.",
+                    "Unknown churn mode '$value'. Use ${entries.joinToString { it.option }}, or preset strict/stress.",
                 )
+
+            fun parseAll(values: List<String>): Set<Mode> = linkedSetOf<Mode>().apply {
+                values.forEach { raw ->
+                    val normalized = raw.trim().lowercase()
+                    PRESETS[normalized]?.let(::addAll) ?: add(parse(normalized))
+                }
+            }
         }
     }
 
@@ -65,6 +81,8 @@ class ChurnApk(private val apkPathResolver: ApkPathResolver) {
         val seed: Long = DEFAULT_SEED,
         val repackTo: String? = null,
         val map: String? = null,
+        /** A patched copy of [apk]; limits the churn to what the patches changed and what that calls. */
+        val touchedFrom: String? = null,
     )
 
     data class Result(
@@ -74,6 +92,7 @@ class ChurnApk(private val apkPathResolver: ApkPathResolver) {
         val seed: Long,
         val modes: List<String>,
         val scopes: List<String>,
+        val touchedFrom: String?,
         val mutatedClasses: Int,
         val mutatedMethods: Int,
         val counts: Map<String, Int>,
@@ -94,6 +113,7 @@ class ChurnApk(private val apkPathResolver: ApkPathResolver) {
             "seed" to seed,
             "modes" to modes,
             "scopes" to scopes,
+            "touched_from" to touchedFrom,
             "mutated_classes" to mutatedClasses,
             "mutated_methods" to mutatedMethods,
             "counts" to counts,
@@ -109,7 +129,9 @@ class ChurnApk(private val apkPathResolver: ApkPathResolver) {
             if (!valid) append("FAILED: ")
             append("churned ").append(mutatedClasses).append(" class(es), ").append(mutatedMethods)
                 .append(" method(s) with ").append(modes.joinToString("+")).append(" (seed ").append(seed)
-                .append(", scope ").append(scopes.joinToString(",")).append(")\n")
+                .append(", scope ").append(scopes.joinToString(","))
+            touchedFrom?.let { append(", touched from ").append(it) }
+            append(")\n")
             append("  ").append(counts.entries.joinToString(", ") { "${it.key}=${it.value}" }).append('\n')
             append("  unresolved references: ").append(unresolvedReferences)
                 .append(", invalid registers: ").append(invalidRegisters).append('\n')
@@ -138,8 +160,27 @@ class ChurnApk(private val apkPathResolver: ApkPathResolver) {
             "The map must not be the input or output APK."
         }
 
+        val touchedFrom = request.touchedFrom?.let(apkPathResolver::resolve)
+        require(touchedFrom == null || !sameFile(touchedFrom, input)) {
+            "touched_from must be a patched copy, not the input APK."
+        }
+        require(touchedFrom == null || (!sameFile(touchedFrom, output) && (mapPath == null || !sameFile(touchedFrom, mapPath)))) {
+            "The output and map must not be the touched_from APK."
+        }
+
         val dexFiles = ChurnDexFiles.read(input)
-        val plan = plan(dexFiles, request, modes, scopes)
+        val inputIndex = ChurnClassIndex(dexFiles.values)
+        val touched = touchedFrom?.let { ChurnTouched.find(inputIndex, ChurnClassIndex(ChurnDexFiles.read(it).values)) }
+        val scope = ChurnScope(scopes, touched?.touched)
+        if (touched != null && touched.touched.classes.none(scope::includes)) {
+            throw DexAnalysisFailure(
+                code = "NOTHING_TOUCHED",
+                message = "'$touchedFrom' changes no class of '$input' in scope ${scopes.joinToString(",")}.",
+                recovery = "Pass the same APK version after patching, and check --scope.",
+                retryable = false,
+            )
+        }
+        val plan = plan(dexFiles, inputIndex, request, modes, scope)
         val rewritten = rewrite(dexFiles, plan)
         val check = check(rewritten, modes.any(Mode::editsCode))
         // An APK may ship dangling references. Only references broken by the churn count against it.
@@ -156,9 +197,16 @@ class ChurnApk(private val apkPathResolver: ApkPathResolver) {
             seed = request.seed,
             modes = modes.map(Mode::option),
             scopes = scopes,
+            touchedFrom = touchedFrom?.toString(),
             mutatedClasses = plan.touchedClasses.size,
             mutatedMethods = plan.editedMethods.toInt() + plan.renamedMethods,
-            counts = plan.counts + plan.bodyCounts.mapValues { it.value.toInt() },
+            counts = touched?.let {
+                linkedMapOf(
+                    "modified_classes" to it.modifiedClasses,
+                    "modified_methods" to it.modifiedMethods,
+                    "direct_callees" to it.callees,
+                )
+            }.orEmpty() + plan.counts + plan.bodyCounts.mapValues { it.value.toInt() },
             dexFiles = rewritten.size,
             rewrittenDexFiles = rewritten.count { (name, dex) -> dexFiles[name]?.raw !== dex.raw },
             unresolvedReferences = unresolved,
@@ -193,42 +241,48 @@ class ChurnApk(private val apkPathResolver: ApkPathResolver) {
      */
     private fun plan(
         dexFiles: Map<String, ChurnDexFile>,
+        inputIndex: ChurnClassIndex,
         request: Request,
         modes: List<Mode>,
-        scopes: List<String>,
+        inputScope: ChurnScope,
     ): Plan {
         val seed = request.seed
-        val inScope = { type: String -> scopes.any(type::startsWith) }
         val counts = LinkedHashMap<String, Int>()
 
-        val inputIndex = ChurnClassIndex(dexFiles.values)
-        val decoys = if (Mode.DECOY in modes) ChurnNames(inputIndex, inScope).decoys(seed) else null
+        val decoys = if (Mode.DECOY in modes) ChurnNames(inputIndex, inputScope).decoys(seed) else null
+        val scope = inputScope.withClasses(decoys?.imitated?.keys.orEmpty())
         decoys?.let { counts["decoy_classes"] = it.classes.size }
         val index = if (decoys == null) inputIndex
         else ChurnClassIndex(dexFiles.values + EditedDexFile(dexFiles.values.first().opcodes, decoys.classes.toSet()))
 
-        val prototypes = if (Mode.SWAP in modes || Mode.APPEND_I in modes) {
+        val prototypes = if (modes.any(Mode::editsPrototypes)) {
             ChurnPrototypeEdits(
                 index,
-                { inScope(it.definingClass) },
+                scope::includes,
                 swap = Mode.SWAP in modes,
                 append = Mode.APPEND_I in modes,
+                prepend = Mode.PREPEND_PARAM in modes,
                 seed = seed,
             )
         } else null
         prototypes?.let {
             counts["edited_prototypes"] = it.all.size
             counts["skipped_prototypes"] = it.skipped
+            if (Mode.PREPEND_PARAM in modes) {
+                val (constructors, helpers) = it.all.filter { edit -> edit.prepend }.partition { edit -> edit.constructor }
+                counts["prepended_static_methods"] = helpers.size
+                counts["prepended_constructors"] = constructors.size
+            }
         }
 
-        val names = ChurnNames(index, inScope)
+        val names = ChurnNames(index, scope)
         val classes = HashMap<String, String>()
         if (Mode.NAMES in modes) {
             classes += names.shuffleClasses(seed)
             counts["renamed_classes"] = classes.size
         }
         if (Mode.REPACK in modes) {
-            val target = normalizePackage(request.repackTo ?: (packageOf(scopes.first()) + "r8repacked/"))
+            val target = normalizePackage(request.repackTo ?: (packageOf(scope.prefixes.first()) + "r8repacked/"))
             val moved = names.repackage(seed, target)
             classes += moved.classes
             counts["repackaged_classes"] = moved.classes.size
@@ -250,7 +304,7 @@ class ChurnApk(private val apkPathResolver: ApkPathResolver) {
         val padded = LongAdder()
         val edit: ((Method) -> Method?)? = if (prototypes == null && !hoist && !nop) null else { method ->
             var result = prototypes?.apply(method)
-            if (inScope(method.definingClass)) {
+            if (scope.includes(method)) {
                 if (hoist && ChurnCodeEdits.canHoist(result ?: method)) {
                     result = ChurnCodeEdits.hoist(result ?: method)
                     hoisted.increment()
@@ -266,14 +320,15 @@ class ChurnApk(private val apkPathResolver: ApkPathResolver) {
             map = ChurnMap(
                 seed = seed,
                 modes = modes.map(Mode::option),
-                scopes = scopes,
+                scopes = scope.prefixes,
                 classes = classes,
                 fields = members?.fields.orEmpty(),
                 methods = members?.methods.orEmpty(),
                 prototypes = prototypes?.all.orEmpty().associate {
-                    it.method.toString() to ChurnMap.Prototype(it.method, it.parameters, it.order, it.append)
+                    it.method.toString() to ChurnMap.Prototype(it.method, it.parameters, it.order, it.append, it.prepend, it.appendedIndex)
                 },
                 decoys = decoys?.imitated.orEmpty(),
+                touched = scope.touched,
             ),
             index = index,
             decoys = decoys?.classes.orEmpty(),
@@ -406,9 +461,13 @@ class ChurnApk(private val apkPathResolver: ApkPathResolver) {
         body.instructions.forEach { instruction ->
             val registers = SoundCfgMapper.registersOf(instruction)
             if (registers.any { it >= limit }) count++
-            if (!isStaticInvoke(instruction.opcode)) return@forEach
+            val receiver = when {
+                isStaticInvoke(instruction.opcode) -> 0
+                isDirectInvoke(instruction.opcode) -> 1
+                else -> return@forEach
+            }
             val target = (instruction as ReferenceInstruction).reference as MethodReference
-            if (registers.size != target.parameterTypes.sumOf(::registerWidth)) count++
+            if (registers.size != receiver + target.parameterTypes.sumOf(::registerWidth)) count++
         }
         return count
     }

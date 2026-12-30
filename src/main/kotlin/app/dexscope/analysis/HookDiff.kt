@@ -16,8 +16,8 @@ import java.util.concurrent.ConcurrentLinkedQueue
 
 /**
  * Compares the extension calls a patch set inserted into an APK with those it inserted into a
- * churned copy. A patch that reports success but hooks nothing, or hooks with stale registers,
- * shows up here and nowhere in the patcher's own report.
+ * churned copy, and where the arguments of each call came from. A patch that reports success but
+ * hooks nothing, or passes the wrong value, shows up here and nowhere in the patcher's own report.
  */
 class HookDiff(private val apkPathResolver: ApkPathResolver) {
     data class Request(
@@ -67,6 +67,48 @@ class HookDiff(private val apkPathResolver: ApkPathResolver) {
         )
     }
 
+    /** An argument whose value comes from somewhere else in the churned APK. Origins use input names. */
+    data class ArgumentMismatch(
+        val hook: String,
+        val method: String,
+        val churnedMethod: String,
+        val argument: String,
+        val baselineInstructionIndex: Int,
+        val churnedInstructionIndex: Int,
+        val baselineOrigin: String,
+        val churnedOrigin: String,
+    ) {
+        fun toMap(): Map<String, Any?> = linkedMapOf(
+            "hook" to hook,
+            "method" to method,
+            "churned_method" to churnedMethod,
+            "argument" to argument,
+            "baseline_instruction_index" to baselineInstructionIndex,
+            "churned_instruction_index" to churnedInstructionIndex,
+            "baseline_origin" to baselineOrigin,
+            "churned_origin" to churnedOrigin,
+        )
+    }
+
+    /** Missing calls into one extension class. A patch that failed loudly usually loses all of them. */
+    data class MissingClass(
+        val extensionClass: String,
+        val baselineCalls: Int,
+        val churnedCalls: Int,
+        val missingCalls: Int,
+        val sites: List<Site>,
+    ) {
+        val allLost: Boolean get() = churnedCalls == 0
+
+        fun toMap(): Map<String, Any?> = linkedMapOf(
+            "extension_class" to extensionClass,
+            "baseline_calls" to baselineCalls,
+            "churned_calls" to churnedCalls,
+            "missing_calls" to missingCalls,
+            "all_lost" to allLost,
+        )
+    }
+
     data class Result(
         val baselineApk: String,
         val churnedApk: String,
@@ -77,13 +119,16 @@ class HookDiff(private val apkPathResolver: ApkPathResolver) {
         val missing: List<Site>,
         val added: List<Site>,
         val clobbered: List<ClobberedRead>,
+        val mismatched: List<ArgumentMismatch>,
+        /** [missing] by extension class. */
+        val missingClasses: List<MissingClass>,
         /** Calls left in the churned APK for every hook in [missing]. */
         val remainingCalls: Map<String, Int>,
         val limit: Int,
         val durationMillis: Long,
     ) {
         val missingCalls: Int get() = missing.sumOf { it.baselineCalls - it.churnedCalls }
-        val passed: Boolean get() = missing.isEmpty() && clobbered.isEmpty()
+        val passed: Boolean get() = missing.isEmpty() && clobbered.isEmpty() && mismatched.isEmpty()
 
         fun toStructuredContent(): Map<String, Any?> = linkedMapOf(
             "status" to if (passed) "OK" else "REGRESSED",
@@ -96,13 +141,16 @@ class HookDiff(private val apkPathResolver: ApkPathResolver) {
             "missing_calls" to missingCalls,
             "missing_count" to missing.size,
             "clobbered_count" to clobbered.size,
+            "argument_mismatch_count" to mismatched.size,
             "added_count" to added.size,
+            "missing_by_class" to missingClasses.map(MissingClass::toMap),
             "missing" to missing.take(limit).map {
                 it.toMap() + ("hook_calls_remaining" to remainingCalls.getValue(it.hook))
             },
             "clobbered" to clobbered.take(limit).map(ClobberedRead::toMap),
+            "argument_mismatches" to mismatched.take(limit).map(ArgumentMismatch::toMap),
             "added" to added.take(limit).map(Site::toMap),
-            "truncated" to (missing.size > limit || clobbered.size > limit || added.size > limit),
+            "truncated" to listOf(missing, clobbered, mismatched, added).any { it.size > limit },
             "duration_ms" to durationMillis,
         )
 
@@ -111,15 +159,30 @@ class HookDiff(private val apkPathResolver: ApkPathResolver) {
             append(missingCalls).append(" missing hook call(s) in ")
                 .append(missing.distinctBy(Site::method).size).append(" method(s), ")
                 .append(clobbered.size).append(" clobbered register read(s), ")
+                .append(mismatched.size).append(" argument-origin mismatch(es), ")
                 .append(added.size).append(" new hook site(s); ")
                 .append(baselineCalls).append(" baseline and ").append(churnedCalls).append(" churned call(s)\n")
-            missing.take(limit).groupBy(Site::hook).forEach { (hook, sites) ->
-                append("MISSING ").append(hook).append(" (")
-                    .append(remainingCalls.getValue(hook)).append(" call(s) remain in the churned APK)\n")
-                sites.forEach { site ->
-                    append("  ").append(site.method).append(": ").append(site.baselineCalls).append(" -> ")
-                        .append(site.churnedCalls)
-                    appendChurnedName(site.method, site.churnedMethod)
+            var room = limit
+            missingClasses.forEach { group ->
+                val shown = group.sites.take(room)
+                room -= shown.size
+                if (shown.isEmpty()) return@forEach
+                append("MISSING ").append(group.extensionClass).append(" lost ")
+                if (group.allLost) {
+                    append("all ").append(group.baselineCalls)
+                        .append(" call(s); check whether its patch failed on the churned APK\n")
+                } else {
+                    append(group.missingCalls).append(" of ").append(group.baselineCalls)
+                        .append(" call(s); the rest applied, so this is likely a silent drop\n")
+                }
+                shown.groupBy(Site::hook).forEach { (hook, sites) ->
+                    append("  ").append(hook.substringAfter("->")).append(" (")
+                        .append(remainingCalls.getValue(hook)).append(" call(s) remain in the churned APK)\n")
+                    sites.forEach { site ->
+                        append("    ").append(site.method).append(": ").append(site.baselineCalls).append(" -> ")
+                            .append(site.churnedCalls)
+                        appendChurnedName(site.method, site.churnedMethod)
+                    }
                 }
             }
             more(missing.size)
@@ -131,6 +194,14 @@ class HookDiff(private val apkPathResolver: ApkPathResolver) {
                 appendChurnedName(read.method, read.churnedMethod)
             }
             more(clobbered.size)
+            mismatched.take(limit).forEach { mismatch ->
+                append("ARGUMENT ").append(mismatch.argument).append(" of ").append(mismatch.hook).append(" in ")
+                    .append(mismatch.method).append(" @").append(mismatch.churnedInstructionIndex)
+                appendChurnedName(mismatch.method, mismatch.churnedMethod)
+                append("  baseline: ").append(shorten(mismatch.baselineOrigin)).append('\n')
+                append("  churned:  ").append(shorten(mismatch.churnedOrigin)).append('\n')
+            }
+            more(mismatched.size)
             added.take(limit).forEach { site ->
                 append("NEW ").append(site.hook).append(" in ").append(site.method).append(": ")
                     .append(site.baselineCalls).append(" -> ").append(site.churnedCalls)
@@ -144,6 +215,10 @@ class HookDiff(private val apkPathResolver: ApkPathResolver) {
             if (method != churned) append(" [churned: ").append(churned).append(']')
             append('\n')
         }
+
+        /** The JSON output keeps the full text. */
+        private fun shorten(origin: String): String =
+            if (origin.length <= MAX_ORIGIN_CHARS) origin else origin.take(MAX_ORIGIN_CHARS) + "..."
 
         private fun StringBuilder.more(count: Int) {
             if (count > limit) append("  ... and ").append(count - limit).append(" more; raise --limit\n")
@@ -162,11 +237,9 @@ class HookDiff(private val apkPathResolver: ApkPathResolver) {
         val counted = { target: String -> target.startsWith(prefix) && excluded.none(target::startsWith) }
 
         // Ordinary code can look like the hoisted prologue, so only check methods the churn hoisted.
-        val hoisted = { type: String -> map.scopes.any(type::startsWith) }
-        val before = scan(baseline, prefix, counted, hoisted = null) { it }
-        val after = scan(
-            churned, prefix, counted, hoisted.takeIf { ChurnApk.Mode.HOIST.option in map.modes }, map::toOriginal,
-        )
+        val hoisted = map.scope.takeIf { ChurnApk.Mode.HOIST.option in map.modes }
+        val before = scan(baseline, prefix, counted, hoisted = null, map = ChurnMap(0, emptyList(), emptyList()))
+        val after = scan(churned, prefix, counted, hoisted, map)
         if (before.calls.isEmpty()) {
             throw DexAnalysisFailure(
                 code = "NO_HOOKS_FOUND",
@@ -181,23 +254,33 @@ class HookDiff(private val apkPathResolver: ApkPathResolver) {
                 hook = call.hook.toString(),
                 method = call.caller.toString(),
                 churnedMethod = map.toChurned(call.caller).toString(),
-                baselineCalls = before.calls[call] ?: 0,
-                churnedCalls = after.calls[call] ?: 0,
+                baselineCalls = before.calls[call]?.size ?: 0,
+                churnedCalls = after.calls[call]?.size ?: 0,
             )
         }.sortedWith(compareBy(Site::hook, Site::method))
         val missing = sites.filter { it.churnedCalls < it.baselineCalls }
         val remaining = after.calls.entries.groupingBy { it.key.hook.toString() }
-            .fold(0) { total, entry -> total + entry.value }
+            .fold(0) { total, entry -> total + entry.value.size }
         return Result(
             baselineApk = baseline.toString(),
             churnedApk = churned.toString(),
             hookPrefix = prefix,
             modes = map.modes,
-            baselineCalls = before.calls.values.sum(),
-            churnedCalls = after.calls.values.sum(),
+            baselineCalls = before.calls.values.sumOf(List<HookCall>::size),
+            churnedCalls = after.calls.values.sumOf(List<HookCall>::size),
             missing = missing,
             added = sites.filter { it.churnedCalls > it.baselineCalls },
             clobbered = after.clobbered.sortedWith(compareBy(ClobberedRead::method, ClobberedRead::instructionIndex)),
+            mismatched = mismatches(before, after, map),
+            missingClasses = missing.groupBy { it.hook.substringBefore("->") }.map { (type, group) ->
+                MissingClass(
+                    extensionClass = type,
+                    baselineCalls = callsInto(type, before),
+                    churnedCalls = callsInto(type, after),
+                    missingCalls = group.sumOf { it.baselineCalls - it.churnedCalls },
+                    sites = group,
+                )
+            },
             remainingCalls = missing.associate { it.hook to (remaining[it.hook] ?: 0) },
             limit = request.limit,
             durationMillis = (System.nanoTime() - started) / 1_000_000,
@@ -206,39 +289,108 @@ class HookDiff(private val apkPathResolver: ApkPathResolver) {
 
     private data class Call(val caller: MethodId, val hook: MethodId)
 
-    private class Scan(val calls: Map<Call, Int>, val clobbered: List<ClobberedRead>)
+    private class HookCall(val instructionIndex: Int, val arguments: List<ValueOrigins.Origin>)
+
+    /** [calls] lists the calls of each method in instruction order. */
+    private class Scan(val calls: Map<Call, List<HookCall>>, val clobbered: List<ClobberedRead>)
+
+    private fun callsInto(type: String, scan: Scan): Int =
+        scan.calls.entries.sumOf { (call, found) -> if (call.hook.definingClass == type) found.size else 0 }
+
+    /**
+     * Pairs the calls of each method that agree on every argument, then the rest in code order. The
+     * rest differ somewhere, unless one side has fewer calls and the surplus is reported as missing.
+     */
+    private fun mismatches(before: Scan, after: Scan, map: ChurnMap): List<ArgumentMismatch> {
+        val clobbered = after.clobbered.mapTo(HashSet(), ClobberedRead::churnedMethod)
+        return before.calls.entries.sortedWith(compareBy({ it.key.hook.toString() }, { it.key.caller.toString() }))
+            .flatMap { (call, expected) ->
+                val churnedMethod = map.toChurned(call.caller).toString()
+                val rest = after.calls[call].orEmpty().toMutableList()
+                val unmatched = expected.filter { wanted ->
+                    val match = rest.indexOfFirst { it.arguments == wanted.arguments }
+                    if (match >= 0) rest.removeAt(match)
+                    match < 0
+                }
+                unmatched.zip(rest).flatMap { (wanted, actual) ->
+                    val receiver = actual.arguments.size - call.hook.parameters.size
+                    wanted.arguments.indices.filter {
+                        val origin = actual.arguments[it]
+                        origin != wanted.arguments[it] &&
+                            // The clobbered read that caused this is already listed.
+                            !(origin.cleared && churnedMethod in clobbered)
+                    }.map { index ->
+                        ArgumentMismatch(
+                            hook = call.hook.toString(),
+                            method = call.caller.toString(),
+                            churnedMethod = churnedMethod,
+                            argument = if (index < receiver) "receiver" else "${index - receiver}",
+                            baselineInstructionIndex = wanted.instructionIndex,
+                            churnedInstructionIndex = actual.instructionIndex,
+                            baselineOrigin = wanted.arguments[index].text,
+                            churnedOrigin = actual.arguments[index].text,
+                        )
+                    }
+                }
+            }
+    }
 
     private fun scan(
         apk: Path,
         prefix: String,
         counted: (String) -> Boolean,
-        hoisted: ((String) -> Boolean)?,
-        toOriginal: (MethodId) -> MethodId,
+        hoisted: ChurnScope?,
+        map: ChurnMap,
     ): Scan {
         val dexFiles = ChurnDexFiles.read(apk).values
         val index = ChurnClassIndex(dexFiles)
-        val calls = ConcurrentHashMap<Call, Int>()
+        val calls = ConcurrentHashMap<Call, List<HookCall>>()
         val clobbered = ConcurrentLinkedQueue<ClobberedRead>()
         dexFiles.parallelStream().forEach { dex ->
             val hooks = dex.typeSection.any { it.startsWith(prefix) }
             if (!hooks && hoisted == null) return@forEach
             dex.classes.forEach { owner ->
                 if (owner.type.startsWith(prefix) || !index.isLoaded(owner.type, dex)) return@forEach
-                val checkReads = hoisted != null &&
-                    hoisted(toOriginal(MethodId(owner.type, "", emptyList(), "V")).definingClass)
+                val checkOwner = hoisted != null && hoisted.includes(map.toOriginal(owner.type))
+                if (!hooks && !checkOwner) return@forEach
                 owner.methods.forEach { method ->
-                    if (hooks) {
-                        method.implementation?.instructions?.forEach { instruction ->
-                            val hook = hookTarget(instruction, prefix)?.let(MethodId::of) ?: return@forEach
-                            if (!counted(hook.toString())) return@forEach
-                            calls.merge(Call(toOriginal(MethodId.of(method)), toOriginal(hook)), 1, Int::plus)
-                        }
+                    val body = method.implementation ?: return@forEach
+                    val instructions = body.instructions.toList()
+                    val prologue = if (checkOwner && hoisted!!.includes(map.toOriginal(MethodId.of(method)))) {
+                        findPrologue(method, instructions)
+                    } else null
+                    if (hooks) hookCalls(method, instructions, prologue, prefix, counted, map).forEach { (call, found) ->
+                        calls[call] = found
                     }
-                    if (checkReads) clobbered += clobberedReads(method, prefix, counted, toOriginal)
+                    if (prologue != null) {
+                        clobbered += clobberedReads(method, instructions, prologue, prefix, counted, map::toOriginal)
+                    }
                 }
             }
         }
         return Scan(calls, clobbered.toList())
+    }
+
+    private fun hookCalls(
+        method: Method,
+        instructions: List<Instruction>,
+        prologue: Prologue?,
+        prefix: String,
+        counted: (String) -> Boolean,
+        map: ChurnMap,
+    ): Map<Call, List<HookCall>> {
+        val hooks = instructions.withIndex().mapNotNull { (position, instruction) ->
+            hookTarget(instruction, prefix)?.let(MethodId::of)?.takeIf { counted(it.toString()) }?.let { position to it }
+        }
+        if (hooks.isEmpty()) return emptyMap()
+        val cleared = prologue?.clears?.withIndex()?.associate { (word, position) -> position to word }.orEmpty()
+        val origins = ValueOrigins(
+            method, instructions, SoundCfgMapper.toSoundInsns(method.implementation!!), map, cleared,
+        )
+        val caller = map.toOriginal(MethodId.of(method))
+        return hooks.groupBy({ (_, hook) -> Call(caller, map.toOriginal(hook)) }) { (position, _) ->
+            HookCall(position, origins.arguments(position))
+        }
     }
 
     private fun hookTarget(instruction: Instruction, prefix: String): MethodReference? {
@@ -252,16 +404,13 @@ class HookDiff(private val apkPathResolver: ApkPathResolver) {
 
     private fun clobberedReads(
         method: Method,
+        instructions: List<Instruction>,
+        prologue: Prologue,
         prefix: String,
         counted: (String) -> Boolean,
         toOriginal: (MethodId) -> MethodId,
     ): List<ClobberedRead> {
-        val body = method.implementation ?: return emptyList()
-        val incoming = incomingRegisters(method)
-        if (incoming == 0) return emptyList()
-        val instructions = body.instructions.toList()
-        val prologue = findPrologue(method, instructions, incoming) ?: return emptyList()
-        val cleared = prologue.firstRegister until prologue.firstRegister + incoming
+        val cleared = prologue.firstRegister until prologue.firstRegister + prologue.clears.size
 
         // The churned body never touches these registers again, so any later use came from a patch.
         val reads = LinkedHashMap<Int, List<Int>>()
@@ -271,7 +420,7 @@ class HookDiff(private val apkPathResolver: ApkPathResolver) {
         }
         if (reads.isEmpty()) return emptyList()
 
-        val stale = staleRegisters(SoundCfgMapper.toSoundInsns(body), prologue)
+        val stale = staleRegisters(SoundCfgMapper.toSoundInsns(method.implementation!!), prologue)
         val id = MethodId.of(method)
         return reads.flatMap { (position, registers) ->
             registers.filter { stale[position]?.get(it) == true }.mapNotNull { register ->
@@ -298,7 +447,9 @@ class HookDiff(private val apkPathResolver: ApkPathResolver) {
      * Finds the copy-then-clear prologue. Its registers are read from the code because the patcher
      * may add registers, which moves the arguments. Instructions a patch put in between are skipped.
      */
-    private fun findPrologue(method: Method, instructions: List<Instruction>, incoming: Int): Prologue? {
+    private fun findPrologue(method: Method, instructions: List<Instruction>): Prologue? {
+        val incoming = incomingRegisters(method)
+        if (incoming == 0) return null
         val arguments = ChurnCodeEdits.argumentTypes(method)
         val window = instructions.subList(0, minOf(instructions.size, PROLOGUE_SLACK + 4 * incoming))
         val sources = window.filter { it.opcode in ARGUMENT_MOVES }
@@ -379,6 +530,7 @@ class HookDiff(private val apkPathResolver: ApkPathResolver) {
     companion object {
         const val DEFAULT_LIMIT = 100
         private const val PROLOGUE_SLACK = 64
+        private const val MAX_ORIGIN_CHARS = 300
         private val ARGUMENT_MOVES = setOf(
             Opcode.MOVE_FROM16,
             Opcode.MOVE_WIDE_FROM16,

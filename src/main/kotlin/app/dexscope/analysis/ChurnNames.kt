@@ -35,14 +35,31 @@ import java.util.TreeSet
 import java.util.concurrent.ConcurrentHashMap
 
 /** Plans renames that R8 may legally make, limited to names that already look minified. */
-internal class ChurnNames(private val index: ChurnClassIndex, private val inScope: (String) -> Boolean) {
-    private val minified = index.classes.keys.filter { isMinified(it) && inScope(it) }.toSortedSet()
+internal class ChurnNames(private val index: ChurnClassIndex, private val scope: ChurnScope) {
+    private val minified = index.classes.keys.filter { isMinified(it) && scope.includes(it) }.toSortedSet()
 
-    /** Rotates the minified class names inside each package, so every one of them changes. */
+    /**
+     * Rotates the minified class names inside each package, so every one of them changes. A touched
+     * class that is alone in its package trades names with a neighbor, or takes a free name.
+     */
     fun shuffleClasses(seed: Long): Map<String, String> {
         val random = Random(seed)
         val result = HashMap<String, String>()
-        minified.groupByTo(TreeMap(), ::packageOf).values.forEach { names -> rotate(names, random, result) }
+        val packages = minified.groupByTo(TreeMap(), ::packageOf)
+        packages.values.forEach { names -> rotate(names, random, result) }
+        if (scope.touched == null) return result
+
+        val alone = packages.filterValues { it.size == 1 }.mapValues { it.value.single() }
+        val neighbors = index.classes.keys.filter { isMinified(it) && packageOf(it) in alone && it !in minified }
+            .sorted().groupBy(::packageOf)
+        alone.forEach { (home, type) ->
+            val others = neighbors[home].orEmpty()
+            if (others.isNotEmpty()) {
+                rotate(listOf(type, others[random.nextInt(others.size)]), random, result)
+            } else {
+                result[type] = generateSequence(0, Int::inc).map { "$home${letters(it)};" }.first { it !in index.classes }
+            }
+        }
         return result
     }
 
@@ -57,7 +74,7 @@ internal class ChurnNames(private val index: ChurnClassIndex, private val inScop
         val random = Random(seed)
         val fields = HashMap<String, Map<String, String>>()
         val methods = HashMap<String, Map<String, String>>()
-        index.classes.keys.filter { inScope(it) && it !in extended }.sorted().forEach { type ->
+        index.classes.keys.filter { scope.includes(it) && it !in extended }.sorted().forEach { type ->
             val owner = index.classes.getValue(type)
             if (owner.superclass !in index.classes) {
                 val names = owner.fields.map { it.name }.filterTo(TreeSet(), ::isShort)

@@ -87,10 +87,12 @@ Commands:
   verify-class APK CLASS [--table]
   verify-diff APK1 APK2 [--table]
   churn APK -o OUT_APK --mode MODE[,MODE...] [--mode MODE ...] [--scope PREFIX ...]
-        [--seed N] [--repack-to PACKAGE] [--map FILE]
-        (modes: names, members, repack, append-i, swap, hoist, decoy, nop)
+        [--touched-from BASELINE_PATCHED_APK] [--seed N] [--repack-to PACKAGE] [--map FILE]
+        (modes: names, members, repack, append-i, prepend-param, swap, hoist, decoy, nop;
+         presets: strict = names,append-i,hoist,decoy; stress = strict,swap,prepend-param)
   hook-diff BASELINE_PATCHED_APK CHURNED_PATCHED_APK --map FILE [--hook-prefix PREFIX]
-        [--exclude-hook PREFIX ...] [--limit N]   (exits 1 on lost or clobbered hooks)
+        [--exclude-hook PREFIX ...] [--limit N]   (exits 1 on missing calls, clobbered reads,
+        or arguments with another origin)
   test-patch --patch FILE --apk APK
   index stats|list|verify|gc|prewarm
   daemon status|start|stop|restart|trim|logs [--tail N]
@@ -2061,7 +2063,7 @@ fn build_request(command: &str, tokens: &[String], json: bool) -> Result<serde_j
         "churn" => {
             let opts = parse_options(
                 tokens,
-                &["-o", "--output", "--mode", "--scope", "--seed", "--repack-to", "--map"],
+                &["-o", "--output", "--mode", "--scope", "--touched-from", "--seed", "--repack-to", "--map"],
                 &[],
             )?;
             let [apk] = opts.positionals.as_slice() else {
@@ -2088,6 +2090,9 @@ fn build_request(command: &str, tokens: &[String], json: bool) -> Result<serde_j
             if let Some(seed) = opts.value("--seed") {
                 let seed = seed.parse::<i64>().map_err(|_| "--seed must be a 64-bit integer".to_string())?;
                 args.insert("seed".to_string(), serde_json::json!(seed));
+            }
+            if let Some(patched) = opts.value("--touched-from") {
+                args.insert("touched_from".to_string(), serde_json::json!(normalize_apk_path(patched)?));
             }
             if let Some(package) = opts.value("--repack-to") {
                 args.insert("repack_to".to_string(), serde_json::json!(package));
@@ -2350,8 +2355,9 @@ mod tests {
         let request = build_request(
             "churn",
             &tokens(&[
-                "/tmp/app.apk", "-o", "/tmp/out.apk", "--mode", "names,swap", "--mode", "hoist",
+                "/tmp/app.apk", "-o", "/tmp/out.apk", "--mode", "names,prepend-param", "--mode", "hoist",
                 "--scope", "Lcom/x/", "--seed", "-7", "--map", "/tmp/map.json",
+                "--touched-from", "/tmp/patched.apk",
             ]),
             true,
         )
@@ -2359,9 +2365,10 @@ mod tests {
         assert_eq!(request["cmd"], "churn");
         assert_eq!(request["apk"], "/tmp/app.apk");
         assert_eq!(request["args"]["output"], "/tmp/out.apk");
-        assert_eq!(request["args"]["modes"], serde_json::json!(["names", "swap", "hoist"]));
+        assert_eq!(request["args"]["modes"], serde_json::json!(["names", "prepend-param", "hoist"]));
         assert_eq!(request["args"]["scopes"], serde_json::json!(["Lcom/x/"]));
         assert_eq!(request["args"]["seed"], -7);
+        assert_eq!(request["args"]["touched_from"], "/tmp/patched.apk");
         assert_eq!(request["args"]["map"], "/tmp/map.json");
         assert!(server::proxy::JVM_ONLY.contains(&"churn"));
 

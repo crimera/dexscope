@@ -54,7 +54,11 @@ internal fun packageOf(type: String): String =
 
 private val STATIC_INVOKES = setOf(Opcode.INVOKE_STATIC, Opcode.INVOKE_STATIC_RANGE)
 
+private val DIRECT_INVOKES = setOf(Opcode.INVOKE_DIRECT, Opcode.INVOKE_DIRECT_RANGE)
+
 internal fun isStaticInvoke(opcode: Opcode): Boolean = opcode in STATIC_INVOKES
+
+internal fun isDirectInvoke(opcode: Opcode): Boolean = opcode in DIRECT_INVOKES
 
 /**
  * A private view of one DEX. Decoding strings dominates whole-APK passes, so each string and type

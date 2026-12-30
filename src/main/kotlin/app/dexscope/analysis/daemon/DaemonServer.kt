@@ -2423,11 +2423,12 @@ class DaemonServer(
             ChurnApk.Request(
                 apk = requiredApk(args),
                 output = args.requiredString("output"),
-                modes = args.stringList("modes").mapTo(linkedSetOf(), ChurnApk.Mode::parse),
+                modes = ChurnApk.Mode.parseAll(args.stringList("modes")),
                 scopes = args.stringList("scopes"),
                 seed = args.long("seed", ChurnApk.DEFAULT_SEED),
                 repackTo = args.optionalString("repack_to"),
                 map = args.optionalString("map"),
+                touchedFrom = args.optionalString("touched_from")?.let(::normalizeApk),
             ),
         )
         return DispatchResult(result.toStructuredContent(), result.toCompact())

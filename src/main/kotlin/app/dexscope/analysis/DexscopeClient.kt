@@ -1090,7 +1090,7 @@ object DexscopeClient {
             "churn" -> {
                 val options = parseOptions(
                     tokens,
-                    setOf("-o", "--output", "--mode", "--scope", "--seed", "--repack-to", "--map"),
+                    setOf("-o", "--output", "--mode", "--scope", "--touched-from", "--seed", "--repack-to", "--map"),
                 )
                 val apk = requireExactly(options.positionals, 1, "churn requires one APK").single()
                 val output = aliasedValue(options, listOf("-o", "--output"), "output")
@@ -1107,6 +1107,7 @@ object DexscopeClient {
                         options.value("--seed")?.let {
                             put("seed", it.toLongOrNull() ?: throw CliError("--seed must be a 64-bit integer"))
                         }
+                        options.value("--touched-from")?.let { put("touched_from", normalizeApk(it)) }
                         options.value("--repack-to")?.let { put("repack_to", it) }
                         options.value("--map")?.let { put("map", normalizeInputPath(it, "map")) }
                     },
@@ -2254,10 +2255,12 @@ Commands:
   verify-class APK CLASS [--table] (or --apk APK ... CLASS)
   verify-diff APK1 APK2 [--table]
   churn APK -o OUT_APK --mode MODE[,MODE...] [--mode MODE ...] [--scope PREFIX ...]
-        [--seed N] [--repack-to PACKAGE] [--map FILE]
-        (modes: names, members, repack, append-i, swap, hoist, decoy, nop)
+        [--touched-from BASELINE_PATCHED_APK] [--seed N] [--repack-to PACKAGE] [--map FILE]
+        (modes: names, members, repack, append-i, prepend-param, swap, hoist, decoy, nop;
+         presets: strict = names,append-i,hoist,decoy; stress = strict,swap,prepend-param)
   hook-diff BASELINE_PATCHED_APK CHURNED_PATCHED_APK --map FILE [--hook-prefix PREFIX]
-        [--exclude-hook PREFIX ...] [--limit N]   (exits 1 on lost or clobbered hooks)
+        [--exclude-hook PREFIX ...] [--limit N]   (exits 1 on missing calls, clobbered reads,
+        or arguments with another origin)
   test-patch --patch PATH --apk APK  (validation only; patch engine unavailable)
   index stats|list [--json]
   index verify [--apk APK] [--scope SCOPE]

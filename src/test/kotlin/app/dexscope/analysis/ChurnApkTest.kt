@@ -7,6 +7,7 @@ import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction3rc
 import com.android.tools.smali.dexlib2.iface.ClassDef
 import com.android.tools.smali.dexlib2.iface.Method
 import com.android.tools.smali.dexlib2.iface.instruction.Instruction
+import com.android.tools.smali.dexlib2.iface.instruction.NarrowLiteralInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.TwoRegisterInstruction
 import com.android.tools.smali.dexlib2.iface.reference.MethodReference
@@ -107,6 +108,120 @@ class ChurnApkTest {
             (call.reference as MethodReference).parameterTypes.map(CharSequence::toString),
         )
         assertEquals(6, SoundCfgMapper.registersOf(call as Instruction).size)
+    }
+
+    @Test
+    fun prependParamShiftsStaticHelpersAndPassesFalse() {
+        val before = body(input.toString(), "Lcom/x/a;", "a")
+        val (result, map) = churn(ChurnApk.Mode.PREPEND_PARAM)
+
+        assertTrue(result.valid, result.toCompact())
+        val edit = map.prototypes.getValue(TARGET)
+        assertEquals(listOf("Z", "I", "Ljava/lang/String;", "Ljava/lang/Object;"), edit.parameters)
+        assertTrue(edit.prepended)
+        assertFalse(edit.appended)
+        assertValid(result.output, "Lcom/x/a;", "Lcom/x/b;", "Lcom/x/Screen;", "Lorg/other/a;")
+
+        // The String parameter was v3 and is now v4.
+        val length = body(result.output, "Lcom/x/a;", "a").first()
+        assertEquals(listOf(3), SoundCfgMapper.registersOf(before.first()))
+        assertEquals(listOf(4), SoundCfgMapper.registersOf(length))
+
+        val draw = body(result.output, "Lcom/x/Screen;", "draw")
+        val position = draw.indexOfFirst { it.opcode == Opcode.INVOKE_STATIC }
+        assertEquals(listOf(3, 0, 1, 2), SoundCfgMapper.registersOf(draw[position]))
+        assertPassesFalse(draw[position - 1], register = 3)
+
+        // Five argument words become six, so the call turns into a range call.
+        val wide = body(result.output, "Lcom/x/Screen;", "wide")
+        val call = wide.single { it.opcode == Opcode.INVOKE_STATIC_RANGE }
+        assertEquals((0..5).toList(), SoundCfgMapper.registersOf(call))
+        assertPassesFalse(wide.first(), register = 0)
+        // Kept names are a contract with code outside the DEX.
+        assertFalse(map.prototypes.keys.any { "->draw(" in it || "->wide(" in it })
+    }
+
+    @Test
+    fun prependParamShiftsLambdaConstructorsAfterTheReceiver() {
+        input = apk("lambda.apk", assemble(FIXTURE + LAMBDAS))
+        val (result, map) = churn(ChurnApk.Mode.PREPEND_PARAM)
+
+        assertTrue(result.valid, result.toCompact())
+        assertValid(result.output, "Lcom/x/l;", "Lcom/x/m;", "Lcom/x/n;", "Lcom/x/Maker;")
+        assertEquals(
+            setOf(LAMBDA, "Lcom/x/m;-><init>(JJ)V"),
+            map.prototypes.keys.filterTo(HashSet()) { "<init>" in it },
+            "only single constructors of lambdas and synthetic classes change",
+        )
+        assertEquals(2, result.counts["prepended_constructors"])
+        assertEquals(listOf("Z", "Lkotlin/jvm/functions/Function3;", "J"), map.prototypes.getValue(LAMBDA).parameters)
+
+        val constructor = body(result.output, "Lcom/x/l;", "<init>")
+        assertEquals(listOf(0), SoundCfgMapper.registersOf(constructor[0]), "the receiver stays in p0")
+        assertEquals(listOf(2, 0), SoundCfgMapper.registersOf(constructor[1]))
+        assertEquals(listOf(3, 0), SoundCfgMapper.registersOf(constructor[2]).take(2))
+
+        val short = body(result.output, "Lcom/x/Maker;", "make")
+        val direct = short.indexOfFirst { it.opcode == Opcode.INVOKE_DIRECT }
+        assertEquals(listOf(0, 1, 2, 3, 4), SoundCfgMapper.registersOf(short[direct]))
+        assertPassesFalse(short[direct - 1], register = 1)
+
+        // Six words, and a caller whose locals are out of reach of the short form.
+        listOf("grow" to 1, "high" to 20).forEach { (name, scratch) ->
+            val code = body(result.output, "Lcom/x/Maker;", name)
+            val call = code.single { it.opcode == Opcode.INVOKE_DIRECT_RANGE }
+            assertEquals(scratch, SoundCfgMapper.registersOf(call).first(), name)
+            // The receiver is copied first, then `false`, then the two values after it.
+            assertPassesFalse(code[code.indexOf(call) - 3], register = scratch + 1)
+        }
+    }
+
+    @Test
+    fun prependParamSkipsSignaturesThatAreTakenAndBodiesThatCannotShift() {
+        input = apk("skips.apk", assemble(FIXTURE + SKIPS))
+        val (result, map) = churn(ChurnApk.Mode.PREPEND_PARAM)
+
+        assertTrue(result.valid, result.toCompact())
+        assertValid(result.output, "Lcom/x/s;")
+        val edited = map.prototypes.keys.filterTo(HashSet()) { it.startsWith("Lcom/x/s;") }
+        // k() would become k(Z), which exists. f needs v16 in an instruction limited to v15.
+        assertEquals(setOf("Lcom/x/s;->k(Z)V"), edited)
+        assertTrue(result.counts.getValue("skipped_prototypes") >= 2)
+    }
+
+    @Test
+    fun wideningAnInstructionBeforeASwitchPayloadKeepsThePayloadAligned() {
+        input = apk("switch.apk", assemble(FIXTURE + SWITCH))
+        val (result, map) = churn(ChurnApk.Mode.PREPEND_PARAM)
+
+        assertTrue(result.valid, result.toCompact())
+        assertTrue("Lcom/x/w;->g(I)V" in map.prototypes)
+        assertValid(result.output, "Lcom/x/w;")
+        val code = body(result.output, "Lcom/x/w;", "g")
+        assertEquals(Opcode.CONST_16, code[1].opcode, "v15 moves to v16, which const/4 cannot name")
+        val payload = code.indexOfFirst { it.opcode == Opcode.PACKED_SWITCH_PAYLOAD }
+        assertEquals(0, code.take(payload).sumOf { it.codeUnits } % 2)
+    }
+
+    @Test
+    fun hookDiffFollowsPrependedParameters() {
+        input = apk("lambda.apk", assemble(FIXTURE + LAMBDAS))
+        val (result, map) = churn(ChurnApk.Mode.PREPEND_PARAM, ChurnApk.Mode.NAMES)
+        val originals = classes(input.toString())
+        val targets = setOf(
+            MethodId.of(originals.getValue("Lcom/x/a;").methods.first { it.name == "a" }),
+            MethodId.of(originals.getValue("Lcom/x/l;").methods.first { it.name == "<init>" }),
+        )
+        targets.forEach { assertEquals("Z", map.toChurned(it).parameters.first()) }
+        // Hooks go after the super call, where the receiver of a constructor is usable.
+        val baseline = patch(input, "base-patched.apk", at = 1) { it in targets }
+        val churnedTargets = targets.map(map::toChurned)
+        val churned = patch(Path.of(result.output), "churn-patched.apk", at = 1) { it in churnedTargets }
+
+        val diff = hookDiff(baseline, churned)
+        assertTrue(diff.passed, diff.toCompact())
+        assertEquals(2, diff.churnedCalls)
+        assertTrue(diff.added.isEmpty(), diff.toCompact())
     }
 
     @Test
@@ -215,8 +330,9 @@ class ChurnApkTest {
         val (result, map) = churn(ChurnApk.Mode.NAMES, ChurnApk.Mode.SWAP)
         val target = MethodId.of(classes(input.toString()).getValue("Lcom/x/a;").methods.first { it.name == "a" })
         val baseline = patch(input, "base-patched.apk") { it == target }
-        val churned = patch(Path.of(result.output), "churn-patched.apk") { it == map.toChurned(target) }
+        val churned = patch(Path.of(result.output), "churn-patched.apk", register = 3) { it == map.toChurned(target) }
 
+        // The swap moved the Object from v4 to v3.
         val diff = hookDiff(baseline, churned)
         assertTrue(diff.passed, diff.toCompact())
         assertEquals(1, diff.baselineCalls)
@@ -255,7 +371,7 @@ class ChurnApkTest {
         val (result, _) = churn(ChurnApk.Mode.HOIST)
         val target = MethodId.of(classes(input.toString()).getValue("Lcom/x/a;").methods.first { it.name == "a" })
         val arrival = 5 // `a` declares five registers, so its hoisted arguments arrive in v5..v7.
-        val baseline = patch(input, "base-patched.apk") { it == target }
+        val baseline = patch(input, "base-patched.apk", register = 3) { it == target }
 
         val stale = patch(Path.of(result.output), "stale.apk", at = 6, register = arrival + 1) { it == target }
         val clobbered = hookDiff(baseline, stale)
@@ -265,12 +381,161 @@ class ChurnApkTest {
         assertEquals(6, read.instructionIndex)
         assertEquals(1, read.argumentWord)
         assertEquals(HOOK.toString(), read.hook)
+        assertTrue(clobbered.mismatched.isEmpty(), "a clobbered read is not reported twice")
 
         val live = patch(Path.of(result.output), "live.apk", at = 6, register = 3) { it == target }
         assertTrue(hookDiff(baseline, live).passed)
         // Before the prologue clears it, the argument register is still good.
         val early = patch(Path.of(result.output), "early.apk", at = 0, register = arrival + 1) { it == target }
         assertTrue(hookDiff(baseline, early).passed)
+    }
+
+    @Test
+    fun hookDiffReportsArgumentsThatComeFromAnotherParameter() {
+        val (result, map) = churn(ChurnApk.Mode.NAMES, ChurnApk.Mode.SWAP)
+        val target = MethodId.of(classes(input.toString()).getValue("Lcom/x/a;").methods.first { it.name == "a" })
+        val baseline = patch(input, "base-patched.apk", register = 4) { it == target }
+        // A patch that reads the third parameter by index now gets the String.
+        val churned = patch(Path.of(result.output), "churn-patched.apk", register = 4) { it == map.toChurned(target) }
+
+        val diff = hookDiff(baseline, churned)
+        assertFalse(diff.passed)
+        assertTrue(diff.missing.isEmpty() && diff.clobbered.isEmpty(), diff.toCompact())
+        val mismatch = diff.mismatched.single()
+        assertEquals(TARGET, mismatch.method)
+        assertEquals("0", mismatch.argument)
+        assertEquals("parameter 2 (Ljava/lang/Object;)", mismatch.baselineOrigin)
+        assertEquals("parameter 1 (Ljava/lang/String;)", mismatch.churnedOrigin)
+        assertEquals(1, diff.toStructuredContent()["argument_mismatch_count"])
+        assertTrue("ARGUMENT 0 of $HOOK in $TARGET @0" in diff.toCompact(), diff.toCompact())
+    }
+
+    @Test
+    fun hookDiffTracesFieldsConstantsAndCallsThroughEveryMode() {
+        input = apk("origins.apk", assemble(FIXTURE + ORIGINS))
+        val target = MethodId.of(classes(input.toString()).getValue("Lcom/x/o;").methods.first { it.name == "run" })
+        // Decoys only add a second DEX, which the patch helper does not read.
+        val (result, map) = churn(*(ChurnApk.Mode.entries - ChurnApk.Mode.DECOY).toTypedArray())
+        assertTrue(result.valid, result.toCompact())
+
+        // Each hook reads the register an instruction of `run` just wrote.
+        fun hookAfter(source: Path, name: String, method: MethodId, writer: (Instruction) -> Boolean): Path {
+            val code = classes(source.toString()).getValue(method.definingClass).methods
+                .first { MethodId.of(it) == method }.implementation!!.instructions.toList()
+            val at = code.indexOfFirst(writer)
+            return patch(source, name, at = at + 1, register = SoundCfgMapper.registersOf(code[at]).first()) { it == method }
+        }
+        val output = Path.of(result.output)
+        val writers = listOf(
+            "iget" to { it: Instruction -> it.opcode == Opcode.IGET_OBJECT },
+            "string" to { it: Instruction -> it.opcode == Opcode.CONST_STRING },
+            "result" to { it: Instruction -> it.opcode == Opcode.MOVE_RESULT_OBJECT },
+        )
+        val baselines = writers.map { (name, writer) -> hookAfter(input, "base-$name.apk", target, writer) }
+        writers.forEachIndexed { index, (name, writer) ->
+            val churned = hookAfter(output, "churn-$name.apk", map.toChurned(target), writer)
+            baselines.forEachIndexed { other, baseline ->
+                val diff = hookDiff(baseline, churned)
+                assertEquals(index == other, diff.passed, "$name against ${writers[other].first}: ${diff.toCompact()}")
+                if (index != other) assertEquals(1, diff.mismatched.size)
+            }
+        }
+        val origins = hookDiff(baselines[0], hookAfter(output, "churn-call.apk", map.toChurned(target), writers[2].second))
+            .mismatched.single()
+        assertEquals("field Lcom/x/b;->a:Ljava/lang/String; of parameter 0 (Lcom/x/b;)", origins.baselineOrigin)
+        assertEquals(
+            "result of Lcom/x/o;->f(ILjava/lang/String;Ljava/lang/Object;)Ljava/lang/String; with " +
+                "(constant 3, field Lcom/x/b;->a:Ljava/lang/String; of parameter 0 (Lcom/x/b;), parameter 0 (Lcom/x/b;))",
+            origins.churnedOrigin,
+        )
+    }
+
+    @Test
+    fun hookDiffGroupsMissingCallsByExtensionClass() {
+        val (result, map) = churn(ChurnApk.Mode.NAMES)
+        val target = MethodId.of(classes(input.toString()).getValue("Lcom/x/a;").methods.first { it.name == "a" })
+        val baseline = patch(input, "base-patched.apk") { it == target || it.name == "draw" }
+        val partial = patch(Path.of(result.output), "partial.apk") { it.name == "draw" }
+        val group = hookDiff(baseline, partial).missingClasses.single()
+        assertEquals(listOf("Lapp/ext/Hook;", 2, 1, 1), listOf(group.extensionClass, group.baselineCalls, group.churnedCalls, group.missingCalls))
+        assertFalse(group.allLost)
+        assertTrue("silent drop" in hookDiff(baseline, partial).toCompact())
+
+        val failed = hookDiff(baseline, Path.of(result.output))
+        assertTrue(failed.missingClasses.single().allLost)
+        assertTrue("lost all 2 call(s)" in failed.toCompact(), failed.toCompact())
+        assertTrue(map.classes.isNotEmpty())
+    }
+
+    @Test
+    fun presetsExpandAndCombineWithModes() {
+        val strict = setOf(ChurnApk.Mode.NAMES, ChurnApk.Mode.APPEND_I, ChurnApk.Mode.HOIST, ChurnApk.Mode.DECOY)
+        assertEquals(strict, ChurnApk.Mode.parseAll(listOf("strict")))
+        assertEquals(strict + ChurnApk.Mode.SWAP + ChurnApk.Mode.PREPEND_PARAM, ChurnApk.Mode.parseAll(listOf(" Stress ")))
+        assertEquals(strict + ChurnApk.Mode.NOP, ChurnApk.Mode.parseAll(listOf("strict", "nop", "names")))
+        assertFailsWith<IllegalArgumentException> { ChurnApk.Mode.parseAll(listOf("strict", "lenient")) }
+    }
+
+    @Test
+    fun prependParamLeavesMergedClassDispatchersAlone() {
+        input = apk("merged.apk", assemble(FIXTURE + DISPATCHERS))
+        val (result, map) = churn(ChurnApk.Mode.PREPEND_PARAM)
+        assertTrue(result.valid, result.toCompact())
+        assertEquals(setOf("Lcom/x/r;-><init>(II)V"), map.prototypes.keys.filterTo(HashSet()) { "<init>" in it })
+    }
+
+    @Test
+    fun appendIntGoesBeforeTheDefaultMaskOfAComposable() {
+        input = apk("compose.apk", assemble(FIXTURE + COMPOSE))
+        val (result, map) = churn(ChurnApk.Mode.APPEND_I)
+        assertTrue(result.valid, result.toCompact())
+        assertValid(result.output, "Lcom/x/e;", "Lcom/x/Host;")
+        val composer = "Landroidx/compose/runtime/Composer;"
+        val both = map.prototypes.getValue("Lcom/x/e;->a(Ljava/lang/String;${composer}II)I")
+        assertEquals(listOf(0, 1, 2, null, 3), both.sources)
+        assertEquals(3, both.appendedIndex)
+        // With one mask there is no `$default` to stay in front of.
+        val single = map.prototypes.getValue("Lcom/x/e;->b(Ljava/lang/String;${composer}I)V")
+        assertEquals(listOf(0, 1, 2, null), single.sources)
+
+        // `$default` was v3 and is still the last parameter, now v4.
+        assertEquals(listOf(4), SoundCfgMapper.registersOf(body(result.output, "Lcom/x/e;", "a").first()))
+        val short = body(result.output, "Lcom/x/Host;", "draw").first { it.opcode == Opcode.INVOKE_STATIC }
+        assertEquals(listOf(0, 1, 2, 2, 3), SoundCfgMapper.registersOf(short), "\$changed is passed twice")
+        // Five words become six, and the call copies `\$default` after the new mask.
+        val wide = body(result.output, "Lcom/x/Host;", "wide")
+        val call = wide.indexOfFirst { it.opcode == Opcode.INVOKE_STATIC_RANGE }
+        assertPassesFalse(wide[call - 2], register = 4)
+        assertEquals(5, SoundCfgMapper.registersOf(wide[call - 1]).first())
+    }
+
+    @Test
+    fun touchedFromLimitsTheChurnToModifiedMethodsAndTheirCallees() {
+        val go = MethodId("Lorg/other/a;", "go", listOf("Ljava/lang/String;"), "V")
+        val baseline = patch(input, "base-patched.apk") { it == go }
+
+        val (hoisted, map) = churn(ChurnApk.Mode.HOIST, scopes = emptyList(), touchedFrom = baseline)
+        assertTrue(hoisted.valid, hoisted.toCompact())
+        assertEquals(setOf(go.toString(), TARGET), map.touched!!.methods.mapTo(HashSet(), MethodId::toString))
+        assertEquals(setOf("Lorg/other/a;", "Lcom/x/a;"), map.touched.classes)
+        assertEquals(listOf(1, 1, 1, 2), listOf("modified_classes", "modified_methods", "direct_callees", "hoisted_methods").map(hoisted.counts::get))
+        // `b` shares a class with the callee but is not called.
+        assertNotEquals(Opcode.MOVE_FROM16, body(hoisted.output, "Lcom/x/a;", "b").first().opcode)
+
+        val (renamed, names) = churn(ChurnApk.Mode.NAMES, scopes = emptyList(), touchedFrom = baseline)
+        assertTrue(renamed.valid, renamed.toCompact())
+        assertTrue(names.classes.keys.containsAll(listOf("Lorg/other/a;", "Lcom/x/a;")), "a class alone in its package is renamed too")
+        val churned = patch(Path.of(renamed.output), "churn-patched.apk") { it == names.toChurned(go) }
+        assertTrue(hookDiff(baseline, churned).passed)
+
+        // --scope narrows what was touched.
+        val (_, narrowed) = churn(ChurnApk.Mode.HOIST, touchedFrom = baseline)
+        assertEquals(listOf("Lcom/x/"), narrowed.scopes)
+        assertFalse(narrowed.scope.includes("Lorg/other/a;"))
+        assertTrue(narrowed.scope.includes("Lcom/x/a;"))
+        val copy = Files.copy(input, root.resolve("copy.apk"))
+        assertEquals("NOTHING_TOUCHED", assertFailsWith<DexAnalysisFailure> { churn(ChurnApk.Mode.HOIST, touchedFrom = copy) }.code)
+        assertFailsWith<IllegalArgumentException> { churn(ChurnApk.Mode.HOIST, output = "base-patched.apk", touchedFrom = baseline) }
     }
 
     @Test
@@ -302,16 +567,22 @@ class ChurnApkTest {
         assertEquals("INVALID_CHURN_MAP", assertFailsWith<DexAnalysisFailure> { hookDiff(input, input) }.code)
     }
 
-    private fun churn(vararg modes: ChurnApk.Mode, output: String = "churned.apk"): Pair<ChurnApk.Result, ChurnMap> {
+    private fun churn(
+        vararg modes: ChurnApk.Mode,
+        output: String = "churned.apk",
+        scopes: List<String> = listOf("com.x."),
+        touchedFrom: Path? = null,
+    ): Pair<ChurnApk.Result, ChurnMap> {
         val map = root.resolve("map.json")
         val result = ChurnApk(resolver).churn(
             ChurnApk.Request(
                 apk = input.toString(),
                 output = root.resolve(output).toString(),
                 modes = modes.toSet(),
-                scopes = listOf("com.x."),
+                scopes = scopes,
                 seed = 7,
                 map = map.toString(),
+                touchedFrom = touchedFrom?.toString(),
             ),
         )
         return result to ChurnMap.read(map)
@@ -350,6 +621,11 @@ class ChurnApkTest {
             else BuilderInstruction3rc(Opcode.INVOKE_STATIC_RANGE, argument, 1, HOOK_REFERENCE),
         )
         return EditedMethod(method, method.parameters, body)
+    }
+
+    private fun assertPassesFalse(instruction: Instruction, register: Int) {
+        assertEquals(0, (instruction as NarrowLiteralInstruction).narrowLiteral)
+        assertEquals(listOf(register), SoundCfgMapper.registersOf(instruction))
     }
 
     private fun assertValid(apk: String, vararg types: String) {
@@ -401,6 +677,203 @@ class ChurnApkTest {
         const val TARGET = "Lcom/x/a;->a(ILjava/lang/String;Ljava/lang/Object;)V"
         val HOOK = MethodId("Lapp/ext/Hook;", "on", listOf("Ljava/lang/Object;"), "V")
         val HOOK_REFERENCE = ImmutableMethodReference(HOOK.definingClass, HOOK.name, HOOK.parameters, HOOK.returnType)
+
+        const val LAMBDA = "Lcom/x/l;-><init>(Lkotlin/jvm/functions/Function3;J)V"
+
+        /** `l` is a Kotlin lambda, `m` is synthetic, and `n` is a lambda with two constructors. */
+        val LAMBDAS = mapOf(
+            "l" to """
+                .class public final Lcom/x/l;
+                .super Ljava/lang/Object;
+                .implements Lkotlin/jvm/functions/Function1;
+                .field public final a:Lkotlin/jvm/functions/Function3;
+                .field public final b:J
+                .method public constructor <init>(Lkotlin/jvm/functions/Function3;J)V
+                    .registers 4
+                    invoke-direct {p0}, Ljava/lang/Object;-><init>()V
+                    iput-object p1, p0, Lcom/x/l;->a:Lkotlin/jvm/functions/Function3;
+                    iput-wide p2, p0, Lcom/x/l;->b:J
+                    return-void
+                .end method
+            """,
+            "m" to """
+                .class public final synthetic Lcom/x/m;
+                .super Ljava/lang/Object;
+                .method public constructor <init>(JJ)V
+                    .registers 5
+                    invoke-direct {p0}, Ljava/lang/Object;-><init>()V
+                    return-void
+                .end method
+            """,
+            "n" to """
+                .class public final Lcom/x/n;
+                .super Ljava/lang/Object;
+                .implements Lkotlin/jvm/functions/Function0;
+                .method public constructor <init>()V
+                    .registers 1
+                    invoke-direct {p0}, Ljava/lang/Object;-><init>()V
+                    return-void
+                .end method
+                .method public constructor <init>(I)V
+                    .registers 2
+                    invoke-direct {p0}, Ljava/lang/Object;-><init>()V
+                    return-void
+                .end method
+            """,
+            "Maker" to """
+                .class public Lcom/x/Maker;
+                .super Ljava/lang/Object;
+                .method public static make(Lkotlin/jvm/functions/Function3;J)Ljava/lang/Object;
+                    .registers 4
+                    new-instance v0, Lcom/x/l;
+                    invoke-direct {v0, p0, p1, p2}, Lcom/x/l;-><init>(Lkotlin/jvm/functions/Function3;J)V
+                    return-object v0
+                .end method
+                .method public static grow(JJ)Ljava/lang/Object;
+                    .registers 5
+                    new-instance v0, Lcom/x/m;
+                    invoke-direct {v0, p0, p1, p2, p3}, Lcom/x/m;-><init>(JJ)V
+                    return-object v0
+                .end method
+                .method public static high()Ljava/lang/Object;
+                    .registers 20
+                    const/4 v1, 0x0
+                    const-wide/16 v2, 0x0
+                    new-instance v0, Lcom/x/l;
+                    invoke-direct {v0, v1, v2, v3}, Lcom/x/l;-><init>(Lkotlin/jvm/functions/Function3;J)V
+                    return-object v0
+                .end method
+            """,
+        )
+
+        /** R8 class merging leaves synthetic classes whose constructor only takes a switch id. */
+        val DISPATCHERS = mapOf(
+            "p" to """
+                .class public final synthetic Lcom/x/p;
+                .super Ljava/lang/Object;
+                .method public constructor <init>(I)V
+                    .registers 2
+                    invoke-direct {p0}, Ljava/lang/Object;-><init>()V
+                    return-void
+                .end method
+            """,
+            "q" to """
+                .class public final synthetic Lcom/x/q;
+                .super Ljava/lang/Object;
+                .method public constructor <init>(B)V
+                    .registers 2
+                    invoke-direct {p0}, Ljava/lang/Object;-><init>()V
+                    return-void
+                .end method
+            """,
+            "r" to """
+                .class public final synthetic Lcom/x/r;
+                .super Ljava/lang/Object;
+                .method public constructor <init>(II)V
+                    .registers 3
+                    invoke-direct {p0}, Ljava/lang/Object;-><init>()V
+                    return-void
+                .end method
+            """,
+        )
+
+        val COMPOSE = mapOf(
+            "Composer" to """
+                .class public interface abstract Landroidx/compose/runtime/Composer;
+                .super Ljava/lang/Object;
+            """,
+            "e" to """
+                .class public Lcom/x/e;
+                .super Ljava/lang/Object;
+                .method public static a(Ljava/lang/String;Landroidx/compose/runtime/Composer;II)I
+                    .registers 4
+                    return p3
+                .end method
+                .method public static b(Ljava/lang/String;Landroidx/compose/runtime/Composer;I)V
+                    .registers 3
+                    return-void
+                .end method
+                .method public static c(Ljava/lang/String;Ljava/lang/Object;Landroidx/compose/runtime/Composer;II)I
+                    .registers 5
+                    return p4
+                .end method
+            """,
+            "Host" to """
+                .class public Lcom/x/Host;
+                .super Ljava/lang/Object;
+                .method public static draw(Ljava/lang/String;Landroidx/compose/runtime/Composer;II)V
+                    .registers 4
+                    invoke-static {p0, p1, p2, p3}, Lcom/x/e;->a(Ljava/lang/String;Landroidx/compose/runtime/Composer;II)I
+                    return-void
+                .end method
+                .method public static wide(Ljava/lang/String;Ljava/lang/Object;Landroidx/compose/runtime/Composer;II)V
+                    .registers 5
+                    invoke-static {p0, p1, p2, p3, p4}, Lcom/x/e;->c(Ljava/lang/String;Ljava/lang/Object;Landroidx/compose/runtime/Composer;II)I
+                    return-void
+                .end method
+            """,
+        )
+
+        val ORIGINS = mapOf(
+            "o" to """
+                .class public Lcom/x/o;
+                .super Ljava/lang/Object;
+                .method public static f(ILjava/lang/String;Ljava/lang/Object;)Ljava/lang/String;
+                    .registers 3
+                    return-object p1
+                .end method
+                .method public static run(Lcom/x/b;)Ljava/lang/String;
+                    .registers 5
+                    iget-object v0, p0, Lcom/x/b;->a:Ljava/lang/String;
+                    const-string v1, "label"
+                    const/4 v2, 0x3
+                    invoke-static {v2, v0, p0}, Lcom/x/o;->f(ILjava/lang/String;Ljava/lang/Object;)Ljava/lang/String;
+                    move-result-object v3
+                    return-object v3
+                .end method
+            """,
+        )
+
+        /** The payload needs an alignment `nop` until `const/4 p0` grows by one code unit. */
+        val SWITCH = mapOf(
+            "w" to """
+                .class public Lcom/x/w;
+                .super Ljava/lang/Object;
+                .method public static g(I)V
+                    .registers 16
+                    packed-switch p0, :table
+                    const/4 p0, 0x0
+                    :zero
+                    return-void
+                    nop
+                    :table
+                    .packed-switch 0x0
+                        :zero
+                    .end packed-switch
+                .end method
+            """,
+        )
+
+        val SKIPS = mapOf(
+            "s" to """
+                .class public Lcom/x/s;
+                .super Ljava/lang/Object;
+                .method public static k()V
+                    .registers 0
+                    return-void
+                .end method
+                .method public static k(Z)V
+                    .registers 1
+                    return-void
+                .end method
+                .method public static f(Ljava/lang/String;)I
+                    .registers 16
+                    invoke-virtual {p0}, Ljava/lang/String;->length()I
+                    move-result v0
+                    return v0
+                .end method
+            """,
+        )
 
         val FIXTURE = mapOf(
             "a" to """

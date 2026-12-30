@@ -470,6 +470,7 @@ class DexscopeClientTest {
             listOf(
                 apk.toString(), "-o", output.toString(), "--mode", "names,swap", "--mode", "hoist",
                 "--scope", "Lcom/x/", "--seed", "-7", "--map", map.toString(),
+                "--touched-from", output.toString(),
             ),
         )
         assertEquals("churn", churn["cmd"])
@@ -479,6 +480,7 @@ class DexscopeClientTest {
         assertEquals(listOf("names", "swap", "hoist"), churnArgs["modes"])
         assertEquals(listOf("Lcom/x/"), churnArgs["scopes"])
         assertEquals(-7L, churnArgs["seed"])
+        assertEquals(output.toString(), churnArgs["touched_from"])
 
         val diff = buildRequest("hook-diff", listOf(apk.toString(), output.toString(), "--map", map.toString()))
         assertEquals("hook_diff", diff["cmd"])

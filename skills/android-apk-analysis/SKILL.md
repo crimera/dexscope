@@ -202,14 +202,30 @@ Verification commands exit with status code `1` when verification fails (`INVALI
 
 #### R8 churn testing
 ```bash
-# Mutate an APK the way an R8 upgrade might, then patch the original and the copy
+# Patch the original first, then churn only the methods the patches modified and their direct callees
+dexscope churn /data/app.apk -o /tmp/churned.apk --mode strict --touched-from /tmp/app-patched.apk --map /tmp/map.json
+
+# Or choose the scope by hand
 dexscope churn /data/app.apk -o /tmp/churned.apk --mode names --scope Lcom/example/ --map /tmp/map.json
 
-# Compare the hooks each patched APK received; exits 1 on lost hooks or cleared-register reads
+# Patch the copy, then compare hooks; exits 1 on missing calls, cleared-register reads, or changed arguments
 dexscope hook-diff /tmp/app-patched.apk /tmp/churned-patched.apk --map /tmp/map.json
 ```
 
-Modes: `names`, `members`, `repack`, `append-i`, `swap`, `hoist`, `decoy`, `nop`; combine with commas.
+Modes: `names`, `members`, `repack`, `append-i`, `prepend-param`, `swap`, `hoist`, `decoy`, `nop`; combine with commas.
+Presets: `strict` = `names,append-i,hoist,decoy`; `stress` = `strict,swap,prepend-param`.
+`--scope` narrows `--touched-from` when both are given.
+`append-i` puts the `I` before the last mask of a composable that has `$changed` and `$default`.
+`prepend-param` adds a leading `Z` to static helpers and lambda constructors, which breaks matchers that
+compare exact parameter lists or read a parameter by index. It skips `<init>(I)` and `<init>(B)`, which are
+R8 merged-class dispatchers rather than lambda captures.
+
+Reading `hook-diff` output:
+- `MISSING`: calls lost, grouped by extension class. "lost all" often means the patch failed loudly; a partial
+  loss points to a silent drop.
+- `ARGUMENT`: the hook is there but gets a value from another parameter, field, constant, or call.
+- `CLOBBERED`: patch code reads an argument register after `hoist` cleared it.
+
 Patches that failed loudly also lose their hooks. To see only silent failures, leave them out of the
 baseline too, or pass `--exclude-hook PREFIX`. See `docs/cli/CHURN.md`.
 
