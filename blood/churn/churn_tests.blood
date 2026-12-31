@@ -332,10 +332,14 @@ priv fn hook_after(source: App, method: MethodKey, writer_op: u8) -> App fails {
 priv fn hook_diff_app(
     baseline: App, churned: App, map: ChurnMap, excluded: [str],
 ) -> DiffResult fails { Failure, dex.Bad } {
-    hook_diff(baseline, churned, map, DiffRequest {
+    let diff = HookDiff.new(DiffRequest {
         baseline_apk: "baseline.dex".clone(), churned_apk: "churned.dex".clone(),
         hook_prefix: "Lapp/ext/".clone(), excluded: excluded.to_vec(), limit: 100,
-    })?
+    }, churned.symbols.clone())
+    for u in baseline.units { diff.add_baseline(u.raw)? }
+    diff.use_map(map)
+    for u in churned.units { diff.add_churned(u.raw)? }
+    HookDiff.finish(move diff)?
 }
 
 priv fn hook_diff_code(

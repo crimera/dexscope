@@ -11,6 +11,13 @@ priv fn section(d: [u8], mut at: u64) -> Section fails { Bad } {
 
 /// Parses a DEX file of version 035 to 040.
 pub fn read(d: [u8]) -> Dex fails { Bad } {
+    let dex = read_pools(d)?
+    for i in 0..class_count(d)? { dex.classes.push(read_class(d, i)?) }
+    dex
+}
+
+/// Parses everything except the classes, for callers that take those one at a time.
+pub fn read_pools(d: [u8]) -> Dex fails { Bad } {
     let nowhere = Remap.identity()
     need(d, 0, 0x70)?
     if d[0] != 'd' || d[1] != 'e' || d[2] != 'x' || d[3] != '\n' || d[7] != 0 {
@@ -31,7 +38,6 @@ pub fn read(d: [u8]) -> Dex fails { Bad } {
     let proto_ids = section(d, mut at)?
     let field_ids = section(d, mut at)?
     let method_ids = section(d, mut at)?
-    let class_defs = section(d, mut at)?
 
     let dex = Dex {
         version, strings: [], types: [], protos: [], fields: [], methods: [],
@@ -93,10 +99,19 @@ pub fn read(d: [u8]) -> Dex fails { Bad } {
             fail Bad { at: p, what: "hidden API data is not supported" }
         }
     }
-
-    at = class_defs.off
-    for _ in 0..class_defs.size { dex.classes.push(class_def(d, mut at)?) }
     dex
+}
+
+pub fn class_count(d: [u8]) -> u32 fails { Bad } {
+    let at: u64 = 0x60
+    get_u32(d, mut at)?
+}
+
+/// Parses class `i` of a file that `read_pools` accepts.
+pub fn read_class(d: [u8], i: u32) -> Class fails { Bad } {
+    let at: u64 = 0x64
+    at = get_u32(d, mut at)?.to_u64() + i.to_u64() * 32
+    class_def(d, mut at)?
 }
 
 priv fn type_list(d: [u8], off: u64) -> Vec<u32> fails { Bad } {

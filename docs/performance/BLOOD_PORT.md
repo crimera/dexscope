@@ -3,34 +3,38 @@
 Measured 2026-12-31 with Blood 0.0.28 on an Apple silicon Mac with 10 cores and 16 GB of memory. "Kotlin" is the
 JVM implementation, run without a daemon and with `-Xmx4g`.
 
-## Open: `hook-diff` memory use
+## `hook-diff`
 
-`hook-diff` on the patched YouTube 20.51.39 APK against its churned copy:
+`hook-diff` against a copy churned with `--mode stress`, release build, before and after the change below:
 
-| | Blood | Kotlin |
-|---|---|---|
-| Peak memory | **1.57 GB** | 0.58 GB |
-| Whole command | 1.16 s | 1.48 s |
-| Comparison only, without JVM startup | 1.14 s | 0.97 s |
+| Baseline | Peak before | Peak after | Time before | Time after |
+|---|---|---|---|---|
+| YouTube 20.51.39, patched | 1.55 GB | **0.54 GB** | 2.04 s | 1.58 s |
+| YouTube Music 8.51.51, patched | 0.95 GB | 0.24 GB | 1.45 s | 1.17 s |
+| X 12.45.1, patched | 3.04 GB | 0.71 GB | 5.3 s | 3.9 s |
+| Instagram 448, not patched | 3.24 GB | 0.78 GB | 9.4 s | 8.3 s |
 
-Blood uses about 1 GB more, and Kotlin's comparison itself is slightly faster. Not addressed yet.
+The YouTube copy is a full APK. The other copies hold only the DEX files, so a full copy would add to their peak.
+Instagram used `Landroid/content/` as its hook prefix. The times come from a slower session than the 1.16 s measured
+earlier for the YouTube comparison, so compare them only with each other.
 
-Why, from reading the code rather than from a profile:
+Kotlin was first measured at 0.58 GB on YouTube, which was the goal. Repeated in this session with `-Xmx4g`, it peaked
+at 0.98 to 1.01 GB and took 2.1 s, JVM startup included.
 
-- `Unit.read` (`blood/churn/core.blood`) parses each DEX completely into the editable model of `blood/dex/model.blood`.
-  Every string, annotation, debug item, and method body is its own allocation. `hook-diff` only reads, and dexlib2
-  decodes from the original bytes on demand.
-- Both APKs are fully in memory at once, plus the raw bytes of every DEX and a copy of the symbol table for the second APK.
-- Everything runs on one core. Kotlin scans DEX files in parallel.
+What used the memory, from `blood profile --alloc` and `--heap-live` on the YouTube pair:
 
-Ideas, most promising first:
+- Every class of both APKs was held at once in the editable model, though only one is looked at at a time. The live heap
+  peaked at 934 MiB. The largest parts were methods (252 MiB allocated), debug items (75), code units (67), and fields (67).
+- Each APK was in memory twice while it was opened: the file, and the copy of every entry that `zip` makes.
+- The macOS allocator kept the first APK's file buffer after it was freed, and the second APK was too large to reuse it.
+  Live heap was down to 438 MiB while the process still peaked at 720 MB.
 
-1. Scan from a read-only view over the DEX bytes, and keep the editable model for `churn`.
-2. Do not keep `raw` for APKs that are only read, and load methods without debug info and annotations.
-3. Scan the baseline, keep only its calls, and free it before loading the churned APK.
-4. Scan DEX files in parallel with `std.tasks`, after the memory work, since it multiplies peak use.
+`HookDiff` (`blood/churn/hookdiff.blood`) now scans each DEX file as it is added. It decodes one class at a time with the
+reader `churn` uses and keeps only the hook calls and the symbol table. One file buffer serves both APKs. It does not use
+`blood/view`, which would skip debug items and annotations and so accept damaged files that are an error today.
 
-Profile first (`blood profile --alloc`, `--heap-live`); the causes above are not measured.
+Most of what is left is the opened APK, held twice. `zip` always copies the entries, and mapping the file instead would
+crash the command if the file shrank while being read. DEX files are still scanned on one core.
 
 ## `churn`
 

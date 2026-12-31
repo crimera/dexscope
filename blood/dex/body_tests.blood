@@ -178,3 +178,9 @@ test "a debug line that no longer fits one byte gets its own address step" {
     let out = move_debug([1, 0, 0x0e, 0xfe, 0], [0, 16], [0, 18])?
     assert std.bytes.eq(out, [1, 0, 0x0e, 1, 18, 0x0e, 0])
 }
+
+test "an invoke that claims more than five registers is cut to five" {
+    let r = registers([0xf56e, 0, 0x4321], 0)
+    assert r.len() == 5
+    assert r.at(4) == 5
+}

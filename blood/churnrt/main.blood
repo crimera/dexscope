@@ -38,13 +38,15 @@ fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { churn.Fail
         std.sys.Stdio.write_out("classes=${result.mutated_classes} methods=${result.mutated_methods} ${std.text.join(counts, " ")} unresolved=${result.unresolved} invalid=${result.invalid_registers}\n")?
         return 0
     }
-    let before = load(open(std.sys.Fs.read(args[1])?)?, churn.App.new())?
-    let after = load(open(std.sys.Fs.read(args[2])?)?, churn.App.sharing(before.symbols))?
-    let map = churn.decode_map(std.sys.Fs.read_text(args[3])?, args[3], mut after.symbols)?
     let limit = std.num.parse_u64(args[6]) catch { _ => 100 }
-    let result = churn.hook_diff(before, after, map, churn.DiffRequest {
+    let diff = churn.HookDiff.new(churn.DiffRequest {
         baseline_apk: args[1].clone(), churned_apk: args[2].clone(), hook_prefix: args[4].clone(), excluded: list(opt(args, 5)), limit,
-    })?
+    }, churn.Symbols.new())
+    scan(args[1], false, mut diff)?
+    let map = churn.decode_map(std.sys.Fs.read_text(args[3])?, args[3], mut diff.symbols)?
+    diff.use_map(map)
+    scan(args[2], true, mut diff)?
+    let result = churn.HookDiff.finish(move diff)?
     std.sys.Stdio.write_out("${result.json}}\n${result.text}")?
     if result.passed { 0 } else { 1 }
 }
@@ -68,6 +70,18 @@ fn load(archive: zip.Archive, move app: churn.App) -> churn.App fails { dex.Bad,
         number = number + 1
     }
     app
+}
+
+fn scan(path: str, churned: bool, mut diff: churn.HookDiff) -> () needs { std.sys.Fs } fails { dex.Bad, Archive, std.sys.IoError } {
+    let archive = open(std.sys.Fs.read(path)?)?
+    let number: u64 = 1
+    while true {
+        let name = if number == 1 { "classes.dex" } else { "classes$number.dex" }
+        if archive.find(name).is_none() { break }
+        let raw = archive.bytes(name, options()) catch { e => fail Archive { what: "$e" } }
+        if churned { diff.add_churned(raw)? } else { diff.add_baseline(raw)? }
+        number = number + 1
+    }
 }
 
 fn save(archive: zip.Archive, units: [churn.Unit], path: str) -> () needs { std.sys.Fs } fails { std.sys.IoError, Archive } {

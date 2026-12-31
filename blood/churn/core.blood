@@ -184,36 +184,39 @@ pub fn Unit.empty(name: str, version: u32) -> Unit {
 }
 
 pub fn Unit.read(name: str, move raw: Vec<u8>, mut s: Symbols) -> Unit fails { dex.Bad } {
-    let u = Unit.empty(name, 35)
-    u.dex = dex.read(raw)?
-    dex.check_pools(u.dex)?
+    let u = Unit.from_dex(name, dex.read(raw)?, mut s)?
     u.raw = move raw
-    u.changed = false
     for i in 0..u.dex.strings.len() { u.string_ids.insert(u.dex.strings[i].clone(), i.to_u32()) }
+    for i in 0..u.types.len() { u.type_ids.insert(u.types[i], i.to_u32()) }
+    for i in 0..u.protos.len() { u.proto_ids.insert(u.protos[i], i.to_u32()) }
+    for i in 0..u.fields.len() { u.field_ids.insert(u.fields[i], i.to_u32()) }
+    for i in 0..u.methods.len() { u.method_ids.insert(u.methods[i], i.to_u32()) }
+    u
+}
+
+/// A unit for reading only: it has no `raw` and cannot find or add pool entries.
+pub fn Unit.from_dex(name: str, move parsed: dex.Dex, mut s: Symbols) -> Unit fails { dex.Bad } {
+    let u = Unit.empty(name, 35)
+    u.dex = move parsed
+    dex.check_pools(u.dex)?
+    u.changed = false
     for i in 0..u.dex.types.len() {
         let id = s.of(u.dex.strings[u.dex.types[i].to_u64()])
         if s.bytes(id).len() == 0 { fail dex.Bad { at: i, what: "empty type descriptor" } }
         u.types.push(id)
-        u.type_ids.insert(id, i.to_u32())
     }
     for i in 0..u.dex.protos.len() {
         let params: Vec<u32> = []
         for p in u.dex.protos[i].params { params.push(u.types[p.to_u64()]) }
-        let id = s.proto(u.types[u.dex.protos[i].ret.to_u64()], params)
-        u.protos.push(id)
-        u.proto_ids.insert(id, i.to_u32())
+        u.protos.push(s.proto(u.types[u.dex.protos[i].ret.to_u64()], params))
     }
     for i in 0..u.dex.fields.len() {
         let f = u.dex.fields[i]
-        let key = FieldKey { class: u.types[f.class.to_u64()], name: s.of(u.dex.strings[f.name.to_u64()]), ty: u.types[f.ty.to_u64()] }
-        u.fields.push(key)
-        u.field_ids.insert(key, i.to_u32())
+        u.fields.push(FieldKey { class: u.types[f.class.to_u64()], name: s.of(u.dex.strings[f.name.to_u64()]), ty: u.types[f.ty.to_u64()] })
     }
     for i in 0..u.dex.methods.len() {
         let m = u.dex.methods[i]
-        let key = MethodKey { class: u.types[m.class.to_u64()], name: s.of(u.dex.strings[m.name.to_u64()]), proto: u.protos[m.proto.to_u64()] }
-        u.methods.push(key)
-        u.method_ids.insert(key, i.to_u32())
+        u.methods.push(MethodKey { class: u.types[m.class.to_u64()], name: s.of(u.dex.strings[m.name.to_u64()]), proto: u.protos[m.proto.to_u64()] })
     }
     u
 }
@@ -422,6 +425,7 @@ pub fn Unit.invoked(u: Unit, insns: [u16], at: u64) -> Option<MethodKey> {
     if dex.is_payload(insns[at]) { return .None }
     let kind = dex.ref_of((insns[at] & 0xff).to_u8())
     if kind != .Method && kind != .MethodAndProto { return .None }
+    if insns[at + 1].to_u64() >= u.methods.len() { return .None }
     .Some(u.methods[insns[at + 1].to_u64()])
 }
 
@@ -445,7 +449,7 @@ pub fn Unit.wide_starts(u: Unit, s: Symbols, insns: [u16], at: u64) -> Vec<u32> 
     if op >= 0xa3 && op <= 0xa5 { out.push(r.at(1)) }
     if (op >= 0xbb && op <= 0xc2) || (op >= 0xcb && op <= 0xcf) { out.push(r.at(0)); out.push(r.at(1)) }
     if op >= 0xc3 && op <= 0xc5 { out.push(r.at(0)) }
-    if op == 0x24 || op == 0x25 {
+    if (op == 0x24 || op == 0x25) && insns[at + 1].to_u64() < u.types.len() {
         let ty = s.bytes(u.types[insns[at + 1].to_u64()])
         if std.bytes.eq(ty, b"[J") || std.bytes.eq(ty, b"[D") {
             let i: u64 = 0
@@ -457,7 +461,7 @@ pub fn Unit.wide_starts(u: Unit, s: Symbols, insns: [u16], at: u64) -> Vec<u32> 
     }
     let proto: Option<u32> = .None
     let word: u64 = 0
-    if op == 0xfa || op == 0xfb {
+    if (op == 0xfa || op == 0xfb) && insns[at + 3].to_u64() < u.protos.len() {
         proto = .Some(u.protos[insns[at + 3].to_u64()])
         word = 1
     } else if u.invoked(insns, at) is .Some(m) {

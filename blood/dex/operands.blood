@@ -87,7 +87,8 @@ pub fn registers(insns: [u16], at: u64) -> Registers {
         .F3rc | .F4rcc => Registers { count: aa, start: insns[at + 2].to_u32(), listed: [0, 0, 0, 0, 0] }
         .F35c | .F45cc => {
             let r = insns[at + 2].to_u32()
-            Registers { count: b, start: NO_INDEX, listed: [r & 0xf, (r >> 4) & 0xf, (r >> 8) & 0xf, r >> 12, a] }
+            // Valid code names at most five.
+            Registers { count: std.num.min(b, 5), start: NO_INDEX, listed: [r & 0xf, (r >> 4) & 0xf, (r >> 8) & 0xf, r >> 12, a] }
         }
     }
 }

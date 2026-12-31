@@ -217,13 +217,11 @@ priv fn ValueOrigins.describe(mut vo: ValueOrigins, l: MapLookup, mut s: Symbols
         }
     } else if string_reference(vo.unit, vo.insns.view_of(), at) is .Some(raw) {
         text.push_bytes(quote(raw).view_of())
-    } else if op == 0x1c {
-        let ty = vo.unit.types[vo.insns[at + 1].to_u64()]
+    } else if op == 0x1c && type_reference(vo.unit, vo.insns.view_of(), at) is .Some(ty) {
         let orig = l.original_type(mut s, ty)
         text.push_bytes(b"class ")
         text.push_bytes(s.bytes(orig))
-    } else if op == 0x22 {
-        let ty = vo.unit.types[vo.insns[at + 1].to_u64()]
+    } else if op == 0x22 && type_reference(vo.unit, vo.insns.view_of(), at) is .Some(ty) {
         let orig = l.original_type(mut s, ty)
         text.push_bytes(b"new ")
         text.push_bytes(s.bytes(orig))
@@ -396,7 +394,7 @@ pub fn field_bytes(s: Symbols, f: FieldKey) -> Vec<u8> {
     out
 }
 
-// References an instruction makes, reduced to the symbol pools.
+// References an instruction makes, reduced to the symbol pools. None too when a damaged file lacks the entry.
 
 pub fn method_reference_key(u: Unit, insns: [u16], at: u64) -> Option<MethodKey> {
     if dex.is_payload(insns[at]) { return .None }
@@ -404,7 +402,7 @@ pub fn method_reference_key(u: Unit, insns: [u16], at: u64) -> Option<MethodKey>
     let method = (op >= 0x6e && op <= 0x72) || (op >= 0x74 && op <= 0x78) || op == 0xfa || op == 0xfb
         || (op == dex.THROW_VERIFICATION_ERROR && (insns[at] >> 14) == 2)
     if !method { return .None }
-    if at + 1 >= insns.len() { return .None }
+    if at + 1 >= insns.len() || insns[at + 1].to_u64() >= u.methods.len() { return .None }
     .Some(u.methods[insns[at + 1].to_u64()])
 }
 
@@ -414,7 +412,7 @@ pub fn field_reference_key(u: Unit, insns: [u16], at: u64) -> Option<FieldKey> {
     let field = (op >= 0x52 && op <= 0x6d)
         || (op == dex.THROW_VERIFICATION_ERROR && (insns[at] >> 14) == 1)
     if !field { return .None }
-    if at + 1 >= insns.len() { return .None }
+    if at + 1 >= insns.len() || insns[at + 1].to_u64() >= u.fields.len() { return .None }
     .Some(u.fields[insns[at + 1].to_u64()])
 }
 
@@ -423,6 +421,7 @@ pub fn string_reference(u: Unit, insns: [u16], at: u64) -> Option<[u8]> {
     let op = (insns[at] & 0xff).to_u8()
     if op != 0x1a && op != 0x1b { return .None }
     let .Some(idx) = dex.index_of(insns, at) else { return .None }
+    if idx.to_u64() >= u.dex.strings.len() { return .None }
     .Some(u.dex.strings[idx.to_u64()])
 }
 
@@ -432,7 +431,7 @@ pub fn type_reference(u: Unit, insns: [u16], at: u64) -> Option<u32> {
     let is_type = op == 0x1c || op == 0x1f || op == 0x20 || (op >= 0x22 && op <= 0x25)
         || (op == dex.THROW_VERIFICATION_ERROR && (insns[at] >> 14) == 0)
     if !is_type { return .None }
-    if at + 1 >= insns.len() { return .None }
+    if at + 1 >= insns.len() || insns[at + 1].to_u64() >= u.types.len() { return .None }
     .Some(u.types[insns[at + 1].to_u64()])
 }
 

@@ -133,6 +133,30 @@ priv fn load_apk(archive: zip.Archive, path: str, move app: churn.App) -> churn.
     app
 }
 
+priv fn file_size(path: str) -> u64 needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { _ => return 0 }
+    st.len
+}
+
+/// Adds the DEX files `load_apk` would load to a hook comparison, holding one at a time.
+/// `buffer` holds the APK while it is opened.
+priv fn scan_apk(path: str, churned: bool, mut buffer: std.bytes.Bytes, mut diff: churn.HookDiff) -> () needs { std.sys.Fs } fails { churn.Failure, dex.Bad } {
+    buffer.clear()
+    std.sys.Fs.read_into(path, mut buffer) catch {
+        std.sys.IoError { kind, .. } => fail refuse("APK_PARSE_FAILED", "Could not read '$path' as an APK: ${kind.message()}")
+    }
+    let archive = zip.Archive.from_bytes_with(buffer.view_of(), apk_options_zip()) catch { e => fail refuse("APK_PARSE_FAILED", "Could not read '$path' as an APK: $e") }
+    let number: u64 = 1
+    while true {
+        let name = if number == 1 { "classes.dex" } else { "classes$number.dex" }
+        if archive.find(name).is_none() { break }
+        let raw = archive.bytes(name, apk_options_zip()) catch { e => fail refuse("APK_PARSE_FAILED", "Could not read '$path' as an APK: $e") }
+        if churned { diff.add_churned(raw)? } else { diff.add_baseline(raw)? }
+        number = number + 1
+    }
+    if number == 1 { fail refuse("NO_DEX_FOUND", "'$path' has no top-level classes.dex.") }
+}
+
 /// `classes.dex`, or `classesN.dex` for N of at least 2 without leading zeros.
 priv fn is_dex_entry(name: str) -> bool {
     if !name.starts_with("classes") || !name.ends_with(".dex") { return false }
@@ -238,12 +262,21 @@ priv fn diff_hooks(args: std.json.Value) -> Done needs { std.sys.Fs } fails { ch
         std.sys.IoError { kind, .. } => fail refuse("INVALID_CHURN_MAP", "Cannot use churn map '$map_path': ${kind.message()}.")
         std.Malformed { .. } => fail refuse("INVALID_CHURN_MAP", "Cannot use churn map '$map_path': it is not valid JSON.")
     }
-    let before = load_apk(open_apk(baseline)?, baseline, churn.App.new())?
-    let after = load_apk(open_apk(churned)?, churned, churn.App.sharing(before.symbols))?
-    let map = churn.decode_map(map_text, map_path, mut after.symbols)?
-    let result = churn.hook_diff(before, after, map, churn.DiffRequest {
-        baseline_apk: baseline, churned_apk: churned, hook_prefix: string_arg(args, "hook_prefix") ?? DEFAULT_HOOK_PREFIX.clone(),
-        excluded: list_arg(args, "exclude_hooks")?, limit: int_arg(args, "limit", 100).to_u64(),
-    })?
+    // Problems with the APKs are reported before those with the map, and that before the filters.
+    let listed = try list_arg(args, "exclude_hooks")
+    let excluded: Vec<str> = if listed is .Ok(xs) { xs.clone() } else { [] }
+    let diff = churn.HookDiff.new(churn.DiffRequest {
+        baseline_apk: baseline.clone(), churned_apk: churned.clone(), hook_prefix: string_arg(args, "hook_prefix") ?? DEFAULT_HOOK_PREFIX.clone(),
+        excluded, limit: int_arg(args, "limit", 100).to_u64(),
+    }, churn.Symbols.new())
+    // One buffer for both APKs: the allocator would keep the first one's memory instead of reusing it.
+    let buffer = std.bytes.Bytes.with_capacity(std.num.max(file_size(baseline), file_size(churned)) + 1)
+    scan_apk(baseline, false, mut buffer, mut diff)?
+    let map = try churn.decode_map(map_text, map_path, mut diff.symbols)
+    if map is .Ok(m) { diff.use_map(m) }
+    scan_apk(churned, true, mut buffer, mut diff)?
+    let _ = (move map)?
+    let _ = (move listed)?
+    let result = churn.HookDiff.finish(move diff)?
     Done { json: result.json.clone(), text: result.text.clone() }
 }

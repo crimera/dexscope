@@ -17,7 +17,8 @@ priv struct Call { priv caller: MethodKey, priv hook: MethodKey }
 
 priv struct HookCall { priv position: u64, priv arguments: Vec<Origin> }
 
-priv struct Scan { priv calls: Map<Call, Vec<HookCall>>, priv clobbered: Vec<ClobberedRead> }
+/// What one APK's hooks look like. `seen` has the types defined so far: only the first definition loads.
+priv struct Scan { priv calls: Map<Call, Vec<HookCall>>, priv clobbered: Vec<ClobberedRead>, priv seen: Set<u32> }
 
 @derive(Copy, Eq)
 priv struct Site {
@@ -62,33 +63,70 @@ priv struct Prologue {
     priv clears: Vec<u64>,
 }
 
-/// `baseline` and `churned` share symbols, and `churned.symbols` has every symbol of the map.
-pub fn hook_diff(baseline: App, churned: App, map: ChurnMap, request: DiffRequest) -> DiffResult fails { Failure, dex.Bad } {
-    if request.limit == 0 { fail invalid("limit must be positive.") }
-    let prefix = normalize_scope(request.hook_prefix)?
-    let prefix_bytes = mutf8(prefix)
-    let excluded: Vec<Vec<u8>> = []
-    for e in request.excluded { excluded.push(mutf8(normalize_scope(e)?)) }
+/// A comparison in progress. Add the baseline's DEX files, then `use_map`, then the churned ones, each
+/// in class-lookup order. Files are scanned as they are added and nothing of them is kept, so memory
+/// use does not grow with the APKs.
+///
+/// Adding fails only for a file that cannot be read. `finish` reports everything else.
+pub struct HookDiff {
+    priv request: DiffRequest,
+    /// The table to decode the map with.
+    pub symbols: Symbols,
+    priv prefix: Vec<u8>,
+    priv excluded: Vec<Vec<u8>>,
+    priv modes: Vec<str>,
+    priv hoisted: Option<Scope>,
+    priv lookup: MapLookup,
+    priv before: Scan,
+    priv after: Scan,
+    priv invalid: Option<Failure>,
+    priv bad: Option<dex.Bad>,
+}
 
-    let mut_symbols = churned.symbols.clone()
-    let lookup = map.lookup(mut mut_symbols)
-
-    let mut_hoisted: Option<Scope> = .None
-    if has_mode(map.modes, "hoist") {
-        let prefixes: Vec<Vec<u8>> = []
-        for sc in map.scopes { prefixes.push(mutf8(sc)) }
-        let touched = map.touched.clone()
-        mut_hoisted = .Some(Scope { prefixes, touched })
+pub fn HookDiff.new(move request: DiffRequest, move symbols: Symbols) -> HookDiff {
+    let lookup = ChurnMap.empty().lookup(mut symbols)
+    let d = HookDiff {
+        request, symbols, prefix: [], excluded: [], modes: [], hoisted: .None, lookup,
+        before: new_scan(), after: new_scan(), invalid: .None, bad: .None,
     }
+    d.read_request() catch { Failure { code, message } => { d.invalid = .Some(Failure { code: code.clone(), message: message.clone() }) } }
+    d
+}
 
-    let empty_map = ChurnMap.empty()
-    let empty_lookup = empty_map.lookup(mut mut_symbols)
-    let before = scan(baseline, prefix_bytes.view_of(), excluded.view_of(), .None, empty_lookup, mut mut_symbols)?
-    let after = scan(churned, prefix_bytes.view_of(), excluded.view_of(), mut_hoisted, lookup, mut mut_symbols)?
+priv fn HookDiff.read_request(mut d: HookDiff) -> () fails { Failure } {
+    if d.request.limit == 0 { fail invalid("limit must be positive.") }
+    d.prefix = mutf8(normalize_scope(d.request.hook_prefix)?)
+    for e in d.request.excluded { d.excluded.push(mutf8(normalize_scope(e)?)) }
+}
+
+pub fn HookDiff.use_map(mut d: HookDiff, map: ChurnMap) {
+    d.lookup = map.lookup(mut d.symbols)
+    d.modes = map.modes.clone()
+    if has_mode(map.modes, "hoist") {
+        d.hoisted = .Some(Scope { prefixes: [mutf8(sc) for sc in map.scopes], touched: map.touched.clone() })
+    }
+}
+
+pub fn HookDiff.add_baseline(mut d: HookDiff, raw: [u8]) -> () fails { dex.Bad } {
+    let stop = d.invalid.is_some() || d.bad.is_some()
+    let bad = scan(raw, stop, d.prefix, d.excluded, .None, d.lookup, mut d.symbols, mut d.before)?
+    if d.bad.is_none() { d.bad = move bad }
+}
+
+pub fn HookDiff.add_churned(mut d: HookDiff, raw: [u8]) -> () fails { dex.Bad } {
+    let stop = d.invalid.is_some() || d.bad.is_some()
+    let bad = scan(raw, stop, d.prefix, d.excluded, d.hoisted, d.lookup, mut d.symbols, mut d.after)?
+    if d.bad.is_none() { d.bad = move bad }
+}
+
+pub fn HookDiff.finish(move d: HookDiff) -> DiffResult fails { Failure, dex.Bad } {
+    let HookDiff { request, symbols: mut_symbols, prefix: prefix_bytes, modes, lookup, before, after, invalid, bad, .. } = move d
+    if move invalid is .Some(f) { fail move f }
+    if move bad is .Some(b) { fail move b }
     if before.calls.len() == 0 {
         fail Failure {
             code: "NO_HOOKS_FOUND",
-            message: "'${request.baseline_apk}' has no calls into '$prefix' left to compare.",
+            message: "'${request.baseline_apk}' has no calls into '${display(prefix_bytes)}' left to compare.",
         }
     }
 
@@ -189,7 +227,7 @@ pub fn hook_diff(baseline: App, churned: App, map: ChurnMap, request: DiffReques
     let limit = request.limit
     let truncated = missing.len() > limit || clobbered.len() > limit || mismatched.len() > limit || added.len() > limit
 
-    let json = build_json(mut_symbols, request, prefix_bytes.view_of(), map.modes.view_of(), passed, baseline_calls,
+    let json = build_json(mut_symbols, request, prefix_bytes.view_of(), modes.view_of(), passed, baseline_calls,
         churned_calls, missing_calls, missing.view_of(), clobbered.view_of(), mismatched.view_of(),
         added.view_of(), missing_classes.view_of(), remaining_missing, limit, truncated)
     let text = build_text(mut_symbols, passed, missing_calls, missing.view_of(), clobbered.view_of(),
@@ -233,51 +271,66 @@ priv fn dex_has_hook_types(u: Unit, s: Symbols, prefix: [u8]) -> bool {
     false
 }
 
-priv fn scan(app: App, prefix: [u8], excluded: [Vec<u8>], hoisted: Option<Scope>, l: MapLookup, mut s: Symbols) -> Scan fails { dex.Bad } {
-    let calls = Map.new<Call, Vec<HookCall>>()
-    let clobbered: Vec<ClobberedRead> = []
-    for ui in 0..app.units.len() {
-        let u = app.units[ui]
-        let hooks = dex_has_hook_types(u, s, prefix)
-        if !hooks && hoisted is .None { continue }
-        for ci in 0..u.dex.classes.len() {
-            let home = Home { unit: ui, class: ci }
-            if !app.is_loaded(home) { continue }
-            let c = app.class(home)
-            let owner_ty = u.types[c.ty.to_u64()]
-            if std.bytes.starts_with(s.bytes(owner_ty), prefix) { continue }
-            let check_owner = false
-            if hoisted is .Some(h) {
-                let orig_ty = l.original_type(mut s, owner_ty)
-                check_owner = h.has_type(s, orig_ty)
-            }
-            if !hooks && !check_owner { continue }
-            for at in 0..method_count(c) {
-                let m = method_at(c, at)
-                if m.code is .Some(code) {
-                    let mid = u.methods[m.id.to_u64()]
-                    let prologue: Option<Prologue> = .None
-                    if check_owner {
-                        if hoisted is .Some(h) {
-                            let orig_m = l.original_method(mut s, mid)
-                            if h.has_method(s, orig_m) {
-                                prologue = find_prologue(s, mid, m.flags, code)?
-                            }
-                        }
-                    }
-                    if hooks {
-                        let groups = hook_calls(u, mid, m.flags, code, prologue, prefix, excluded, l, mut s)?
-                        for g in move groups { calls.insert(g.0, g.1) }
-                    }
-                    if prologue is .Some(p) {
-                        let found = clobbered_reads(u, mid, m.flags, code, p, prefix, excluded, l, mut s)?
-                        for x in move found { clobbered.push(x) }
-                    }
+priv fn new_scan() -> Scan { Scan { calls: Map.new<Call, Vec<HookCall>>(), clobbered: [], seen: Set.new<u32>() } }
+
+/// Scans one DEX file, decoding a class at a time. Every class is decoded, so damage is an error
+/// wherever it is. The result is why the scan itself stopped; `stop` skips it.
+priv fn scan(raw: [u8], stop: bool, prefix: [u8], excluded: [Vec<u8>], hoisted: Option<Scope>, l: MapLookup, mut s: Symbols, mut out: Scan) -> Option<dex.Bad> fails { dex.Bad } {
+    let parsed = dex.read_pools(raw)?
+    let count = dex.class_count(raw)?
+    let u = Unit.from_dex("", move parsed, mut s) catch {
+        dex.Bad { at, what } => {
+            // Damaged classes are reported before damaged pools.
+            for i in 0..count { let _ = dex.read_class(raw, i)? }
+            fail dex.Bad { at, what: what.clone() }
+        }
+    }
+    let hooks = dex_has_hook_types(u, s, prefix)
+    let bad: Option<dex.Bad> = .None
+    for i in 0..count {
+        let c = dex.read_class(raw, i)?
+        if stop || bad.is_some() { continue }
+        scan_class(u, c, hooks, prefix, excluded, hoisted, l, mut s, mut out) catch {
+            dex.Bad { at, what } => { bad = .Some(dex.Bad { at, what: what.clone() }) }
+        }
+    }
+    bad
+}
+
+priv fn scan_class(u: Unit, c: dex.Class, hooks: bool, prefix: [u8], excluded: [Vec<u8>], hoisted: Option<Scope>, l: MapLookup, mut s: Symbols, mut out: Scan) -> () fails { dex.Bad } {
+    if c.ty.to_u64() >= u.types.len() { fail dex.Bad { at: c.ty.to_u64(), what: "pool index out of range" } }
+    let owner_ty = u.types[c.ty.to_u64()]
+    if !out.seen.insert(owner_ty) { return }
+    if !hooks && hoisted is .None { return }
+    if std.bytes.starts_with(s.bytes(owner_ty), prefix) { return }
+    let check_owner = false
+    if hoisted is .Some(h) {
+        let orig_ty = l.original_type(mut s, owner_ty)
+        check_owner = h.has_type(s, orig_ty)
+    }
+    if !hooks && !check_owner { return }
+    for at in 0..method_count(c) {
+        let m = method_at(c, at)
+        if m.code is .Some(code) {
+            if m.id.to_u64() >= u.methods.len() { fail dex.Bad { at: m.id.to_u64(), what: "pool index out of range" } }
+            let mid = u.methods[m.id.to_u64()]
+            let prologue: Option<Prologue> = .None
+            if check_owner {
+                if hoisted is .Some(h) {
+                    let orig_m = l.original_method(mut s, mid)
+                    if h.has_method(s, orig_m) { prologue = find_prologue(s, mid, m.flags, code)? }
                 }
+            }
+            if hooks {
+                let groups = hook_calls(u, mid, m.flags, code, prologue, prefix, excluded, l, mut s)?
+                for g in move groups { out.calls.insert(g.0, g.1) }
+            }
+            if prologue is .Some(p) {
+                let found = clobbered_reads(u, mid, m.flags, code, p, prefix, excluded, l, mut s)?
+                for x in move found { out.clobbered.push(x) }
             }
         }
     }
-    Scan { calls, clobbered }
 }
 
 priv fn hook_target(u: Unit, s: Symbols, insns: [u16], at: u64, prefix: [u8]) -> Option<MethodKey> {
@@ -552,7 +605,7 @@ priv fn describe_insn(u: Unit, s: Symbols, insns: [u16], at: u64) -> Vec<u8> {
         return out
     }
     let op = (insns[at] & 0xff).to_u8()
-    if op == 0xff {
+    if op == 0xff && insns[at + 1].to_u64() < u.protos.len() {
         let p = u.protos[insns[at + 1].to_u64()]
         let shape = s.protos[p.to_u64()]
         out.push(32)
