@@ -162,3 +162,19 @@ priv fn detach(command: std.sys.Command, log: std.sys.Stream) -> () needs { std.
         }
     }
 }
+
+/// On macOS, starts the daemon over in the same process with malloc's cache of large freed blocks
+/// off. That cache keeps the memory of every APK the daemon drops, and `std.mem.trim_heap` does not
+/// empty it. Malloc reads the setting only when a process starts. A value that is already set stays.
+/// If the restart fails, the daemon runs as it is and holds more memory.
+pub fn restart_without_block_cache(args: [str]) -> () needs { std.sys.Env, std.sys.ProcSys, std.sys.Process } {
+    if std.os.target() is .MacOs {
+        let setting = "MallocLargeCache"
+        if std.sys.Env.var_bytes(setting).is_some() { return }
+        let own = std.sys.Process.self_path() catch { std.sys.IoError { .. } => return }
+        let env = std.sys.EnvMap.set(std.sys.Env.snapshot(), setting, "0") catch { std.Malformed { .. } => return }
+        let argv = [own.clone(), "server"].to_vec()
+        for arg in args { argv.push(arg.clone()) }
+        std.sys.exec_replace(own, argv, env) catch { std.os.Errno { .. } => {} }
+    }
+}

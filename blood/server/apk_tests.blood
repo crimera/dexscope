@@ -13,3 +13,50 @@ priv fn first_class(a: Apk) -> str fails { Failure } {
     if a.sorted.len() == 0 { fail internal_error("empty") }
     a.descriptor(a.sorted[0])
 }
+
+priv const OPCODES: str = "tests/parity/fixtures/opcodes.apk"
+priv const REGISTERS: str = "tests/parity/fixtures/registers.apk"
+
+priv fn descriptors(a: Apk) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in a.sorted { out.push(a.descriptor(c)) }
+    out
+}
+
+test "an APK that is cleared or evicted stays readable until its request ends" {
+    provide { std.sys.Host } {
+        let repo = Repository.new(1, Limits { entries: 4096, classes: 1000000 })
+        defer Repository.close(move repo)
+        let before = repo.with_apk(OPCODES) { a => .Ok(descriptors(a)) }?
+        assert before.len() > 0
+        let same = repo.with_apk(OPCODES) { a =>
+            repo.clear()
+            let cleared = descriptors(a) == before
+            let evicting = try repo.with_apk(REGISTERS) { b => try first_class(b) }
+            .Ok(cleared && evicting.is_ok() && repo.info().len() == 1 && descriptors(a) == before)
+        }?
+        assert same
+        assert repo.with_apk(OPCODES) { a => .Ok(descriptors(a)) }? == before
+    }
+}
+
+test "a load that fails leaves the open APKs alone" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir)?
+        let whole = std.sys.Fs.read(OPCODES)?
+        // The first entry still starts like a DEX file, but the rest of its data is damaged.
+        let damaged = whole.clone()
+        for i in 600..620u64 { damaged[i] = 0xff }
+        let bad = "${dir.path()}/bad.apk"
+        std.sys.Fs.write(bad, damaged)?
+        let repo = Repository.new(2, Limits { entries: 4096, classes: 1000000 })
+        defer Repository.close(move repo)
+        let before = repo.with_apk(OPCODES) { a => .Ok(descriptors(a)) }?
+        for _ in 0..3 { assert (try repo.with_apk(bad) { a => try first_class(a) }).is_err() }
+        assert repo.info().len() == 1
+        std.sys.Fs.write(bad, whole)?
+        assert repo.with_apk(bad) { a => .Ok(descriptors(a)) }? == before
+        assert repo.info().len() == 2
+    }
+}

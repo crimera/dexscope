@@ -59,6 +59,10 @@ The Rust times come from touching `main.rs`, the Blood times from real edits to 
 identical (1,869 cases, compact and JSON). `tests/client_smoke.py` runs every command through the real client, with hints,
 with `--no-hints`, and with `--json`.
 
+On macOS the daemon starts itself over once with `MallocLargeCache=0`. Without it, malloc keeps the memory of every APK
+the daemon drops, even after `dexscope daemon trim`. macOS does not document the variable, so
+`tests/daemon_memory.py` checks that it still works.
+
 ## Known differences
 
 - `diff` works with hints on, which is the default, and tags its output with handles. Rust rejects the `hints` argument.
