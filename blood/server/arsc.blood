@@ -292,6 +292,59 @@ pub fn EntryBytes.view_of(b: EntryBytes, zip: ZipFile) -> [u8] fails { ZipBad } 
 }
 
 // ---------------------------------------------------------------------------------------------
+// Scans in parallel.
+
+/// The numbers from `from` up to `to`, as one task of a scan.
+@derive(Copy, Eq)
+priv struct Run { from: u64, to: u64 }
+
+/// The numbers below `len` in runs of `size`.
+priv fn runs_of(len: u64, size: u64) -> Vec<Run> {
+    let out: Vec<Run> = []
+    let from: u64 = 0
+    while from < len {
+        out.push(Run { from, to: std.num.min(from + size, len) })
+        from = from + size
+    }
+    out
+}
+
+/// The first failure of a scan in parallel, so that it is the one that going over the items one by one
+/// would give, and little is done after it.
+pub struct FirstFailure { priv at: std.sync.Atomic<u64> }
+
+pub fn FirstFailure.new() -> FirstFailure { FirstFailure { at: std.sync.Atomic.new(std.u64.MAX) } }
+
+/// Runs `scan` for the task numbered `n`, unless one with a lower number has failed.
+pub fn FirstFailure.unless<U>(f: FirstFailure, n: u64, scan: () -> Result<U, ResBad> from {}) -> Option<Result<U, ResBad>> from {} {
+    if n > f.at.load(.Relaxed) { return Option.None }
+    let result = scan()
+    if result.is_err() {
+        let first = f.at.load(.Relaxed)
+        while n < first {
+            let (seen, stored) = f.at.compare_exchange(first, n, .Relaxed, .Relaxed)
+            if stored { break }
+            first = seen
+        }
+    }
+    Option.Some(move result)
+}
+
+/// The results of tasks that ran under one `FirstFailure`, in their order, or the failure.
+priv fn all_or_first<U>(move results: Vec<Option<Result<U, ResBad>>>) -> Vec<U> fails { ResBad } {
+    let out: Vec<U> = Vec.with_capacity<U>(results.len())
+    // Whatever was left out comes after a failure.
+    for result in move results { if move result is .Some(r) { out.push((move r)?) } }
+    out
+}
+
+priv fn flatten<T>(move lists: Vec<Vec<T>>) -> Vec<T> {
+    let out: Vec<T> = []
+    for list in move lists { for item in move list { out.push(move item) } }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
 // The tables of an APK with the Android framework it was built against.
 
 /// Android has no more package ids than this.
@@ -303,8 +356,8 @@ priv const MAX_IDS: u64 = 0x1000000
 priv const MAX_LOOKUPS: u64 = 0x10000000
 priv const TOO_MANY_ENTRIES: str = "too many entries"
 
-/// The configurations of one type.
-priv struct TypeConfigs { name: Option<str>, name_error: Option<ResBad>, len: u64, types: Vec<ResType> }
+/// The configurations of one type. `first` is the number of the first among all of the APK's and framework's.
+priv struct TypeConfigs { name: Option<str>, name_error: Option<ResBad>, len: u64, types: Vec<ResType>, first: u64 }
 
 /// One package. `kinds` is indexed by the type id used in resource ids. `next` is the APK's next package
 /// with the same id.
@@ -322,9 +375,10 @@ pub struct Arsc {
     priv own: Vec<Option<u64>>,
 }
 
-/// One entry of a resource in one configuration, and the package that holds it.
+/// One entry of a resource in one configuration, and the package that holds it. `number` tells
+/// configurations of types apart.
 @derive(Copy, Eq)
-pub struct ConfigEntry { pub id: u32, pub ty: ResType, pub entry: ResEntry, pub owner: u64 }
+pub struct ConfigEntry { pub id: u32, pub ty: ResType, pub entry: ResEntry, pub owner: u64, pub number: u64 }
 
 priv fn layout_error() -> ResBad { ResBad { what: "unexpected table layout" } }
 
@@ -351,6 +405,13 @@ pub fn Arsc.of(move table: ResTable, framework: [u8]) -> Arsc fails { ResBad } {
         for i in 0..other.packages.len() { out.packages.push(arsc_package(other, i, 1)?) }
         out.tables.push(move other)
     }
+    let number: u64 = 0
+    for p in 0..out.packages.len() {
+        for kind in 0..256u64 {
+            out.packages[p].kinds[kind].first = number
+            number = number + out.packages[p].kinds[kind].types.len()
+        }
+    }
     out
 }
 
@@ -358,7 +419,7 @@ priv fn arsc_package(t: ResTable, index: u64, table: u64) -> ArscPackage fails {
     let offset = t.packages[index].type_offset
     let kinds: Vec<TypeConfigs> = []
     for kind in 0..256u32 {
-        let configs = TypeConfigs { name: .None, name_error: .None, len: 0, types: [] }
+        let configs = TypeConfigs { name: .None, name_error: .None, len: 0, types: [], first: 0 }
         if kind > offset {
             configs.name = t.packages[index].type_names.text(t.data, kind - offset - 1) catch {
                 ResBad { what } => {
@@ -458,9 +519,21 @@ pub fn Arsc.has_package(a: Arsc, name: str) -> bool {
 pub fn Arsc.package_name(a: Arsc, id: u32) -> str { a.packages[a.owner(id) ?? 0].name.clone() }
 
 pub fn Arsc.type_name(a: Arsc, id: u32) -> Option<str> fails { ResBad } {
+    let .Some(p) = a.type_owner(id)? else { return .None }
+    a.packages[p].kinds[kind_of(id)].name.clone()
+}
+
+/// Whether the type of `id` has this name, in any case.
+pub fn Arsc.has_type_name(a: Arsc, id: u32, wanted: str) -> bool fails { ResBad } {
+    let .Some(p) = a.type_owner(id)? else { return false }
+    if a.packages[p].kinds[kind_of(id)].name is .Some(own) { equals_ignore_case(wanted, own) } else { false }
+}
+
+/// The package whose name for the type of `id` counts. Fails when that name is damaged.
+priv fn Arsc.type_owner(a: Arsc, id: u32) -> Option<u64> fails { ResBad } {
     let .Some(p) = a.owner(id) else { return .None }
     if a.packages[p].kinds[kind_of(id)].name_error is .Some(e) { fail ResBad { what: e.what.clone() } }
-    a.packages[p].kinds[kind_of(id)].name.clone()
+    .Some(p)
 }
 
 /// The entry name of `id`: the key of the first configuration that defines it.
@@ -478,16 +551,35 @@ pub fn Arsc.entries_into(a: Arsc, id: u32, mut out: Vec<ConfigEntry>) -> () fail
     out.clear()
     let at = a.first_package(id)
     while at is .Some(p) {
-        for ty in a.packages[p].kinds[kind_of(id)].types {
-            if a.tables[a.packages[p].table].entry(ty, index_of_id(id))? is .Some(entry) { out.push(ConfigEntry { id, ty, entry, owner: p }) }
+        let configs = a.packages[p].kinds[kind_of(id)]
+        for i in 0..configs.types.len() {
+            let ty = configs.types[i]
+            if a.tables[a.packages[p].table].entry(ty, index_of_id(id))? is .Some(entry) {
+                out.push(ConfigEntry { id, ty, entry, owner: p, number: configs.first + i })
+            }
         }
         at = a.packages[p].next
     }
 }
 
+/// Whether the resource of `first`, the first entry `entries_into` gave for it, has a name. Fails as
+/// `name` does.
+pub fn Arsc.is_named(a: Arsc, first: ConfigEntry) -> bool fails { ResBad } {
+    let p = a.packages[first.owner]
+    let d = a.tables[p.table].data
+    p.keys.in_place(d, first.entry.key)?.is_some() || p.keys.text(d, first.entry.key)?.is_some()
+}
+
 pub fn Arsc.entries(a: Arsc, id: u32) -> Vec<ConfigEntry> fails { ResBad } {
     let out: Vec<ConfigEntry> = []
     a.entries_into(id, mut out)?
+    out
+}
+
+/// Every configuration of every type, by `ConfigEntry.number`.
+pub fn Arsc.configs(a: Arsc) -> Vec<[u8]> {
+    let out: Vec<[u8]> = []
+    for p in a.packages { for kind in p.kinds { for ty in kind.types { out.push(a.tables[p.table].config(ty)) } } }
     out
 }
 
@@ -499,6 +591,14 @@ pub fn Arsc.string_plain(a: Arsc, i: u32) -> Option<str> fails { ResBad } { a.ta
 
 /// String `i` of the pool of package `owner`, with a style span written as XML. More than one span is refused.
 pub fn Arsc.string_xml(a: Arsc, owner: u64, i: u32) -> Option<str> fails { ResBad } { styled_text(a.tables[a.packages[owner].table], i)? }
+
+/// The bytes in the file of string `i` of the pool of package `owner`, when `string_xml` gives just
+/// those. Fails when it does.
+pub fn Arsc.string_in_place(a: Arsc, owner: u64, i: u32) -> Option<[u8]> fails { ResBad } {
+    let t = a.tables[a.packages[owner].table]
+    if i < t.strings.style_count { return .None }
+    t.strings.in_place(t.data, i)?
+}
 
 // ---------------------------------------------------------------------------------------------
 // Opening.
@@ -570,7 +670,8 @@ priv fn table_failed(detail: str) -> Failure {
 
 /// Runs `f` on the resource tables of the APK at `apk`. The table is read through a memory map and
 /// nothing is kept afterwards. An APK without a table fails with `NO_RESOURCES`.
-pub fn with_arsc<R>(apk: str, f: |Arsc, ZipFile| -> Result<R, Failure> from { f }) -> R needs { std.sys.Fs } fails { Failure } {
+pub fn with_arsc<R>(apk: str, f: |Arsc, ZipFile| -> Result<R, Failure> from { f }) -> R
+needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
     let path = resolve(apk)?
     let zip = open_zip(path) catch { ZipBad { what } => fail load_failed(apk, "Could not decode resources.arsc: $what") }
     let result = try open_arsc(apk, zip, f)
@@ -585,7 +686,7 @@ priv fn load_failed(apk: str, detail: str) -> Failure {
     )
 }
 
-priv fn open_arsc<R>(apk: str, zip: ZipFile, f: |Arsc, ZipFile| -> Result<R, Failure> from { f }) -> R fails { Failure } {
+priv fn open_arsc<R>(apk: str, zip: ZipFile, f: |Arsc, ZipFile| -> Result<R, Failure> from { f }) -> R needs { std.tasks.Tasks } fails { Failure } {
     let .Some(at) = zip.find("resources.arsc") else {
         fail failure(
             "NO_RESOURCES", "APK '$apk' does not contain a resources.arsc table.", "Use an APK with compiled Android resources.arsc.",

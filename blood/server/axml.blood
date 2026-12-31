@@ -122,15 +122,68 @@ pub fn Pool.parse(file: [u8], from: u64, to: u64) -> Pool fails { ResBad } {
     }
 }
 
+/// Where string `i`, which the pool has, starts.
+priv fn Pool.string_at(p: Pool, file: [u8], i: u32) -> u64 fails { ResBad } {
+    let at = p.strings + res_u32(file, p.offsets + i.to_u64() * 4, "string offset")?.to_u64()
+    if at >= p.end { fail res_malformed("string pool", at, "string offset extends past pool") }
+    at
+}
+
 /// String `i`, or none when the pool is shorter. Unpaired surrogates become U+FFFD.
 pub fn Pool.text(p: Pool, file: [u8], i: u32) -> Option<str> fails { ResBad } {
     if i >= p.count { return .None }
-    let at = p.strings + res_u32(file, p.offsets + i.to_u64() * 4, "string offset")?.to_u64()
-    if at >= p.end { fail res_malformed("string pool", at, "string offset extends past pool") }
+    let at = p.string_at(file, i)?
     .Some(if p.utf8 { pool_utf8(file[..p.end], at)? } else { pool_utf16(file[..p.end], at)? })
 }
 
-priv fn pool_utf8(d: [u8], from: u64) -> str fails { ResBad } {
+/// The bytes of string `i` in the file, when they are its text as they stand. None when `text` has to
+/// decode it or there is no such string. Fails when `text` does.
+pub fn Pool.in_place(p: Pool, file: [u8], i: u32) -> Option<[u8]> fails { ResBad } {
+    if !p.utf8 || i >= p.count { return .None }
+    let at = p.string_at(file, i)?
+    let s = utf8_span(file[..p.end], at)?
+    let raw = file[s.from..s.to]
+    if std.bytes.is_ascii(raw) {
+        check_units(at, raw.len(), s.units)?
+        return .Some(raw)
+    }
+    if !std.bytes.is_valid_utf8(raw) { return .None }
+    check_units(at, utf16_length(raw), s.units)?
+    .Some(raw)
+}
+
+/// `utf16_units` in a form the compiler turns into vector instructions. Most text in a table of many
+/// languages goes through here.
+@overflow(wrap)
+priv fn utf16_length(b: [u8]) -> u64 {
+    let n: u64 = 0
+    let from: u64 = 0
+    while from < b.len() {
+        // Counted in 16 bits, which blocks of this size cannot fill.
+        let to = std.num.min(from + 0x4000, b.len())
+        let block: u16 = 0
+        for c in b[from..to] { block = block + (if c < 0x80 || c >= 0xc0 { 1u16 } else { 0 }) + (if c >= 0xf0 { 1u16 } else { 0 }) }
+        n = n + block.to_u64()
+        from = to
+    }
+    n
+}
+
+/// Whether string `i` may start with `prefix`, without checking the rest of it.
+pub fn Pool.may_start_with(p: Pool, file: [u8], i: u32, prefix: [u8]) -> bool {
+    if !p.utf8 { return true }
+    if i >= p.count { return false }
+    try {
+        let s = utf8_span(file[..p.end], p.string_at(file, i)?)?
+        std.bytes.starts_with(file[s.from..s.to], prefix)
+    } catch { ResBad { .. } => false }
+}
+
+/// The bytes of a UTF-8 string, and the length in UTF-16 units that is written before them.
+@derive(Copy)
+priv struct Utf8Span { from: u64, to: u64, units: u64 }
+
+priv fn utf8_span(d: [u8], from: u64) -> Utf8Span fails { ResBad } {
     let at = from
     let units = pool_length(d, mut at)?
     let size = pool_length(d, mut at)?
@@ -142,10 +195,18 @@ priv fn pool_utf8(d: [u8], from: u64) -> str fails { ResBad } {
         end = end + 0x8000
         if end >= d.len() { fail res_malformed("utf8 string", at, "string is not terminated") }
     }
-    let raw = d[at..end]
+    Utf8Span { from: at, to: end, units }
+}
+
+priv fn check_units(at: u64, length: u64, written: u64) -> () fails { ResBad } {
+    if (length & 0x7fff) != written { fail res_malformed("utf8 string", at, "decoded UTF-16 length does not match") }
+}
+
+priv fn pool_utf8(d: [u8], from: u64) -> str fails { ResBad } {
+    let s = utf8_span(d, from)?
+    let raw = d[s.from..s.to]
     let text = std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => pool_mutf8(raw)? }
-    let length = if std.bytes.is_ascii(raw) { text.len() } else { utf16_units(text) }
-    if (length & 0x7fff) != units { fail res_malformed("utf8 string", from, "decoded UTF-16 length does not match") }
+    check_units(from, if std.bytes.is_ascii(raw) { text.len() } else { utf16_units(text) }, s.units)?
     text
 }
 
@@ -271,7 +332,7 @@ pub fn Xml.parse(d: [u8]) -> Xml fails { ResBad } {
         }
     }
     let .Some(strings) = pool else { fail res_invalid("axml document", "no string pool found") }
-    for i in 0..strings.count { let _ = strings.text(d, i)? }
+    for i in 0..strings.count { if strings.in_place(d, i)?.is_none() { let _ = strings.text(d, i)? } }
     Xml { data: d, pool: strings, events, ids, id_count }
 }
 

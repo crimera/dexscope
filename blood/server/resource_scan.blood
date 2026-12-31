@@ -2,15 +2,8 @@ namespace server
 
 // The `search` and `references` operations, which go over the whole table.
 
-/// Resource configurations' labels, each made once.
-priv struct ConfigLabels { map: Map<ResType, str> }
-
-priv fn ConfigLabels.of(mut l: ConfigLabels, a: Arsc, e: ConfigEntry) -> str fails { ResBad } {
-    if l.map.get_view(e.ty) is .Some(label) { return label.to_owned() }
-    let label = config_label(a.config(e))?
-    l.map.insert(e.ty, label.clone())
-    label
-}
+/// The ids one task of a scan goes over.
+priv const IDS_PER_RUN: u64 = 512
 
 /// A configuration of a resource whose value is the one searched for. `attribute` is set for a style item.
 pub struct ValueMatch {
@@ -49,15 +42,58 @@ priv fn check_detail_query(query: str) -> () fails { Failure } {
     }
 }
 
+/// A value to search for, as `comparable_value` writes it, and the color it is.
+priv struct WantedValue { text: str, color: Option<u32> }
+
+priv fn WantedValue.of(value: str) -> WantedValue {
+    let text = comparable_value(value)
+    let color = text.len() == 9 && text.starts_with("#") && all_hex(text[1..])
+    WantedValue { color: if color { .Some(color_of_digits(text[1..])) } else { .None }, text }
+}
+
+/// Whether the value may be the wanted one, told without writing it out. False only for strings and
+/// colors, which then are not. Fails when writing it out would.
+priv fn WantedValue.may_be(w: WantedValue, a: Arsc, value: ResValue, owner: u64) -> bool fails { ResBad } {
+    if is_color_kind(value.kind) { return w.color == .Some(argb_of(value)) }
+    if value.kind != VALUE_STRING { return true }
+    let .Some(raw) = a.string_in_place(owner, value.data)? else { return true }
+    // A string that spells a color may do so in other ways.
+    if w.color.is_some() && raw.len() >= 7 && std.bytes.find_byte_opt(raw, '#').is_some() { return true }
+    std.bytes.eq(raw, w.text)
+}
+
 /// The resources whose value, after following references, is `value` in some configuration.
-pub fn search_values(a: Arsc, value: str, kind: Option<str>, style_items: bool) -> Vec<ValueMatch> fails { ResBad } {
-    let expected = comparable_value(value)
+pub fn search_values(a: Arsc, value: str, kind: Option<str>, style_items: bool) -> Vec<ValueMatch>
+needs { std.tasks.Tasks } fails { ResBad } {
+    let wanted = WantedValue.of(value)
+    let ids = a.ids()?
+    let first = FirstFailure.new()
+    let found = std.tasks.par_map_dynamic(runs_of(ids.len(), IDS_PER_RUN), 1) { r =>
+        first.unless(r.from) { => try search_run(a, ids[r.from..r.to], wanted, kind, style_items) }
+    }
+    let out = flatten(all_or_first(move found)?)
+    out.sort_by { (x: ValueMatch, y: ValueMatch) -> std.Ordering =>
+        if x.id != y.id { return x.id.to_i32().cmp(y.id.to_i32()) }
+        let c = cmp_utf16(x.configuration, y.configuration)
+        if c != .Equal { return c }
+        cmp_utf16(x.attribute ?? "", y.attribute ?? "")
+    }
+    out
+}
+
+priv fn search_run(a: Arsc, ids: [u32], wanted: WantedValue, kind: Option<str>, style_items: bool) -> Vec<ValueMatch> fails { ResBad } {
     let out: Vec<ValueMatch> = []
     let entries: Vec<ConfigEntry> = []
-    for id in a.ids()? {
-        if !has_type(a, id, kind)? || a.name(id)?.is_none() { continue }
-        a.entries_into(id, mut entries)?
-        if entries.len() == 0 { continue }
+    for id in ids {
+        if !has_type(a, id, kind)? { continue }
+        a.entries_into(id, mut entries) catch {
+            // The name comes first. Without one the entries do not matter.
+            e => {
+                if a.name(id)?.is_none() { continue }
+                fail e
+            }
+        }
+        if entries.len() == 0 || !a.is_named(entries[0])? { continue }
         let style = is_style(a, id)?
         for e in entries {
             let config = a.config(e)
@@ -65,22 +101,18 @@ pub fn search_values(a: Arsc, value: str, kind: Option<str>, style_items: bool) 
                 if !style_items || !style { continue }
                 for i in 0..e.entry.count {
                     let item = a.item(e, i)
+                    if !wanted.may_be(a, item.value, e.owner)? { continue }
                     let found = render_item(a, item, config, e.owner)?
-                    if comparable_value(found.resolved ?? found.text) != expected { continue }
+                    if comparable_value(found.resolved ?? found.text) != wanted.text { continue }
                     out.push(value_match(a, id, config, move found, .Some(attribute_name(a, item.name)?))?)
                 }
                 continue
             }
+            if !wanted.may_be(a, e.entry.value, e.owner)? { continue }
             let found = render_value(a, e.entry.value, config, e.owner)?
-            if comparable_value(found.resolved ?? found.text) != expected { continue }
+            if comparable_value(found.resolved ?? found.text) != wanted.text { continue }
             out.push(value_match(a, id, config, move found, .None)?)
         }
-    }
-    out.sort_by { (x: ValueMatch, y: ValueMatch) -> std.Ordering =>
-        if x.id != y.id { return x.id.to_i32().cmp(y.id.to_i32()) }
-        let c = cmp_utf16(x.configuration, y.configuration)
-        if c != .Equal { return c }
-        cmp_utf16(x.attribute ?? "", y.attribute ?? "")
     }
     out
 }
@@ -92,7 +124,7 @@ priv fn value_match(a: Arsc, id: u32, config: [u8], move value: Rendered, attrib
     }
 }
 
-priv fn search_answer(a: Arsc, apk: str, value: str, kind: Option<str>) -> Answer fails { ResBad } {
+priv fn search_answer(a: Arsc, apk: str, value: str, kind: Option<str>) -> Answer needs { std.tasks.Tasks } fails { ResBad } {
     let found = search_values(a, value, kind, false)?
     let items: Vec<str> = []
     let text = if found.len() == 0 { "NO_MATCH" } else { "" }
@@ -121,15 +153,13 @@ priv fn search_answer(a: Arsc, apk: str, value: str, kind: Option<str>) -> Answe
 @derive(Eq, Hash)
 priv struct ReferenceHit { configuration: str, kind: str, name: str, id: Option<str>, location: str, reference: str }
 
-priv fn references_answer(a: Arsc, zip: ZipFile, apk: str, query: str) -> Answer fails { ResBad, Failure } {
+priv fn references_answer(a: Arsc, zip: ZipFile, apk: str, query: str) -> Answer needs { std.tasks.Tasks } fails { ResBad, Failure } {
     let targets = Set.new<u32>()
     for id in target_resources(a, query, apk)? { let _ = targets.insert(id) }
-    let hits: Vec<ReferenceHit> = []
-    // Values that name a file: the string, and the resource and configuration that use it.
-    let files: Vec<FileUse> = []
-    let labels = ConfigLabels { map: Map.new<ResType, str>() }
-    scan_table(a, targets, mut labels, mut hits, mut files)?
-    let (scanned, skipped) = scan_files(a, zip, targets, mut files, mut hits)?
+    let labels = config_labels(a)
+    let TableScan { hits, files } = scan_table(a, targets, labels)?
+    let archive = TextArchive { data: zip.map.view_of(), entries: zip.entries.view_of() }
+    let (scanned, skipped) = scan_files(a, archive, targets, labels, mut files, mut hits)?
 
     let seen = Set.new<ReferenceHit>()
     let unique: Vec<ReferenceHit> = []
@@ -168,82 +198,153 @@ priv fn references_answer(a: Arsc, zip: ZipFile, apk: str, query: str) -> Answer
     Answer { json: o.done(), text }
 }
 
-priv struct FileUse { string: u32, id: u32, label: str }
+/// A value that may name a file: the string, and the resource and configuration that have it.
+@derive(Copy)
+priv struct FileUse { string: u32, id: u32, number: u64 }
 
-/// Finds the values and bag items that refer to a target, and the values that may name a file.
-priv fn scan_table(
-    a: Arsc, targets: Set<u32>, mut labels: ConfigLabels, mut hits: Vec<ReferenceHit>, mut files: Vec<FileUse>,
-) -> () fails { ResBad } {
+/// What in the table refers to a target, and the values that may name a file.
+priv struct TableScan { hits: Vec<ReferenceHit>, files: Vec<FileUse> }
+
+/// The labels of the configurations, by `ConfigEntry.number`. One that cannot be written only matters
+/// where an entry has it.
+priv fn config_labels(a: Arsc) -> Vec<Result<str, ResBad>> { [try config_label(config) for config in a.configs()] }
+
+priv fn label_at(labels: [Result<str, ResBad>], number: u64) -> view str fails { ResBad } {
+    match labels[number] {
+        .Ok(label) => label
+        .Err(e) => fail ResBad { what: e.what.clone() }
+    }
+}
+
+/// Goes over the values and bag items of the table.
+priv fn scan_table(a: Arsc, targets: Set<u32>, labels: [Result<str, ResBad>]) -> TableScan needs { std.tasks.Tasks } fails { ResBad } {
+    let ids = a.ids()?
+    let out = TableScan { hits: [], files: [] }
+    let first = FirstFailure.new()
+    let parts = std.tasks.par_map_dynamic(runs_of(ids.len(), IDS_PER_RUN), 1) { r =>
+        first.unless(r.from) { => try scan_table_run(a, ids[r.from..r.to], targets, labels) }
+    }
+    let done = all_or_first(move parts)?
+    for part in move done {
+        let TableScan { hits, files } = move part
+        for hit in move hits { out.hits.push(move hit) }
+        for file in move files { out.files.push(file) }
+    }
+    out
+}
+
+priv fn scan_table_run(a: Arsc, ids: [u32], targets: Set<u32>, labels: [Result<str, ResBad>]) -> TableScan fails { ResBad } {
+    let out = TableScan { hits: [], files: [] }
     let entries: Vec<ConfigEntry> = []
-    for id in a.ids()? {
+    for id in ids {
         a.entries_into(id, mut entries)?
         if entries.len() == 0 { continue }
-        let kind = a.type_name(id)?
-        let source = "${kind ?? "null"}/${a.name(id)? ?? "null"}"
         let style = is_style(a, id)?
-        let strings = kind is .Some("string")
-        let shown = kind.clone() ?? "resource"
+        let strings = a.type_name(id)? is .Some("string")
+        let _ = a.is_named(entries[0])?
         for e in entries {
-            let label = labels.of(a, e)?
-            let hit = ReferenceHit {
-                configuration: label.clone(), kind: if style { "style" } else { shown.clone() }, name: source.clone(),
-                id: .Some(hex_id(id)), location: "value", reference: "",
-            }
+            let label = label_at(labels, e.number)?
             if !e.entry.complex {
                 let value = e.entry.value
-                if value.kind == VALUE_STRING && !strings { files.push(FileUse { string: value.data, id, label: label.clone() }) }
+                if value.kind == VALUE_STRING && !strings { out.files.push(FileUse { string: value.data, id, number: e.number }) }
                 if !is_reference_kind(value.kind) || !targets.contains(value.data) { continue }
-                hit.kind = shown.clone()
+                let hit = table_hit(a, id, label.to_owned(), false)?
                 hit.reference = resource_label(a, value.data, "@")?
-                hits.push(move hit)
+                out.hits.push(move hit)
                 continue
             }
             if style && targets.contains(e.entry.parent) {
-                hits.push(ReferenceHit { location: "parent", reference: resource_label(a, e.entry.parent, "@")?, ..hit.clone() })
+                let hit = table_hit(a, id, label.to_owned(), true)?
+                hit.location = "parent"
+                hit.reference = resource_label(a, e.entry.parent, "@")?
+                out.hits.push(move hit)
             }
             for i in 0..e.entry.count {
                 let item = a.item(e, i)
                 if !is_reference_kind(item.value.kind) || !targets.contains(item.value.data) { continue }
                 let member = hex_id(item.name)
                 if style && a.exists(item.name) { member = a.name(item.name)? ?? member }
-                hits.push(ReferenceHit {
-                    location: if style { "item $member" } else { "bag item[$member]" },
-                    reference: resource_label(a, item.value.data, "@")?, ..hit.clone()
-                })
+                let hit = table_hit(a, id, label.to_owned(), style)?
+                hit.location = if style { "item $member" } else { "bag item[$member]" }
+                hit.reference = resource_label(a, item.value.data, "@")?
+                out.hits.push(move hit)
             }
         }
     }
+    out
 }
+
+/// A reference from the value of `id`, without what it refers to.
+priv fn table_hit(a: Arsc, id: u32, move label: str, style: bool) -> ReferenceHit fails { ResBad } {
+    let kind = a.type_name(id)?
+    ReferenceHit {
+        configuration: move label, kind: if style { "style" } else { kind.clone() ?? "resource" },
+        name: "${kind ?? "null"}/${a.name(id)? ?? "null"}", id: .Some(hex_id(id)), location: "value", reference: "",
+    }
+}
+
+/// An archive entry, and where the uses of each string that names it start among the files.
+priv struct FileJob { entry: u64, starts: Vec<u64> }
+
+priv struct FileScan { scanned: u64, skipped: u64, hits: Vec<ReferenceHit> }
 
 /// Reads the binary XML files that resources name. Returns how many were read and skipped.
 priv fn scan_files(
-    a: Arsc, zip: ZipFile, targets: Set<u32>, mut files: Vec<FileUse>, mut hits: Vec<ReferenceHit>,
-) -> (u64, u64) fails { ResBad } {
+    a: Arsc, zip: TextArchive, targets: Set<u32>, labels: [Result<str, ResBad>], mut files: Vec<FileUse>, mut hits: Vec<ReferenceHit>,
+) -> (u64, u64) needs { std.tasks.Tasks } fails { ResBad } {
     files.sort_by { (x: FileUse, y: FileUse) -> std.Ordering => x.string.cmp(y.string) }
     // Where the uses of each string start in `files`, by the file name it holds.
     let by_name = Map.new<str, Vec<u64>>()
     for i in 0..files.len() {
         if i > 0 && files[i].string == files[i - 1].string { continue }
+        // No other letters have those of the extension as their lowercase.
+        if a.string_in_place(0, files[i].string)? is .Some(raw) {
+            if raw.len() < 4 || !std.bytes.eq_ignore_ascii_case(raw, raw.len() - 4, raw.len(), ".xml") { continue }
+        }
         let .Some(name) = a.string_plain(files[i].string)? else { continue }
         if !name.ends_with(".xml") && !full_lower(name).ends_with(".xml") { continue }
         let starts = by_name.get_cloned(name) ?? []
         starts.push(i)
         by_name.insert(name, starts)
     }
+    let jobs: Vec<FileJob> = []
+    for entry in 0..zip.entries.len() {
+        if by_name.get_view(zip.entries[entry].name) is .Some(starts) { jobs.push(FileJob { entry, starts: starts.to_owned() }) }
+    }
     let scanned: u64 = 0
     let skipped: u64 = 0
-    for i in 0..zip.entries.len() {
-        let .Some(starts) = by_name.get_view(zip.entries[i].name) else { continue }
-        for start in starts {
-            let bytes = zip.read(i) catch { ZipBad { .. } => fail layout_error() }
-            let doc = try binary_xml(bytes)
-            if doc is .Ok(x) {
-                scanned = scanned + 1
-                scan_document(a, x, zip.entries[i].name, files, start, targets, mut hits)?
-            } else { skipped = skipped + 1 }
-        }
+    let first = FirstFailure.new()
+    let parts = std.tasks.par_map_dynamic(jobs, 1) { job =>
+        first.unless(job.entry) { => try scan_file(a, zip, job, files, targets, labels) }
+    }
+    let done = all_or_first(move parts)?
+    for part in move done {
+        let FileScan { scanned: read, skipped: left, hits: found } = move part
+        scanned = scanned + read
+        skipped = skipped + left
+        for hit in move found { hits.push(move hit) }
     }
     (scanned, skipped)
+}
+
+priv fn scan_file(
+    a: Arsc, zip: TextArchive, job: FileJob, files: [FileUse], targets: Set<u32>, labels: [Result<str, ResBad>],
+) -> FileScan fails { ResBad } {
+    let out = FileScan { scanned: 0, skipped: 0, hits: [] }
+    let e = zip.entries[job.entry]
+    if !fits(zip.data, e.at, 30) || u32_of(zip.data, e.at) != LOCAL.to_u64() { fail layout_error() }
+    let bytes = read_entry(zip, job.entry) catch { ZipBad { .. } => fail layout_error() }
+    let x = binary_xml(bytes) catch {
+        ResBad { .. } => {
+            out.skipped = job.starts.len()
+            return out
+        }
+    }
+    for start in job.starts {
+        out.scanned = out.scanned + 1
+        scan_document(a, x, e.name, files, start, targets, labels, mut out.hits)?
+    }
+    out
 }
 
 priv fn binary_xml(bytes: [u8]) -> Xml fails { ResBad } {
@@ -252,7 +353,7 @@ priv fn binary_xml(bytes: [u8]) -> Xml fails { ResBad } {
 }
 
 priv fn scan_document(
-    a: Arsc, x: Xml, file: str, files: [FileUse], start: u64, targets: Set<u32>, mut hits: Vec<ReferenceHit>,
+    a: Arsc, x: Xml, file: str, files: [FileUse], start: u64, targets: Set<u32>, labels: [Result<str, ResBad>], mut hits: Vec<ReferenceHit>,
 ) -> () fails { ResBad } {
     // The first declaration of a namespace gives its prefix.
     let scopes: Vec<(u32, u32)> = []
@@ -283,10 +384,11 @@ priv fn scan_document(
                     let shown: Vec<str> = []
                     let i = start
                     while i < files.len() && files[i].string == files[start].string {
-                        if !shown.contains(files[i].label) {
-                            shown.push(files[i].label.clone())
+                        let label = label_at(labels, files[i].number)?
+                        if !shown.contains(label) {
+                            shown.push(label.to_owned())
                             hits.push(ReferenceHit {
-                                configuration: files[i].label.clone(), kind: "xml", name: file.clone(), id: .Some(hex_id(files[start].id)),
+                                configuration: label.to_owned(), kind: "xml", name: file.clone(), id: .Some(hex_id(files[start].id)),
                                 location: location.clone(), reference: reference.clone(),
                             })
                         }

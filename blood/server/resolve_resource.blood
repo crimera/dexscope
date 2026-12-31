@@ -40,7 +40,7 @@ priv enum ResourceRequest {
     Search { value: str, kind: Option<str> },
 }
 
-pub fn resolve_resource(_ctx: Ctx, args: Args) -> Answer needs { std.sys.Fs } fails { Failure } {
+pub fn resolve_resource(_ctx: Ctx, args: Args) -> Answer needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
     let apk = args.required_string(["apk"])?
     let request = resource_request(args)?
     match request {
@@ -51,7 +51,7 @@ pub fn resolve_resource(_ctx: Ctx, args: Args) -> Answer needs { std.sys.Fs } fa
     with_arsc(apk) { a, zip => try resource_answer(a, zip, apk, request) }?
 }
 
-priv fn resource_answer(a: Arsc, zip: ZipFile, apk: str, request: ResourceRequest) -> Answer fails { Failure } {
+priv fn resource_answer(a: Arsc, zip: ZipFile, apk: str, request: ResourceRequest) -> Answer needs { std.tasks.Tasks } fails { Failure } {
     try {
         match request {
             .One { query, how } => single_answer(a, apk, query, how)?
@@ -115,7 +115,7 @@ priv fn check_limit(limit: i32) -> () fails { Failure } {
     }
 }
 
-priv fn batch_answer(a: Arsc, apk: str, queries: [str], how: Lookup) -> Answer fails { ResBad, Failure } {
+priv fn batch_answer(a: Arsc, apk: str, queries: [str], how: Lookup) -> Answer needs { std.tasks.Tasks } fails { ResBad, Failure } {
     let found: Vec<Resource> = []
     let unmapped: Vec<str> = []
     for query in queries {
@@ -133,7 +133,7 @@ priv fn batch_answer(a: Arsc, apk: str, queries: [str], how: Lookup) -> Answer f
     Answer { json: o.done(), text: resources_text(found) }
 }
 
-priv fn single_answer(a: Arsc, apk: str, query: str, how: Lookup) -> Answer fails { ResBad, Failure } {
+priv fn single_answer(a: Arsc, apk: str, query: str, how: Lookup) -> Answer needs { std.tasks.Tasks } fails { ResBad, Failure } {
     let found = lookup_resources(a, apk, query, how)?
     let o = Obj.new()
     o.text("query", query)
@@ -483,7 +483,38 @@ priv fn ResourceMatcher.accepts(m: ResourceMatcher, text: str) -> bool {
     }
 }
 
-priv fn lookup_resources(a: Arsc, apk: str, query: str, how: Lookup) -> Vec<Resource> fails { ResBad, Failure } {
+/// `accepts` for UTF-8 text that is still in the file.
+priv fn ResourceMatcher.accepts_bytes(m: ResourceMatcher, raw: [u8]) -> bool {
+    let quick: Option<bool> = match m {
+        .Contains { text: query } => find_folded(raw, query, .Contains)
+        .Exact { text: query } => find_folded(raw, query, .Exact)
+        .Prefix { text: query } => find_folded(raw, query, .Prefix)
+        _ => .None
+    }
+    quick ?? m.accepts(std.text.from_utf8_lossy(raw))
+}
+
+/// Whether `raw`, which is UTF-8, in lowercase is, starts with, or contains `lowered`. None when that
+/// takes more than ASCII letters to tell.
+priv fn find_folded(raw: [u8], lowered: str, how: MatchMode) -> Option<bool> {
+    let query: [u8] = lowered
+    if query.len() == 0 { return .None }
+    if !std.bytes.is_ascii(query) { return if std.bytes.is_ascii(raw) { .Some(false) } else { .None } }
+    let found = match how {
+        .Contains => has_fold(raw, query)
+        .Exact => raw.len() == query.len() && std.bytes.eq_ignore_ascii_case(raw, 0, raw.len(), lowered)
+        _ => raw.len() >= query.len() && std.bytes.eq_ignore_ascii_case(raw, 0, query.len(), lowered)
+    }
+    if found || std.bytes.is_ascii(raw) { return .Some(found) }
+    // The dotted capital I and the kelvin sign are the only other letters whose lowercase has ASCII in it.
+    if std.bytes.find(raw, 0, raw.len(), b"\xc4\xb0") < raw.len() || std.bytes.find(raw, 0, raw.len(), b"\xe2\x84\xaa") < raw.len() {
+        return .None
+    }
+    .Some(false)
+}
+
+priv fn lookup_resources(a: Arsc, apk: str, query: str, how: Lookup) -> Vec<Resource>
+needs { std.tasks.Tasks } fails { ResBad, Failure } {
     let by = if how.by == .Auto { detect_lookup(query) } else { how.by }
     let matcher = resource_matcher(query, how.mode)?
     let out: Vec<Resource> = []
@@ -493,23 +524,78 @@ priv fn lookup_resources(a: Arsc, apk: str, query: str, how: Lookup) -> Vec<Reso
         if has_type(a, id, how.kind)? { out.push(resource_of(a, id, apk, unique_values(a, id)?)?) }
         return out
     }
-    for id in a.ids()? {
-        if out.len() >= how.limit { break }
-        if !has_type(a, id, how.kind)? { continue }
-        if by == .Name {
-            if a.name(id)? is .Some(name) { if matcher.accepts(name) { out.push(resource_of(a, id, apk, unique_values(a, id)?)?) } }
-            continue
+    let ids = a.ids()?
+    let runs = runs_of(ids.len(), IDS_PER_RUN)
+    // More runs each time, so that little is read in vain when the first ids are enough.
+    let next: u64 = 0
+    let width: u64 = 1
+    while next < runs.len() && out.len() < how.limit {
+        let end = std.num.min(next + width, runs.len())
+        let found = std.tasks.par_map_dynamic(runs[next..end], 1) { r => lookup_run(a, ids[r.from..r.to], matcher, by, how) }
+        for run in move found {
+            let LookupRun { hits, bad } = move run
+            for hit in move hits {
+                if out.len() >= how.limit { return out }
+                let LookupHit { id, values } = move hit
+                out.push(resource_of(a, id, apk, if by == .Name { unique_values(a, id)? } else { values })?)
+            }
+            if out.len() >= how.limit { return out }
+            if move bad is .Some(e) { fail e }
         }
-        let values: Vec<str> = []
-        for value in string_values(a, id)? { if matcher.accepts(value) && !values.contains(value) { values.push(value.clone()) } }
-        if values.len() > 0 && a.name(id)?.is_some() { out.push(resource_of(a, id, apk, move values)?) }
+        next = end
+        width = width * 4
+    }
+    out
+}
+
+/// A resource that a lookup accepts, with the values that match when it is by value.
+priv struct LookupHit { id: u32, values: Vec<str> }
+
+/// What one task found before it had enough or failed.
+priv struct LookupRun { hits: Vec<LookupHit>, bad: Option<ResBad> }
+
+priv fn lookup_run(a: Arsc, ids: [u32], matcher: ResourceMatcher, by: LookupBy, how: Lookup) -> LookupRun {
+    let out = LookupRun { hits: [], bad: .None }
+    try {
+        let entries: Vec<ConfigEntry> = []
+        for id in ids {
+            if out.hits.len() >= how.limit { break }
+            if !has_type(a, id, how.kind)? { continue }
+            if by == .Name {
+                if a.name(id)? is .Some(name) { if matcher.accepts_bytes(name) { out.hits.push(LookupHit { id, values: [] }) } }
+                continue
+            }
+            a.entries_into(id, mut entries)?
+            let values = matching_values(a, entries, matcher)?
+            if values.len() > 0 && a.is_named(entries[0])? { out.hits.push(LookupHit { id, values: move values }) }
+        }
+    } catch { e => { out.bad = .Some(e) } }
+    out
+}
+
+/// The strings of a resource that `matcher` accepts, each once.
+priv fn matching_values(a: Arsc, entries: [ConfigEntry], matcher: ResourceMatcher) -> Vec<str> fails { ResBad } {
+    let out: Vec<str> = []
+    for e in entries {
+        if !e.entry.complex && e.entry.value.kind == VALUE_STRING {
+            if a.string_in_place(e.owner, e.entry.value.data)? is .Some(raw) {
+                if matcher.accepts_bytes(raw) {
+                    let text = std.text.from_utf8_lossy(raw)
+                    if !out.contains(text) { out.push(move text) }
+                }
+                continue
+            }
+        }
+        let texts: Vec<str> = []
+        push_strings(a, e, mut texts, 0)?
+        for text in move texts { if matcher.accepts(text) && !out.contains(text) { out.push(move text) } }
     }
     out
 }
 
 priv fn has_type(a: Arsc, id: u32, kind: Option<str>) -> bool fails { ResBad } {
     let .Some(wanted) = kind else { return true }
-    if a.type_name(id)? is .Some(own) { equals_ignore_case(wanted, own) } else { false }
+    a.has_type_name(id, wanted)?
 }
 
 priv fn unique_values(a: Arsc, id: u32) -> Vec<str> fails { ResBad } {
@@ -580,7 +666,7 @@ priv fn hex_digit(c: u8) -> u64 { (if c <= '9' { c - '0' } else { (c | 0x20) - '
 // The `values` operation.
 
 /// The ids a `values` or `references` query names.
-priv fn target_resources(a: Arsc, query: str, apk: str) -> Vec<u32> fails { ResBad, Failure } {
+priv fn target_resources(a: Arsc, query: str, apk: str) -> Vec<u32> needs { std.tasks.Tasks } fails { ResBad, Failure } {
     let wanted = trim_space(query)
     if wanted.starts_with("@") { wanted = wanted[1..].clone() }
     // The package is a filter when it is one of the APK's, and else has no meaning here.
@@ -611,19 +697,30 @@ priv fn target_resources(a: Arsc, query: str, apk: str) -> Vec<u32> fails { ResB
         kind = .Some(wanted[0..at].clone())
         name = wanted[at + 1..].clone()
     }
-    let out: Vec<u32> = []
-    for id in a.ids()? {
-        let .Some(own) = a.name(id)? else { continue }
-        if !equals_ignore_case(name, own) || !has_type(a, id, kind)? { continue }
-        if package is .Some(wanted_package) { if a.package_name(id) != wanted_package { continue } }
-        out.push(id)
+    let ids = a.ids()?
+    let first = FirstFailure.new()
+    let found = std.tasks.par_map_dynamic(runs_of(ids.len(), IDS_PER_RUN), 1) { r =>
+        first.unless(r.from) { => try ids_called(a, ids[r.from..r.to], package, kind, name) }
     }
+    let out = flatten(all_or_first(move found)?)
     if out.len() == 0 {
         fail failure(
             "RESOURCE_NOT_FOUND", "Resource '$query' was not found in APK '$apk'.", "Check the resource name or use its numeric ID.",
         )
     }
     out.sort_by { (x: u32, y: u32) -> std.Ordering => x.to_i32().cmp(y.to_i32()) }
+    out
+}
+
+/// The ids of `ids` with this name, and type and package if given.
+priv fn ids_called(a: Arsc, ids: [u32], package: Option<str>, kind: Option<str>, name: str) -> Vec<u32> fails { ResBad } {
+    let out: Vec<u32> = []
+    for id in ids {
+        let .Some(own) = a.name(id)? else { continue }
+        if !equals_ignore_case(name, own) || !has_type(a, id, kind)? { continue }
+        if package is .Some(wanted_package) { if a.package_name(id) != wanted_package { continue } }
+        out.push(id)
+    }
     out
 }
 
@@ -654,7 +751,7 @@ priv fn layout_part(value: str) -> Option<LayoutPart> {
     .Some(LayoutPart { offset: "0x${upper[0]}", size: "0x${upper[1]}", crc: "0x${upper[2]}" })
 }
 
-priv fn values_answer(a: Arsc, apk: str, query: str, flatten: bool) -> Answer fails { ResBad, Failure } {
+priv fn values_answer(a: Arsc, apk: str, query: str, flatten: bool) -> Answer needs { std.tasks.Tasks } fails { ResBad, Failure } {
     let found: Vec<Detailed> = []
     for id in target_resources(a, query, apk)? { found.push(detailed_resource(a, id, flatten)?) }
     let items: Vec<str> = []
