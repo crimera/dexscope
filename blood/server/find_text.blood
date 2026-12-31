@@ -116,15 +116,24 @@ priv fn base_apk(z: TextArchive) -> Option<u64> {
 }
 
 priv fn read_entry(z: TextArchive, i: u64) -> Vec<u8> fails { ZipBad } {
+    let raw = packed_entry(z, i)?
+    let e = z.entries[i]
+    if e.method == 0 { return raw.to_vec() }
+    let out = inflate_exact(raw, e.size)?
+    if std.hash.crc32(out) != e.crc { fail ZipBad { what: "Invalid checksum" } }
+    out
+}
+
+/// The bytes of an entry as they are in the archive. Those of a stored one, its content, are checked.
+priv fn packed_entry(z: TextArchive, i: u64) -> [u8] fails { ZipBad } {
     let e = z.entries[i]
     if !fits(z.data, e.at, 30) { fail ZipBad { what: "invalid local file header" } }
     let from = e.at + 30 + u16_of(z.data, e.at + 26) + u16_of(z.data, e.at + 28)
     if !fits(z.data, from, e.packed) { fail ZipBad { what: "entry data is truncated" } }
     let raw = z.data[from..from + e.packed]
     if e.method != 0 && e.method != 8 { fail ZipBad { what: "unsupported compression method ${e.method}" } }
-    let out = if e.method == 0 { raw.to_vec() } else { inflate_exact(raw, e.size)? }
-    if std.hash.crc32(out) != e.crc { fail ZipBad { what: "Invalid checksum" } }
-    out
+    if e.method == 0 && std.hash.crc32(raw) != e.crc { fail ZipBad { what: "Invalid checksum" } }
+    raw
 }
 
 /// Searches the resource table of an archive. Without a readable table there are no hits and a note.
@@ -134,7 +143,15 @@ priv fn search_table(z: TextArchive, m: TextMatcher, limit: u64, mut notes: Vec<
         notes.push("string resources unavailable: resources.arsc is unreadable")
         return none
     }
-    let bytes = read_entry(z, at) catch {
+    // A stored table, as most are, is read where it is.
+    let inflated: Vec<u8> = []
+    let bytes = try {
+        let raw = packed_entry(z, at)?
+        if z.entries[at].method == 0 { raw } else {
+            inflated = read_entry(z, at)?
+            inflated.view_of()
+        }
+    } catch {
         ZipBad { what } => {
             notes.push("string resources unavailable: Could not decode resources.arsc: $what")
             return none
@@ -161,23 +178,40 @@ priv fn search_table(z: TextArchive, m: TextMatcher, limit: u64, mut notes: Vec<
 priv fn resource_name(t: ResTable, id: u32) -> Option<ResName> { t.name(id) catch { ResBad { .. } => .None } }
 
 /// The entries that hold the wanted strings, in pool order and then table order.
-priv fn uses_by_string(t: ResTable, wanted: [bool]) -> Vec<StringUse> fails { ResBad } {
+priv fn uses_by_string(t: ResTable, wanted: [bool]) -> Vec<StringUse> needs { std.tasks.Tasks } fails { ResBad } {
     let out = t.string_uses(wanted)?
     out.sort_by { (x: StringUse, y: StringUse) -> std.Ordering => x.string.cmp(y.string) }
     out
 }
 
+/// The pool strings one task looks at.
+priv const STRINGS_PER_RUN: u64 = 4096
+
+/// The strings of a part of the pool that match, with their positions. Damaged ones do not.
+priv fn matching_strings(t: ResTable, r: Run, m: TextMatcher) -> Vec<(u32, str)> {
+    let out: Vec<(u32, str)> = []
+    for i in r.from.to_u32()..r.to.to_u32() {
+        let raw = t.strings.in_place(t.data, i) catch { ResBad { .. } => continue }
+        if raw is .Some(b) {
+            let quick: Option<bool> = if m.exact { .Some(std.bytes.eq(b, m.needle)) } else { find_folded(b, m.lowered, .Contains) }
+            if quick == .Some(false) { continue }
+        }
+        let text = t.strings.text(t.data, i) catch { ResBad { .. } => continue }
+        if text is .Some(s) { if m.accepts(s) { out.push((i, s.clone())) } }
+    }
+    out
+}
+
 /// The matching `string` resources, best first: the exact text, then shorter values, then by name.
-priv fn string_hits(t: ResTable, m: TextMatcher) -> Vec<StringHit> fails { ResBad } {
+priv fn string_hits(t: ResTable, m: TextMatcher) -> Vec<StringHit> needs { std.tasks.Tasks } fails { ResBad } {
     let wanted = Vec.filled<bool>(t.strings.count.to_u64(), false)
     let texts: Map<u32, str> = Map.new()
-    for i in 0..wanted.len() {
-        let text = t.strings.text(t.data, i.to_u32()) catch { ResBad { .. } => .None }
-        if text is .Some(s) {
-            if !m.accepts(s) { continue }
-            wanted[i] = true
-            texts.insert(i.to_u32(), s)
-        }
+    let runs = runs_of(wanted.len(), STRINGS_PER_RUN)
+    let found = std.tasks.par_map_dynamic(runs, 1) { r => matching_strings(t, r, m) }
+    let matches = flatten(move found)
+    for (i, text) in move matches {
+        wanted[i.to_u64()] = true
+        texts.insert(i, move text)
     }
     let out: Vec<StringHit> = []
     let position: Map<u32, u64> = Map.new()
@@ -291,13 +325,14 @@ pub fn mentions_id(d: [u8], ids: [u32]) -> bool {
 }
 
 /// Names the views the uses are on, and the resources their files belong to.
-priv fn show_uses(t: ResTable, move uses: Vec<XmlUse>) -> Vec<ShownUse> fails { ResBad } {
+priv fn show_uses(t: ResTable, move uses: Vec<XmlUse>) -> Vec<ShownUse> needs { std.tasks.Tasks } fails { ResBad } {
     let out: Vec<ShownUse> = []
     if uses.len() == 0 { return out }
     let files: Set<str> = Set.new()
     for u in uses { let _ = files.insert(u.file.clone()) }
     let wanted = Vec.filled<bool>(t.strings.count.to_u64(), false)
     for i in 0..wanted.len() {
+        if !t.strings.may_start_with(t.data, i.to_u32(), "res/") { continue }
         let text = t.strings.text(t.data, i.to_u32()) catch { ResBad { .. } => .None }
         if text is .Some(s) { wanted[i] = s.starts_with("res/") && files.contains(s) }
     }

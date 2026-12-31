@@ -372,6 +372,14 @@ test "strings in place are the text" {
     assert by_text.is_err() && by_place.is_err()
 }
 
+test "a sparse type gives each of its indices once" {
+    let d: Vec<u8> = []
+    for index in [4u32, 2, 9, 2, 3] { put(mut d, index, 4) }
+    let ty = ResType { id: 1, len: 4, config_from: 0, config_to: 0, layout: .Sparse, index: 0, records: 5, entries: 0, end: 0 }
+    assert sparse_indices(d, ty) == [2, 3]
+    assert sparse_indices(d, ResType { records: 1, len: 5, ..ty }) == [4]
+}
+
 test "folding case in place agrees with lowercasing" {
     let texts = [
         "", "Cancel", "xcANCELx", "can", "Ca\u{212a}cel", "\u{130}stanbul", "\u{e9}Cancel", "\u{c9}cole", "OK \u{212a}", "\u{3a3}k",

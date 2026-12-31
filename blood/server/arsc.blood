@@ -234,31 +234,69 @@ priv fn entry_name(t: ResTable, package: u64, ty: ResType, i: u64) -> Option<Res
 @derive(Copy, Eq)
 pub struct StringUse { pub string: u32, pub id: u32, pub ty: ResType }
 
+/// Some entry indices of one configuration, as task `n` of a scan.
+@derive(Copy)
+priv struct TypeRun { n: u64, package: u64, ty: ResType, from: u64, to: u64 }
+
 /// The entries that hold a string for which `wanted`, indexed by string, is true, in table order.
 /// Reads every entry, so damage anywhere in the table fails the search.
-pub fn ResTable.string_uses(t: ResTable, wanted: [bool]) -> Vec<StringUse> fails { ResBad } {
-    let out: Vec<StringUse> = []
+pub fn ResTable.string_uses(t: ResTable, wanted: [bool]) -> Vec<StringUse> needs { std.tasks.Tasks } fails { ResBad } {
     let work: u64 = 0
     for package in t.packages { for ty in package.types { work = work + ty.len } }
     if work > MAX_LOOKUPS { fail res_invalid("resource table", TOO_MANY_ENTRIES) }
-    for p in 0..t.packages.len() {
-        let package = t.packages[p].id
-        for k in 0..t.packages[p].types.len() {
-            let ty = t.packages[p].types[k]
-            let kind = type_id(ty, t.packages[p].type_offset)
-            for i in 0..ty.len {
-                let .Some(e) = t.entry(ty, i)? else { continue }
-                if e.complex || e.value.kind != VALUE_STRING { continue }
-                if package > 255 { fail res_invalid("resource package", "package ID exceeds 255") }
-                if i > 0xffff { fail res_invalid("resource entry", "entry index exceeds 65535") }
-                if kind > 255 { fail res_invalid("resource type", "type ID plus package offset exceeds 255") }
-                let string = e.value.data
-                if string.to_u64() >= wanted.len() || !wanted[string.to_u64()] { continue }
-                out.push(StringUse { string, id: (package << 24) | (kind.to_u32() << 16) | i.to_u32(), ty })
+    let runs: Vec<TypeRun> = []
+    for package in 0..t.packages.len() {
+        for ty in t.packages[package].types {
+            // A sparse type is as large as its records, whatever it covers.
+            if ty.layout == .Sparse {
+                runs.push(TypeRun { n: runs.len(), package, ty, from: 0, to: ty.len })
+                continue
             }
+            for r in runs_of(ty.len, 4096) { runs.push(TypeRun { n: runs.len(), package, ty, from: r.from, to: r.to }) }
         }
     }
+    let first = FirstFailure.new()
+    flatten(all_or_first(std.tasks.par_map_dynamic(runs, 1) { r => first.unless(r.n) { => try string_uses_in(t, r, wanted) } })?)
+}
+
+priv fn string_uses_in(t: ResTable, r: TypeRun, wanted: [bool]) -> Vec<StringUse> fails { ResBad } {
+    let out: Vec<StringUse> = []
+    if r.ty.layout == .Sparse {
+        for i in sparse_indices(t.data, r.ty) { push_string_use(t, r, i, wanted, mut out)? }
+    } else {
+        for i in r.from..r.to { push_string_use(t, r, i, wanted, mut out)? }
+    }
     out
+}
+
+/// The indices that a sparse type can define, in order. A damaged one may repeat them or mix them up.
+priv fn sparse_indices(d: [u8], ty: ResType) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let sorted = true
+    for n in 0..ty.records {
+        let i = std.bytes.load_u16_le(d, ty.index + n * 4).to_u64()
+        if i >= ty.len { continue }
+        if out.len() > 0 && out[out.len() - 1] >= i { sorted = false }
+        out.push(i)
+    }
+    if !sorted {
+        out.sort()
+        out.dedup()
+    }
+    out
+}
+
+priv fn push_string_use(t: ResTable, r: TypeRun, i: u64, wanted: [bool], mut out: Vec<StringUse>) -> () fails { ResBad } {
+    let .Some(e) = t.entry(r.ty, i)? else { return }
+    if e.complex || e.value.kind != VALUE_STRING { return }
+    let package = t.packages[r.package].id
+    let kind = type_id(r.ty, t.packages[r.package].type_offset)
+    if package > 255 { fail res_invalid("resource package", "package ID exceeds 255") }
+    if i > 0xffff { fail res_invalid("resource entry", "entry index exceeds 65535") }
+    if kind > 255 { fail res_invalid("resource type", "type ID plus package offset exceeds 255") }
+    let string = e.value.data
+    if string.to_u64() >= wanted.len() || !wanted[string.to_u64()] { return }
+    out.push(StringUse { string, id: (package << 24) | (kind.to_u32() << 16) | i.to_u32(), ty: r.ty })
 }
 
 /// A simple value of a resource in one configuration.
