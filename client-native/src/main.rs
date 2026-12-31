@@ -11,7 +11,11 @@ use std::time::{Duration, Instant};
 mod dry_run_request;
 mod server;
 
-const VERSION: &str = "0.1.0";
+/// Set from the git tag by scripts/package-macos.sh.
+const VERSION: &str = match option_env!("DEXSCOPE_VERSION") {
+    Some(version) => version,
+    None => "0.0.0-dev",
+};
 const DEFAULT_FALLBACK_SOCKET_NAME: &str = "dexscope.sock";
 const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 120;
 /// For commands that rewrite or scan whole APKs.
@@ -874,6 +878,13 @@ pub(crate) fn get_server_command() -> Option<Command> {
         let p = PathBuf::from(bin.trim());
         if p.is_file() {
             return Some(Command::new(p));
+        }
+    }
+    // Release archives ship dexscope-server beside this binary, which may be symlinked onto PATH.
+    if let Ok(exe) = env::current_exe().and_then(fs::canonicalize) {
+        let sibling = exe.with_file_name("dexscope-server");
+        if sibling.is_file() {
+            return Some(Command::new(sibling));
         }
     }
     let home = env::var("HOME").unwrap_or_else(|_| ".".to_string());
