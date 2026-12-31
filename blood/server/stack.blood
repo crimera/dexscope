@@ -11,7 +11,7 @@ priv struct FrameLocation { offset: u32, text: str }
 priv struct FrameCandidate { signature: str, how: str, locations: Vec<FrameLocation> }
 
 /// `stack`: finds the methods and instructions behind the frames of an obfuscated stack trace.
-pub fn stack(ctx: Ctx, args: Args) -> Answer needs { std.sys.Fs } fails { Failure } {
+pub fn stack(ctx: Ctx, args: Args) -> Answer needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
     let apk = args.required_string(["apk"])?
     let text = args.required_string(["stack_trace", "text"])?
     if utf16_len(text) > MAX_STACK_LENGTH {

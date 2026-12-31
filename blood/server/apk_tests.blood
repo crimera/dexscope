@@ -1,8 +1,10 @@
 namespace server
 
+priv const LIMITS: Limits = Limits { entries: 4096, classes: 1000000 }
+
 test "a repository opens an APK once and lends it" {
-    provide { std.sys.Host } {
-        let repo = Repository.new(2, Limits { entries: 4096, classes: 1000000 })
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let repo = Repository.new(2, Limits { ..LIMITS })
         let missing = try repo.with_apk("/nonexistent/x.apk") { a => try first_class(a) }
         assert missing.is_err()
         Repository.close(move repo)
@@ -24,7 +26,7 @@ priv fn descriptors(a: Apk) -> Vec<str> {
 }
 
 test "an APK that is cleared or evicted stays readable until its request ends" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let repo = Repository.new(1, Limits { entries: 4096, classes: 1000000 })
         defer Repository.close(move repo)
         let before = repo.with_apk(OPCODES) { a => .Ok(descriptors(a)) }?
@@ -41,7 +43,7 @@ test "an APK that is cleared or evicted stays readable until its request ends" {
 }
 
 test "a load that fails leaves the open APKs alone" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.test.TempDir.new()?
         defer std.test.TempDir.close(move dir)?
         let whole = std.sys.Fs.read(OPCODES)?
@@ -58,5 +60,105 @@ test "a load that fails leaves the open APKs alone" {
         std.sys.Fs.write(bad, whole)?
         assert repo.with_apk(bad) { a => .Ok(descriptors(a)) }? == before
         assert repo.info().len() == 2
+    }
+}
+
+/// A DEX file that defines `names`, in that order.
+priv fn dex_of(names: [str]) -> Vec<u8> fails { dex.Bad } {
+    let d = dex.Dex {
+        version: 35, strings: [], types: [], protos: [], fields: [], methods: [], handles: [], call_sites: [], classes: [],
+    }
+    for i in 0..names.len() {
+        d.strings.push(dex.mutf8(names[i]))
+        d.types.push(i.to_u32())
+        d.classes.push(dex.Class {
+            ty: i.to_u32(), flags: 1, super: dex.NO_INDEX, interfaces: [], source: dex.NO_INDEX, annotations: [], static_fields: [],
+            instance_fields: [], direct_methods: [], virtual_methods: [],
+        })
+    }
+    dex.write(d)?
+}
+
+priv fn descriptor_of(entries: [Entry], c: ClassRef) -> [u8] {
+    let v: view view.Dex = entries[c.entry.to_u64()].dex
+    v.type_bytes(v.class(c.index).ty)
+}
+
+test "classes are in byte order, then in entry and file order" {
+    provide { std.tasks.PoolTasks } {
+        let files: Vec<Vec<str>> = [
+            ["Lcom/app/B;", "Lcom/app/A;", "La;", "Lcom/app/Same;", "Lé;"],
+            [],
+            ["Lcom/app/Same;", "L;", "L日本;", "L\u{1f600};", "Lcom/app/AA;"],
+            ["L\u{ffff};", "Lcom/ap;", "Lcom/app/Same;", "La;", "L\u{0};"],
+            ["Lzz;"],
+        ]
+        let entries: Vec<Entry> = []
+        for names in files { entries.push(Entry { name: "x", dex: view.open(dex_of(names)?)? }) }
+        // A name listed twice in one file, and one whose type does not exist.
+        for (entry, class, ty) in [(0u64, 1u64, 0u32), (2, 0, 9999)] {
+            let v = std.mem.take(mut entries[entry].dex.data)
+            let at = std.bytes.load_u32_le(v, 0x64).to_u64() + class * 32
+            for i in 0..4u64 { v[at + i] = (ty >> (i.to_u32() * 8) & 0xff).to_u8() }
+            entries[entry].dex = view.open(move v)?
+        }
+        let wanted: Vec<ClassRef> = []
+        for entry in 0..entries.len() {
+            for index in 0..entries[entry].dex.class_count { wanted.push(ClassRef { entry: entry.to_u32(), index }) }
+        }
+        wanted.sort_by { (a: ClassRef, b: ClassRef) -> std.Ordering => std.bytes.cmp(descriptor_of(entries, a), descriptor_of(entries, b)) }
+        assert wanted.len() == 16
+        assert sorted_classes(entries) == wanted
+        assert sorted_classes([]).len() == 0
+    }
+}
+
+/// What a test archive holds: a DEX file, one with a wrong checksum, one that is cut short, or text.
+priv enum Item { Good, BadChecksum, Cut, Text }
+
+/// Writes an archive of `items` and tells how opening it fails, or the names of its DEX entries.
+priv fn opened(dir: std.r#test.TempDir, items: [(str, Item)], limits: Limits) -> str
+needs { std.sys.Fs, std.tasks.Tasks } fails { dex.Bad, zip.Error, std.sys.IoError } {
+    let archive = zip.Archive.new()
+    for (name, item) in items {
+        let bytes = if item is .Text { std.bytes.of_str("dexter ".repeat(40)) } else { dex_of(["L$name;"])? }
+        if item is .Cut { bytes.truncate(0x70) }
+        archive.put(name, bytes, if name.len() % 2 == 0 { .Stored } else { .Deflated })?
+        if item is .BadChecksum {
+            let entry = zip.Archive.into_entries(move archive)
+            archive = zip.Archive.new()
+            for e in move entry {
+                if e.path == name { e.crc32 = e.crc32 ^ 1 }
+                archive.put_entry(move e)?
+            }
+        }
+    }
+    let path = dir.join("a.apk")?
+    std.sys.Fs.write(path, archive.to_bytes())?
+    let apk = load(path, "a.apk", limits) catch { f => return "${f.code}: ${f.message}" }
+    let names: Vec<str> = []
+    for e in apk.entries { names.push(e.name.clone()) }
+    close_apk(move apk)
+    std.text.join(names, " ")
+}
+
+test "the first bad entry of an archive is the one reported" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        // Any name will do, and the result is in name order.
+        assert opened(dir, [("z.bin", .Good), ("notes", .Text), ("classes.dex", .Good), ("res/a", .Good)], LIMITS)? == "classes.dex res/a z.bin"
+        let bad_b = "DEX_PARSE_FAILED: Could not read DEX entry 'b' in APK 'a.apk': Invalid checksum"
+        assert opened(dir, [("c", .Good), ("b", .BadChecksum), ("a", .BadChecksum)], LIMITS)? == bad_b
+        // An entry that cannot be read comes before one that cannot be parsed, wherever they are.
+        assert opened(dir, [("a", .Cut), ("c", .Good), ("b", .BadChecksum)], LIMITS)? == bad_b
+        assert opened(dir, [("d", .Cut), ("c", .Cut)], LIMITS)?.starts_with("DEX_PARSE_FAILED: Could not parse DEX entry 'c' ")
+        // Too many entries is reported at the first one over the limit.
+        let two = Limits { entries: 2, ..LIMITS }
+        let too_many = "INDEX_INPUT_TOO_LARGE: APK exceeds the configured DEX entries limit of 2 (observed at least 3)."
+        assert opened(dir, [("a", .Good), ("t", .Text), ("c", .Good)], two)? == "a c"
+        assert opened(dir, [("a", .Good), ("c", .Good), ("b", .BadChecksum), ("d", .Good)], two)? == too_many
+        assert opened(dir, [("a", .Good), ("b", .BadChecksum), ("c", .Good), ("d", .Good)], two)? == bad_b
+        assert opened(dir, [("t", .Text)], LIMITS)?.starts_with("NO_DEX: ")
     }
 }

@@ -2,7 +2,7 @@ namespace server
 
 /// `ctor_fields`: which constructor parameters end up in which fields. For every `iput` into a
 /// field of the class, the object must trace back to the receiver and the value to a parameter.
-pub fn ctor_fields(ctx: Ctx, args: Args) -> Answer needs { std.sys.Fs } fails { Failure } {
+pub fn ctor_fields(ctx: Ctx, args: Args) -> Answer needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
     let apk = args.required_string(["apk"])?
     let class = class_descriptor_argument(args)?
     if !class.starts_with("L") || !class.ends_with(";") {

@@ -10,7 +10,7 @@ pub fn is_index(command: str) -> bool {
 }
 
 /// Answers the `index_*` commands. There is no index on disk, so they report on the open APKs.
-pub fn index_command(ctx: Ctx, command: str, args: Args) -> Answer needs { std.sys.Fs } fails { Failure } {
+pub fn index_command(ctx: Ctx, command: str, args: Args) -> Answer needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
     match command {
         "index_stats" => index_stats(ctx, args)?
         "index_list" => index_list(ctx)
@@ -82,7 +82,7 @@ priv fn index_list(ctx: Ctx) -> Answer needs { std.sys.Fs } {
     answer(o.done(), text)
 }
 
-priv fn index_prewarm(ctx: Ctx, args: Args) -> Answer needs { std.sys.Fs } fails { Failure } {
+priv fn index_prewarm(ctx: Ctx, args: Args) -> Answer needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
     let name = args.required_string(["apk"])?
     let scopes = args.optional_string_list("scopes")? ?? []
     let (path, dex_count, class_count) = ctx.repo.with_apk(name) { a => .Ok((a.path.clone(), a.entries.len(), a.sorted.len())) }?

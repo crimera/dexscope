@@ -9,7 +9,7 @@ const DEFAULTS_PER_MASK: u64 = 32
 
 /// How to override a parameter at the start of a method: where the parameters are, which registers
 /// are safe to use, the masks that Kotlin adds for default arguments, and the code to insert.
-pub fn injection_report(ctx: Ctx, args: Args, class: str, signature: str) -> Answer needs { std.sys.Fs } fails { Failure } {
+pub fn injection_report(ctx: Ctx, args: Args, class: str, signature: str) -> Answer needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
     let apk = args.required_string(["apk"])?
     let target = register_int(args, "target_param_index")?
     let value = args.optional_string(["override_value"])? ?? args.optional_string(["override"])? ?? "0x0"

@@ -3,7 +3,7 @@ namespace server
 priv struct Expectation { pattern: str, regex: CompatRegex }
 
 /// `verify_hook`: whether a patched method has the instructions that patterns describe.
-pub fn verify_hook(ctx: Ctx, args: Args) -> Answer needs { std.sys.Fs } fails { Failure } {
+pub fn verify_hook(ctx: Ctx, args: Args) -> Answer needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
     let (class, method) = split_method_arguments(args, .None, ["method_signature", "method"])?
     let apk = args.required_string(["apk"])?
     let patterns = args.string_list("expect")?

@@ -10,7 +10,7 @@ const MAX_LISTED_METHODS: u64 = 64
 priv const VERIFY_BATCH: u64 = 64
 
 /// `verify_method`: checks the bytecode of one method, conservatively.
-pub fn verify_method(ctx: Ctx, args: Args) -> Answer needs { std.sys.Clock, std.sys.Fs } fails { Failure } {
+pub fn verify_method(ctx: Ctx, args: Args) -> Answer needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { Failure } {
     let (class, signature) = split_method_arguments(args, .None, ["method_signature", "method"])?
     let apk = args.required_string(["apk"])?
     let millis = args.strict_int("timeout_millis", DEFAULT_VERIFY_MILLIS)?
@@ -62,7 +62,7 @@ priv fn verify_one(
 }
 
 /// `verify_class`: the same for every method of a class.
-pub fn verify_class(ctx: Ctx, args: Args) -> Answer needs { std.sys.Clock, std.sys.Fs } fails { Failure } {
+pub fn verify_class(ctx: Ctx, args: Args) -> Answer needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { Failure } {
     let class = class_descriptor_argument(args)?
     let apk = args.required_string(["apk"])?
     let millis = args.strict_int("timeout_millis", DEFAULT_VERIFY_MILLIS)?

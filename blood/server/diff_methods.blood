@@ -29,7 +29,7 @@ priv struct DiffRequest {
 }
 
 /// `diff_methods`: compares the instructions of two methods, usually of two versions of an app.
-pub fn diff_methods(ctx: Ctx, args: Args) -> Answer needs { std.sys.Fs } fails { Failure } {
+pub fn diff_methods(ctx: Ctx, args: Args) -> Answer needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
     let r = diff_request(args)?
     ctx.repo.with_apk(r.source_apk) { a =>
         try {

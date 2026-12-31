@@ -57,7 +57,7 @@ priv fn class_flag_prefix(flags: u32, on: u64) -> str {
 priv struct ClassRequest { class: str, fields: bool, methods: bool, filter: Option<CompatRegex>, offset: i32, limit: i32 }
 
 /// One class declaration, its member lists, and one page of its methods.
-pub fn inspect_class(ctx: Ctx, args: Args) -> Answer needs { std.sys.Fs } fails { Failure } {
+pub fn inspect_class(ctx: Ctx, args: Args) -> Answer needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
     let apk = args.required_string(["apk"])?
     let class = smali_descriptor(args.required_string(["class_descriptor", "class", "descriptor"])?)
     let fields = args.bool("include_fields", true)?

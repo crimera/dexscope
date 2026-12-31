@@ -2,7 +2,7 @@ namespace server
 
 /// `enum`: the constants of an enum class by ordinal. Names and ordinals come from the constructor
 /// calls in the class initializer, so enums with obfuscated fields resolve too.
-pub fn enum_constants(ctx: Ctx, args: Args) -> Answer needs { std.sys.Fs } fails { Failure } {
+pub fn enum_constants(ctx: Ctx, args: Args) -> Answer needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
     let apk = args.required_string(["apk"])?
     let descriptor = class_descriptor_argument(args)?
     if !descriptor.starts_with("L") || !descriptor.ends_with(";") || descriptor.len() <= 2 || has_whitespace(descriptor) {

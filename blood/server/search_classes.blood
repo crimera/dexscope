@@ -25,7 +25,7 @@ priv struct Search {
 
 priv struct Page { lines: Vec<str>, total: u64 }
 
-pub fn search_classes(ctx: Ctx, args: Args) -> Answer needs { std.sys.Fs } fails { Failure } {
+pub fn search_classes(ctx: Ctx, args: Args) -> Answer needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
     let apk = args.required_string(["apk"])?
     let query = args.optional_string(["query"])?
     let mode = class_match(args.optional_string(["match_mode"])?)?

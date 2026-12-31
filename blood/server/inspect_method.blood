@@ -24,7 +24,7 @@ priv struct InsnRange { first: u64, last: u64 }
 priv struct InsnSelection { ranges: Vec<InsnRange>, next: Option<u64> }
 
 /// `inspect_method`: the registers of a method and a window of its instructions.
-pub fn inspect_method(ctx: Ctx, args: Args) -> Answer needs { std.sys.Fs } fails { Failure } {
+pub fn inspect_method(ctx: Ctx, args: Args) -> Answer needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
     let (class, method) = split_method_arguments(args, .None, ["method_signature", "method"])?
     let apk = args.required_string(["apk"])?
     let around = args.optional_int("around_offset")?

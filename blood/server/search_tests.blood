@@ -264,7 +264,7 @@ priv const RETURN_VOID: u8 = 0x0e
 /// The opcode of a three-unit instruction.
 priv const CUT_OFF: u8 = 0x14
 
-priv fn apk_of(move dexes: Vec<view.Dex>) -> Apk {
+priv fn apk_of(move dexes: Vec<view.Dex>) -> Apk needs { std.tasks.Tasks } {
     let entries: Vec<Entry> = []
     for d in move dexes { entries.push(Entry { name: "classes${entries.len()}.dex", dex: move d }) }
     let sorted = sorted_classes(entries)

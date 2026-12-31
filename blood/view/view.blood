@@ -112,15 +112,21 @@ pub fn open(move data: Vec<u8>) -> Dex fails { dex.Bad } {
     v
 }
 
-/// The MUTF-8 text of a string.
-pub fn Dex.string_bytes(v: Dex, i: u32) -> [u8] {
+/// Where the MUTF-8 text of a string starts and ends in `data`.
+pub fn Dex.string_span(v: Dex, i: u32) -> (u64, u64) {
     let d = v.data.view_of()
-    if i >= v.string_count { return d[0..0] }
+    if i >= v.string_count { return (0, 0) }
     let at = u32_at(d, v.strings + i.to_u64() * 4).to_u64()
     // The length in UTF-16 units comes first, as a LEB128 number.
     while at < d.len() && d[at] >= 0x80 { at = at + 1 }
-    if at >= d.len() { return d[0..0] }
-    d[at + 1..std.bytes.find_byte(d, at + 1, d.len(), 0)]
+    if at >= d.len() { return (0, 0) }
+    (at + 1, std.bytes.find_byte(d, at + 1, d.len(), 0))
+}
+
+/// The MUTF-8 text of a string.
+pub fn Dex.string_bytes(v: Dex, i: u32) -> [u8] {
+    let (from, to) = v.string_span(i)
+    v.data.view_of()[from..to]
 }
 
 pub fn Dex.string(v: Dex, i: u32) -> str { text(v.string_bytes(i)) }

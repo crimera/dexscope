@@ -6,7 +6,7 @@ const MAX_LISTED_REGISTERS: u64 = 64
 /// `analyze_registers`: the register frame of a method, with either the liveness at every
 /// instruction or a prediction of the patcher's register provider. A request with only override
 /// arguments gets the injection report instead.
-pub fn analyze_registers(ctx: Ctx, args: Args) -> Answer needs { std.sys.Fs } fails { Failure } {
+pub fn analyze_registers(ctx: Ctx, args: Args) -> Answer needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
     let (class, signature) = split_method_arguments(args, .None, ["method_signature", "method"])?
     let analysis = has_any(args, [
         "mode", "at_index", "at_offset_code_units", "exclude_registers", "exclude_registers_raw", "simulate_alloc", "liveness",

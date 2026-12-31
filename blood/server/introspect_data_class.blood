@@ -10,7 +10,7 @@ priv const MAX_LITERAL_UNITS: u64 = 4096
 
 priv struct DataLabel { label: str, literal: str }
 
-pub fn introspect_data_class(ctx: Ctx, args: Args) -> Answer needs { std.sys.Fs } fails { Failure } {
+pub fn introspect_data_class(ctx: Ctx, args: Args) -> Answer needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
     let (class, method) = split_method_arguments(args, .Some("toString()Ljava/lang/String;"), ["method_signature", "method"])?
     let apk = args.required_string(["apk"])?
     let labels = args.optional_string_list("labels")? ?? []

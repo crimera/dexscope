@@ -7,7 +7,7 @@ namespace server
 
 priv const MAX_SMALI_APKS: u64 = 32
 
-pub fn smali(ctx: Ctx, args: Args) -> Answer needs { std.sys.Fs } fails { Failure } {
+pub fn smali(ctx: Ctx, args: Args) -> Answer needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
     let apk = smali_apk(args)?
     let descriptor = smali_descriptor(args.required_string(["class_descriptor", "class", "descriptor"])?)
     ctx.repo.with_apk(apk) { a => try smali_answer(a, descriptor, apk) }?

@@ -4,7 +4,7 @@ const MAX_TRACE_DEPTH: u64 = 512
 const MAX_DEFINITIONS: u64 = 256
 
 /// `trace_arg`: where the value of a register at one instruction can come from.
-pub fn trace_arg(ctx: Ctx, args: Args) -> Answer needs { std.sys.Fs } fails { Failure } {
+pub fn trace_arg(ctx: Ctx, args: Args) -> Answer needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
     let (class, signature) = split_method_arguments(args, .None, ["method_signature", "method"])?
     let apk = args.required_string(["apk"])?
     let at_offset = args.optional_int("at_offset_code_units")?

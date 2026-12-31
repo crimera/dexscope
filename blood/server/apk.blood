@@ -105,8 +105,11 @@ pub fn configured_limits() -> Limits needs { std.sys.Env } {
     Limits { entries: if entries > 0 { entries } else { 4096 }, classes: if classes > 0 { classes } else { 1000000 } }
 }
 
+/// How many threads open one APK. More of them take more memory and CPU for little time.
+priv const LOAD_WORKERS: u64 = 8
+
 /// Opens the DEX entries of the APK, or of a bare DEX file, at `path`. `apk` is the name for messages.
-priv fn load(path: str, apk: str, limits: Limits) -> Apk needs { std.sys.Fs } fails { Failure } {
+priv fn load(path: str, apk: str, limits: Limits) -> Apk needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
     let raw = dex_buffers(path, apk, limits)?
     if raw.len() == 0 {
         fail failure("NO_DEX", "APK '$apk' does not contain DEX entries.", "Use an APK containing readable classes.dex entries.")
@@ -130,27 +133,79 @@ priv fn load(path: str, apk: str, limits: Limits) -> Apk needs { std.sys.Fs } fa
     Apk { path: apk.clone(), entries: move entries, sorted: move sorted, refs: Lazy.new() }
 }
 
-priv fn sorted_classes(entries: [Entry]) -> Vec<ClassRef> {
-    let out: Vec<ClassRef> = []
-    for entry in 0..entries.len() {
-        for index in 0..entries[entry].dex.class_count { out.push(ClassRef { entry: entry.to_u32(), index }) }
+/// A class and where its descriptor is in the DEX file, so that comparing two classes does not look the
+/// names up again. `head` is the first eight bytes of the name, which often decide.
+@derive(Copy)
+priv struct Named { head: u64, from: u64, to: u64, class: ClassRef }
+
+/// Sorts the classes of each entry, then merges the lists.
+priv fn sorted_classes(entries: [Entry]) -> Vec<ClassRef> needs { std.tasks.Tasks } {
+    let runs = std.tasks.for_n_bounded(entries.len(), LOAD_WORKERS) { entry => sorted_entry(entries, entry.to_u32()) }
+    // A heap of the first class of each list that is not in `out` yet. `next` is how far each list is.
+    let heap: Vec<Named> = []
+    let total: u64 = 0
+    for run in runs {
+        if run.len() > 0 { heap.push(run[0]) }
+        total = total + run.len()
     }
-    out.sort_by { (a: ClassRef, b: ClassRef) -> std.Ordering =>
-        let c = std.bytes.cmp(class_name(entries, a), class_name(entries, b))
-        if c != .Equal { return c }
-        if a.entry != b.entry { a.entry.cmp(b.entry) } else { a.index.cmp(b.index) }
+    heap.sort_by { (a: Named, b: Named) -> std.Ordering => by_name(entries, a, b) }
+    let next = Vec.filled<u64>(runs.len(), 1)
+    let out: Vec<ClassRef> = Vec.with_capacity<ClassRef>(total)
+    while heap.len() > 0 {
+        let class = heap[0].class
+        out.push(class)
+        let entry = class.entry.to_u64()
+        if next[entry] < runs[entry].len() {
+            heap[0] = runs[entry][next[entry]]
+            next[entry] = next[entry] + 1
+        } else {
+            heap[0] = heap[heap.len() - 1]
+            heap.truncate(heap.len() - 1)
+        }
+        sift_down(entries, mut heap)
     }
     out
 }
 
-priv fn class_name(entries: [Entry], c: ClassRef) -> [u8] {
-    let v: view view.Dex = entries[c.entry.to_u64()].dex
-    v.type_bytes(v.class(c.index).ty)
+/// Moves the first item down until none below it is smaller.
+priv fn sift_down(entries: [Entry], mut heap: Vec<Named>) {
+    let at: u64 = 0
+    while at * 2 + 1 < heap.len() {
+        let child = at * 2 + 1
+        if child + 1 < heap.len() && by_name(entries, heap[child + 1], heap[child]) == .Less { child = child + 1 }
+        if by_name(entries, heap[child], heap[at]) != .Less { return }
+        heap.swap(at, child)
+        at = child
+    }
+}
+
+priv fn sorted_entry(entries: [Entry], entry: u32) -> Vec<Named> {
+    let v: view view.Dex = entries[entry.to_u64()].dex
+    let out: Vec<Named> = Vec.with_capacity<Named>(v.class_count.to_u64())
+    for index in 0..v.class_count {
+        let (from, to) = v.string_span(v.type_string(v.class(index).ty))
+        let head: u64 = 0
+        for at in from..from + 8 { head = (head << 8) | (if at < to { v.data[at].to_u64() } else { 0 }) }
+        out.push(Named { head, from, to, class: ClassRef { entry, index } })
+    }
+    out.sort_by { (a: Named, b: Named) -> std.Ordering => by_name(entries, a, b) }
+    out
+}
+
+priv fn by_name(entries: [Entry], a: Named, b: Named) -> std.Ordering {
+    if a.head != b.head { return a.head.cmp(b.head) }
+    let c = std.bytes.cmp(name_bytes(entries, a), name_bytes(entries, b))
+    if c != .Equal { return c }
+    if a.class.entry != b.class.entry { a.class.entry.cmp(b.class.entry) } else { a.class.index.cmp(b.class.index) }
+}
+
+priv fn name_bytes(entries: [Entry], n: Named) -> [u8] {
+    entries[n.class.entry.to_u64()].dex.data.view_of()[n.from..n.to]
 }
 
 priv struct Raw { name: str, bytes: Vec<u8> }
 
-priv fn dex_buffers(path: str, apk: str, limits: Limits) -> Vec<Raw> needs { std.sys.Fs } fails { Failure } {
+priv fn dex_buffers(path: str, apk: str, limits: Limits) -> Vec<Raw> needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
     let zip = open_zip(path) catch {
         ZipBad { what } => {
             // A bare DEX file has no archive around it.
@@ -167,24 +222,33 @@ priv fn dex_buffers(path: str, apk: str, limits: Limits) -> Vec<Raw> needs { std
 
 priv fn starts_dex(bytes: [u8]) -> bool { std.bytes.starts_with(bytes, b"dex\n") }
 
-/// Every entry whose content starts like a DEX file, whatever its name.
-priv fn archive_buffers(zip: ZipFile, apk: str, limits: Limits) -> Vec<Raw> fails { Failure } {
+/// Every entry whose content starts like a DEX file, whatever its name. When several things are wrong,
+/// the one that comes first in the archive is reported.
+priv fn archive_buffers(zip: ZipFile, apk: str, limits: Limits) -> Vec<Raw> needs { std.tasks.Tasks } fails { Failure } {
+    let is_dex = std.tasks.for_n_bounded(zip.entries.len(), LOAD_WORKERS) { i =>
+        zip.entries[i].size >= 0x70 && !zip.entries[i].name.ends_with("/") && zip.starts_with(i, b"dex\n")
+    }
+    let found: Vec<u64> = []
+    for i in 0..is_dex.len() { if is_dex[i] { found.push(i) } }
+    // The entries within the limit are still read when there are too many: a damaged one comes first.
+    let buffers = std.tasks.for_n_bounded(std.num.min(found.len(), limits.entries), LOAD_WORKERS) { k => try dex_buffer(zip, found[k]) }
     let out: Vec<Raw> = []
-    for i in 0..zip.entries.len() {
-        if zip.entries[i].size < 0x70 || zip.entries[i].name.ends_with("/") { continue }
-        if !zip.starts_with(i, b"dex\n") { continue }
-        if out.len() >= limits.entries { fail too_large("DEX entries", limits.entries, out.len() + 1) }
-        let name = zip.entries[i].name.clone()
-        let bytes = zip.read(i) catch {
-            ZipBad { what } => fail failure(
-                "DEX_PARSE_FAILED", "Could not read DEX entry '$name' in APK '$apk': ${safe_message(what)}",
+    for buffer in move buffers {
+        let name = zip.entries[found[out.len()]].name.clone()
+        match move buffer {
+            .Ok(bytes) => out.push(Raw { name, bytes: move bytes })
+            .Err(bad) => fail failure(
+                "DEX_PARSE_FAILED", "Could not read DEX entry '$name' in APK '$apk': ${safe_message(bad.what)}",
                 "Replace or re-obtain the APK, then retry the search.",
             )
         }
-        out.push(Raw { name, bytes: move bytes })
     }
+    if found.len() > limits.entries { fail too_large("DEX entries", limits.entries, limits.entries + 1) }
     out
 }
+
+/// The bytes of the DEX file in entry `i`.
+priv fn dex_buffer(zip: ZipFile, i: u64) -> Vec<u8> fails { ZipBad } { zip.read(i)? }
 
 priv linear struct Cached { path: str, stamp: Stamp, apk: std.sync.Shared<Apk> }
 
@@ -217,14 +281,14 @@ pub fn Repository.clear(r: Repository) {
 /// a `Result` (`{ a => try work(a) }`) because the shared handle cannot lend to a closure that fails.
 pub fn Repository.with_apk<R>(
     r: Repository, path: str, f: (Apk) -> Result<R, Failure> from { f },
-) -> R needs { std.sys.Fs } fails { Failure } {
+) -> R needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
     let shared = r.share(path)?
     let result = shared.with(f)
     std.sync.Shared.release_with(move shared) { move a => close_apk(move a) }
     result?
 }
 
-priv fn Repository.share(r: Repository, name: str) -> std.sync.Shared<Apk> needs { std.sys.Fs } fails { Failure } {
+priv fn Repository.share(r: Repository, name: str) -> std.sync.Shared<Apk> needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
     let path = resolve(name)?
     let now = stamp(path)?
     r.cached.with { mut list =>
