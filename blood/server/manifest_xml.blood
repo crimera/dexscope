@@ -1,3 +1,4 @@
+// Copyright (C) 2026 Reseam contributors, AGPL-3.0-or-later.
 namespace server
 
 // The text of a decoded manifest: a single-quoted declaration, two-space indentation, one attribute

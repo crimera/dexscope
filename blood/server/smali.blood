@@ -1,3 +1,4 @@
+// Copyright (C) 2026 Reseam contributors, AGPL-3.0-or-later.
 namespace server
 
 // One class as baksmali 3.0 writes it with its default options. Input that baksmali answers with

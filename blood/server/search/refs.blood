@@ -1,3 +1,4 @@
+// Copyright (C) 2026 Reseam contributors, AGPL-3.0-or-later.
 namespace server
 
 /// What the scans need to know about each opcode byte: its units in the low three bits, the pool it

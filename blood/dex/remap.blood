@@ -1,3 +1,4 @@
+// Copyright (C) 2026 Reseam contributors, AGPL-3.0-or-later.
 namespace dex
 
 /// New index of every pool entry. An empty table leaves its pool as it is. While `marking`, every

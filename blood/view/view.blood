@@ -1,3 +1,4 @@
+// Copyright (C) 2026 Reseam contributors, AGPL-3.0-or-later.
 namespace view
 
 /// A DEX file read in place. Nothing is decoded until it is asked for, so an open file costs little

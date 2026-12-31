@@ -1,3 +1,4 @@
+// Copyright (C) 2026 Reseam contributors, AGPL-3.0-or-later.
 namespace server
 
 /// Why a binary XML document or a resource table cannot be read.

@@ -1,3 +1,4 @@
+// Copyright (C) 2026 Reseam contributors, AGPL-3.0-or-later.
 namespace server
 
 /// A method body as dexlib2 presents it: its instructions in code order, payloads included.

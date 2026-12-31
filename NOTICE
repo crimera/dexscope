@@ -8,7 +8,7 @@ licensed under the GNU Affero General Public License, version 3 or later,
 with additional terms under section 7. As those terms require, Dexscope
 preserves the following attribution:
 
-    Copyright (C) 2026 Cossale and Reseam contributors
+    Copyright (C) 2026 Reseam contributors
 
 Dexscope is a modified and separate work. It is not Reseam, is not presented
 as Reseam, and is not endorsed by the Reseam project. "Reseam" and its logos
@@ -18,7 +18,8 @@ Source files that contain code taken or adapted from Reseam keep Reseam's
 copyright notice in their headers, alongside any Dexscope notice.
 
 The native daemon bundles the Android framework resource tables found in
-client-native/assets/frameworks/android-NN.apk. They are the same tables that
+client-native/assets/frameworks/android-NN.apk. blood/server/arsc_frameworks.blood
+embeds the same tables, compressed. They are the same tables that
 ARSCLib (https://github.com/REAndroid/ARSCLib, Apache License 2.0) ships, and
 they are derived from the Android Open Source Project's framework-res
 resources (Copyright The Android Open Source Project, Apache License 2.0). The

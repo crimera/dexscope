@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Cossale and Reseam contributors. AGPL-3.0-or-later; see NOTICE.
+// Copyright (C) 2026 Reseam contributors. AGPL-3.0-or-later; see NOTICE.
 
 //! `find_text`: from text seen in an app's UI to the code that shows it.
 //!

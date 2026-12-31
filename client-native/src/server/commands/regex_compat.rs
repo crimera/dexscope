@@ -1,6 +1,6 @@
 //! Java-regex compatibility for the three regex-taking commands.
 //!
-//! Copyright (C) 2026 Cossale and Reseam contributors
+//! Copyright (C) 2026 Reseam contributors
 //!
 //! The Rust `regex` crate has no lookaround or back-references, which `java.util.regex` does. A
 //! pattern is compiled with `regex` first, so existing behaviour is unchanged, and only a pattern

@@ -1,6 +1,6 @@
 //! `xref --depth N`: a breadth-first caller tree with entry-point labels.
 //!
-//! Copyright (C) 2026 Cossale and Reseam contributors. This file reads DEX files through the
+//! Copyright (C) 2026 Reseam contributors. This file reads DEX files through the
 //! `reseam-dex` crate and is licensed AGPL-3.0-or-later.
 //!
 //! The tree builder (`build`) is generic over a `Graph`, so cycles, repeated nodes and the node

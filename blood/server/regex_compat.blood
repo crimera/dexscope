@@ -1,3 +1,4 @@
+// Copyright (C) 2026 Reseam contributors, AGPL-3.0-or-later.
 namespace server
 
 /// A pattern for the commands that take a regular expression. The linear engine runs it when it

@@ -1,3 +1,4 @@
+// Copyright (C) 2026 Reseam contributors, AGPL-3.0-or-later.
 namespace dex
 
 /// MUTF-8 to UTF-8. A lone surrogate becomes U+FFFD.

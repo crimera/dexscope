@@ -122,7 +122,7 @@ later](LICENSE). See [NOTICE](NOTICE) for third-party attributions.
 ### Credits
 
 Dexscope's native DEX and APK handling uses code from
-[Reseam](https://github.com/Reseam/reseam), Copyright (C) 2026 Cossale and
-Reseam contributors, licensed under AGPL-3.0-or-later with additional terms
-under section 7. Dexscope is a separate project and is not affiliated with
-or endorsed by Reseam.
+[Reseam](https://github.com/Reseam/reseam), Copyright (C) 2026 Reseam contributors,
+licensed under AGPL-3.0-or-later with additional terms under section 7.
+Dexscope is a separate project and is not affiliated with or endorsed by
+Reseam.

@@ -1,3 +1,4 @@
+// Copyright (C) 2026 Reseam contributors, AGPL-3.0-or-later.
 namespace dex
 
 priv struct MapItem { kind: u16, size: u32, off: u32 }
