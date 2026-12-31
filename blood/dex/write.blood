@@ -94,7 +94,7 @@ pub fn write(dex: Dex) -> Vec<u8> fails { Bad } {
     out.section(0x1001, lists.count, lists.start)
 
     put_annotations(mut out, dex, mut r, mut placed)?
-    let code = put_code(mut out, dex, mut r)?
+    let code = put_code(mut out, dex, mut r, p.strings.len() > 0x10000)?
 
     let values = Shared.at(out)
     for i in 0..dex.call_sites.len() {
@@ -335,12 +335,20 @@ priv fn collect_set(
 
 /// Writes debug info and code. Returns the code offset of every method in class order, direct
 /// methods first, with zero for none.
-priv fn put_code(mut out: Out, dex: Dex, mut r: Remap) -> Vec<u32> fails { Bad } {
+priv fn put_code(mut out: Out, dex: Dex, mut r: Remap, jumbo: bool) -> Vec<u32> fails { Bad } {
+    let wide = Map.new<u64, Code>()
+    if jumbo {
+        let n: u64 = 0
+        for c in dex.classes {
+            put_wide(mut wide, mut n, dex, c.direct_methods, r.strings)?
+            put_wide(mut wide, mut n, dex, c.virtual_methods, r.strings)?
+        }
+    }
     let infos = Shared.at(out)
     let debug: Vec<u32> = []
     for c in dex.classes {
-        put_debug(mut out, mut infos, mut debug, c.direct_methods, mut r)?
-        put_debug(mut out, mut infos, mut debug, c.virtual_methods, mut r)?
+        put_debug(mut out, mut infos, mut debug, wide, c.direct_methods, mut r)?
+        put_debug(mut out, mut infos, mut debug, wide, c.virtual_methods, mut r)?
     }
     out.section(0x2003, infos.count, infos.start)
     align4(mut out.buf)
@@ -348,17 +356,30 @@ priv fn put_code(mut out: Out, dex: Dex, mut r: Remap) -> Vec<u32> fails { Bad }
     let count: u32 = 0
     let offs: Vec<u32> = []
     for c in dex.classes {
-        put_bodies(mut out.buf, mut offs, mut count, debug, c.direct_methods, mut r)?
-        put_bodies(mut out.buf, mut offs, mut count, debug, c.virtual_methods, mut r)?
+        put_bodies(mut out.buf, mut offs, mut count, debug, wide, c.direct_methods, mut r)?
+        put_bodies(mut out.buf, mut offs, mut count, debug, wide, c.virtual_methods, mut r)?
     }
     out.section(0x2001, count, start)
     offs
 }
 
-priv fn put_debug(mut out: Out, mut infos: Shared, mut offs: Vec<u32>, methods: [Method], mut r: Remap) -> () fails { Bad } {
+/// Collects the bodies that need wider string operands, by method number as in `put_code`.
+priv fn put_wide(mut wide: Map<u64, Code>, mut n: u64, dex: Dex, methods: [Method], strings: [u32]) -> () fails { Bad } {
+    for m in methods {
+        if m.code is .Some(code) {
+            if widen_strings(code, dex, strings)? is .Some(w) { wide.insert(n, w) }
+        }
+        n = n + 1
+    }
+}
+
+priv fn put_debug(
+    mut out: Out, mut infos: Shared, mut offs: Vec<u32>, wide: Map<u64, Code>, methods: [Method], mut r: Remap,
+) -> () fails { Bad } {
     for m in methods {
         let off: u32 = 0
-        if m.code is .Some(code) {
+        if m.code is .Some(own) {
+            let code = wide.get_view(offs.len()) ?? own
             if code.debug.len() > 0 {
                 let item: Vec<u8> = []
                 let at: u64 = 0
@@ -371,11 +392,13 @@ priv fn put_debug(mut out: Out, mut infos: Shared, mut offs: Vec<u32>, methods: 
 }
 
 priv fn put_bodies(
-    mut out: Vec<u8>, mut offs: Vec<u32>, mut count: u32, debug: [u32], methods: [Method], mut r: Remap,
+    mut out: Vec<u8>, mut offs: Vec<u32>, mut count: u32, debug: [u32], wide: Map<u64, Code>, methods: [Method],
+    mut r: Remap,
 ) -> () fails { Bad } {
     for m in methods {
         let off: u32 = 0
-        if m.code is .Some(code) {
+        if m.code is .Some(own) {
+            let code = wide.get_view(offs.len()) ?? own
             align4(mut out)
             off = out.len().to_u32()
             put_body(mut out, code, debug[offs.len()], mut r)?
@@ -386,19 +409,31 @@ priv fn put_bodies(
 }
 
 priv fn put_body(mut out: Vec<u8>, code: Code, debug: u32, mut r: Remap) -> () fails { Bad } {
+    if tries_settled(code, r.types)? {
+        put_code_item(mut out, code, code.tries, code.handlers, debug, mut r)?
+    } else {
+        let list = settle_tries(code, r.types)?
+        put_code_item(mut out, code, list.tries, list.handlers, debug, mut r)?
+    }
+}
+
+priv fn put_code_item(
+    mut out: Vec<u8>, code: Code, tries: [Try], handlers: [Handler], debug: u32, mut r: Remap,
+) -> () fails { Bad } {
+    if tries.len() > 0xffff { fail Bad { at: tries.len(), what: "more than 65535 try ranges" } }
     out.push_u16_le(code.registers)
     out.push_u16_le(code.ins)
     out.push_u16_le(code.outs)
-    out.push_u16_le(code.tries.len().to_u16())
+    out.push_u16_le(tries.len().to_u16())
     out.push_u32_le(debug)
     out.push_u32_le(code.insns.len().to_u32())
     copy_insns(code.insns, mut r, mut out)?
-    if code.tries.len() == 0 { return }
+    if tries.len() == 0 { return }
     if code.insns.len() % 2 == 1 { out.push_u16_le(0) }
     let lists: Vec<u8> = []
     let offs: Vec<u64> = []
-    put_uleb(mut lists, code.handlers.len().to_u32())
-    for h in code.handlers {
+    put_uleb(mut lists, handlers.len().to_u32())
+    for h in handlers {
         offs.push(lists.len())
         let size = h.catches.len().to_i64()
         put_sleb(mut lists, if h.catch_all == NO_INDEX { size } else { -size })
@@ -408,7 +443,7 @@ priv fn put_body(mut out: Vec<u8>, code: Code, debug: u32, mut r: Remap) -> () f
         }
         if h.catch_all != NO_INDEX { put_uleb(mut lists, h.catch_all) }
     }
-    for t in code.tries {
+    for t in tries {
         out.push_u32_le(t.start)
         out.push_u16_le(t.count)
         within(t.handler, offs.len())?

@@ -34,6 +34,8 @@ pub struct Body {
     priv tries: Vec<BodyTry>,
     priv handlers: Vec<BodyHandler>,
     priv dirty: bool,
+    /// Instructions in the original code, which have the first slots.
+    priv decoded: u64,
 }
 
 priv fn resolve(b: Body, id: u32) -> u32 {
@@ -114,6 +116,18 @@ priv fn is_offset_format(fmt: Format) -> bool {
 
 priv fn signed32(insns: [u16], at: u64) -> i32 {
     (insns[at].to_u32() | (insns[at + 1].to_u32() << 16)).to_i32()
+}
+
+/// The slot of the instruction that covers `addr`, or of the end of the code.
+priv fn slot_before(starts: [u64], end: u32, addr: u32) -> u32 {
+    if addr >= end { return starts.len().to_u32() }
+    let low: u64 = 0
+    let high = starts.len()
+    while high - low > 1 {
+        let mid = (low + high) / 2
+        if starts[mid] <= addr.to_u64() { low = mid } else { high = mid }
+    }
+    low.to_u32()
 }
 
 /// Decodes a code item into an editable body.
@@ -203,7 +217,7 @@ pub fn Body.decode(code: Code) -> Body fails { Bad } {
 
     let body = Body {
         registers: code.registers, ins: code.ins, slots: move slots, order: move order, redirect: move redirect,
-        tries: [], handlers: [], dirty: true,
+        tries: [], handlers: [], dirty: true, decoded: count,
     }
     // Switches and fill-array-data refer to payloads; resolve payload element targets from the
     // referring switch's address.
@@ -250,35 +264,16 @@ pub fn Body.decode(code: Code) -> Body fails { Bad } {
         }
     }
 
+    // dexlib2 moves an address inside an instruction back to its start.
     for t in code.tries {
-        let start = match addr_slot.get_view(t.start) {
-            .Some(s) => s,
-            .None => fail Bad { at: t.start.to_u64(), what: "try start is not an instruction" },
-        }
-        let end_addr = t.start + t.count.to_u32()
-        let end = match addr_slot.get_view(end_addr) {
-            .Some(s) => s,
-            .None => fail Bad { at: end_addr.to_u64(), what: "try end is not an instruction" },
-        }
+        let start = slot_before(starts, end_addr, t.start)
+        let end = slot_before(starts, end_addr, t.start + t.count.to_u32())
         body.tries.push(BodyTry { start, end, handler: t.handler })
     }
     for h in code.handlers {
         let catches: Vec<BodyCatch> = []
-        for c in h.catches {
-            let addr = match addr_slot.get_view(c.addr) {
-                .Some(s) => s,
-                .None => fail Bad { at: c.addr.to_u64(), what: "handler is not an instruction" },
-            }
-            catches.push(BodyCatch { ty: c.ty, addr })
-        }
-        let catch_all: u32 = if h.catch_all == NO_INDEX {
-            NO_LOC
-        } else {
-            match addr_slot.get_view(h.catch_all) {
-                .Some(s) => s,
-                .None => fail Bad { at: h.catch_all.to_u64(), what: "handler is not an instruction" },
-            }
-        }
+        for c in h.catches { catches.push(BodyCatch { ty: c.ty, addr: slot_before(starts, end_addr, c.addr) }) }
+        let catch_all: u32 = if h.catch_all == NO_INDEX { NO_LOC } else { slot_before(starts, end_addr, h.catch_all) }
         body.handlers.push(BodyHandler { catches: move catches, catch_all })
     }
     body
@@ -470,9 +465,9 @@ priv fn fix(mut b: Body) -> () fails { Bad } {
                     let prev_index = i - 1
                     let prev_id = b.order[prev_index]
                     if is_nop_insn(b.slots[prev_id.to_u64()].insn) {
+                        // The next instruction is at `i` now.
                         remove_at(mut b, prev_index)
                         changed = true
-                        i = i + 1
                         continue
                     } else {
                         insert_at(mut b, i, new_plain([0]))
@@ -642,6 +637,11 @@ pub fn Body.replace_units(mut b: Body, index: u64, units: [u16]) fails { Bad } {
     }
     replace_at(mut b, index, insn)
     b.dirty = true
+}
+
+/// Where each instruction of the decoded code is now.
+priv fn moved_starts(b: Body) -> Vec<u32> {
+    [addr_of(b, id.to_u32()) for id in 0..b.decoded]
 }
 
 priv fn push_i32(mut out: Vec<u16>, v: i64) {

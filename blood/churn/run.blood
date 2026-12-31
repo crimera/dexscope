@@ -161,7 +161,10 @@ pub fn run(move a: App, patched: Option<App>, r: ChurnRequest) -> ChurnResult fa
             append: has(modes, "append-i"), prepend: has(modes, "prepend-param"), swap: has(modes, "swap"),
             hoist: has(modes, "hoist"), nop: has(modes, "nop"),
         }
-        code = edit_code(mut a, scope, wanted, r.seed)?
+        code = edit_code(mut a, scope, wanted, r.seed) catch {
+            Failure { code, message } => fail Failure { code: code.clone(), message: message.clone() }
+            dex.Bad { at, what } => fail unwritable("$what at $at")
+        }
         for c in code.classes { touched_classes.insert(c) }
         mutated_methods = mutated_methods + code.edited_methods
     }
@@ -193,7 +196,9 @@ pub fn run(move a: App, patched: Option<App>, r: ChurnRequest) -> ChurnResult fa
     apply_renames(mut a, map)
     for i in 0..a.units.len() {
         if !a.units[i].changed { continue }
-        a.units[i].raw = dex.write(a.units[i].dex)?
+        a.units[i].raw = dex.write(a.units[i].dex) catch {
+            dex.Bad { at, what } => fail unwritable("${a.units[i].name}: $what at $at")
+        }
     }
     let output = App.new()
     for u in a.units {
@@ -212,6 +217,11 @@ pub fn run(move a: App, patched: Option<App>, r: ChurnRequest) -> ChurnResult fa
     }
     result.units = move units
     result
+}
+
+/// The input was readable, so what failed is the edited form, which often exceeds a DEX limit.
+priv fn unwritable(why: str) -> Failure {
+    Failure { code: "CHURN_FAILED", message: "Could not write the churned DEX files: $why." }
 }
 
 priv fn rename_table(names: [Rename]) -> Map<u32, u32> {

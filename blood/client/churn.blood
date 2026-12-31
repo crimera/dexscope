@@ -42,6 +42,7 @@ priv fn recovery(f: churn.Failure) -> str {
         } else {
             "Provide an existing readable APK/container path on disk."
         }
+        "CHURN_FAILED" => "Narrow --scope or run the modes separately."
         "NOTHING_TOUCHED" => "Pass the same APK version after patching, and check --scope."
         "APK_PARSE_FAILED" => "Provide a readable APK file."
         "NO_DEX_FOUND" => "Pass a plain APK. Extract the base APK from .apkm or .xapk containers first."

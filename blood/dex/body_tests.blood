@@ -101,3 +101,80 @@ test "body try ranges move after insertions" {
     assert out.handlers[0].catches[0].addr == 4
 }
 
+
+priv fn caught(tries: [Try], handlers: [Handler]) -> TryList fails { Bad } {
+    let code = Code { registers: 4, ins: 0, outs: 0, insns: [], tries: tries.to_vec(), handlers: handlers.to_vec(), debug: [] }
+    // Types 1 and 2 are one type in the new pool.
+    let types: [u32; 4] = [0, 1, 1, 2]
+    if tries_settled(code, types)? { TryList { tries: code.tries.clone(), handlers: code.handlers.clone() } } else { settle_tries(code, types)? }
+}
+
+priv fn catching(ty: u32, addr: u32) -> Handler {
+    Handler { catches: [Catch { ty, addr }], catch_all: NO_INDEX }
+}
+
+test "touching tries with equal handlers are merged" {
+    let out = caught(
+        [Try { start: 0, count: 2, handler: 0 }, Try { start: 2, count: 3, handler: 1 }, Try { start: 6, count: 1, handler: 1 }],
+        [catching(1, 9), catching(2, 9)],
+    )?
+    assert out.tries.len() == 2 && out.handlers.len() == 1
+    assert out.tries[0] == Try { start: 0, count: 5, handler: 0 }
+    assert out.tries[1] == Try { start: 6, count: 1, handler: 0 }
+}
+
+test "touching tries with different handlers stay apart" {
+    let out = caught(
+        [Try { start: 0, count: 2, handler: 0 }, Try { start: 2, count: 3, handler: 1 }],
+        [catching(1, 9), catching(1, 8)],
+    )?
+    assert out.tries.len() == 2 && out.tries[1].handler == 1
+}
+
+test "overlapping tries are split and the first catch of a type wins" {
+    let out = caught(
+        [Try { start: 2, count: 4, handler: 0 }, Try { start: 0, count: 4, handler: 1 }],
+        [catching(1, 9), Handler { catches: [Catch { ty: 2, addr: 8 }, Catch { ty: 3, addr: 7 }], catch_all: NO_INDEX }],
+    )?
+    assert out.tries.len() == 3
+    assert out.tries[0].start == 0 && out.tries[1].start == 2 && out.tries[2].start == 4
+    let middle = out.handlers[out.tries[1].handler.to_u64()].catches.view_of()
+    assert middle.len() == 2 && middle[0].addr == 9 && middle[1].addr == 7
+    assert out.handlers[out.tries[2].handler.to_u64()].catches.len() == 1
+}
+
+test "a try without handlers is dropped" {
+    let out = caught([Try { start: 0, count: 2, handler: 0 }], [Handler { catches: [], catch_all: NO_INDEX }])?
+    assert out.tries.len() == 0
+}
+
+test "a string index past 16 bits widens const-string and moves the rest of the body" {
+    let insns: Vec<u16> = [
+        0x012b, 6, 0, // packed-switch
+        0x021a, 0, // const-string v2
+        0x000e,
+        0x0100, 1, 5, 0, 3, 0, // targets the const-string
+    ]
+    let code = Code {
+        registers: 4, ins: 0, outs: 0, insns,
+        tries: [Try { start: 3, count: 2, handler: 0 }], handlers: [Handler { catches: [], catch_all: 5 }],
+        // Lines at 0 and 3, a local that ends inside the const-string, then one that ends and a line at 5.
+        debug: [1, 1, 1, 0x0e, 0x3b, 1, 1, 5, 2, 1, 1, 5, 3, 0x0f, 0],
+    }
+    let narrow: [u32; 1] = [0xffff]
+    assert widen_strings(code, empty_dex(), narrow)? is .None
+    let wide: [u32; 1] = [0x10000]
+    let .Some(out) = widen_strings(code, empty_dex(), wide)? else { fail Bad { at: 0, what: "not widened" } }
+    let expected: [u16; 14] = [0x012b, 8, 0, 0x021b, 0, 0, 0x000e, 0, 0x0100, 1, 5, 0, 3, 0]
+    assert out.insns.len() == 14
+    for i in 0..14u64 { assert out.insns[i] == expected[i] }
+    assert out.tries[0].start == 3 && out.tries[0].count == 3 && out.handlers[0].catch_all == 6
+    let debug: [u8; 13] = [1, 1, 1, 0x0e, 0x3b, 5, 2, 1, 3, 5, 3, 0x0f, 0]
+    assert std.bytes.eq(out.debug, debug)
+}
+
+test "a debug line that no longer fits one byte gets its own address step" {
+    // One line at 0 and one at 16, which moves to 18.
+    let out = move_debug([1, 0, 0x0e, 0xfe, 0], [0, 16], [0, 18])?
+    assert std.bytes.eq(out, [1, 0, 0x0e, 1, 18, 0x0e, 0])
+}
