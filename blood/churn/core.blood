@@ -194,6 +194,14 @@ pub fn Unit.read(name: str, move raw: Vec<u8>, mut s: Symbols) -> Unit fails { d
     u
 }
 
+/// A finished file, without a model.
+pub fn Unit.written(name: str, move raw: Vec<u8>, changed: bool) -> Unit {
+    let u = Unit.empty(name, 35)
+    u.raw = move raw
+    u.changed = changed
+    u
+}
+
 /// A unit for reading only: it has no `raw` and cannot find or add pool entries.
 pub fn Unit.from_dex(name: str, move parsed: dex.Dex, mut s: Symbols) -> Unit fails { dex.Bad } {
     let u = Unit.empty(name, 35)

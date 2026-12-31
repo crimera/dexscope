@@ -194,28 +194,25 @@ pub fn run(move a: App, patched: Option<App>, r: ChurnRequest) -> ChurnResult fa
 
     let text = map.encode(a.symbols)
     apply_renames(mut a, map)
-    for i in 0..a.units.len() {
-        if !a.units[i].changed { continue }
-        a.units[i].raw = dex.write(a.units[i].dex) catch {
-            dex.Bad { at, what } => fail unwritable("${a.units[i].name}: $what at $at")
+    // The written bytes are all that counts from here on, so each model goes once its file is written.
+    let App { units, .. } = move a
+    let written: Vec<Unit> = []
+    for u in move units {
+        let raw = if u.changed {
+            dex.write(u.dex) catch { dex.Bad { at, what } => fail unwritable("${u.name}: $what at $at") }
+        } else {
+            std.mem.take(mut u.raw)
         }
+        written.push(Unit.written(u.name, move raw, u.changed))
     }
-    let output = App.new()
-    for u in a.units {
-        let copy = Unit.read(u.name, u.raw.clone(), mut output.symbols)?
-        copy.changed = u.changed
-        output.add(move copy)
-    }
-    let missing = unresolved_references(output)
+    let Checked { missing, invalid_registers: invalid } = check_written(written, edits_code)?
     let unresolved: u64 = if missing.len() > broken_before { missing.len() - broken_before } else { 0 }
-    let invalid: u64 = if edits_code { invalid_registers(output)? } else { 0 }
-    let App { units, .. } = move output
     let result = ChurnResult {
         units: [], map: text, modes, scopes, mutated_classes: touched_classes.len(), mutated_methods, counts: move counts,
         unresolved, samples: if unresolved == 0 { [] } else { missing.slice(0, std.num.min(missing.len(), 10)) },
         invalid_registers: invalid,
     }
-    result.units = move units
+    result.units = move written
     result
 }
 

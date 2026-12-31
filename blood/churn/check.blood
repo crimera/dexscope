@@ -1,21 +1,39 @@
 namespace churn
 
-/// Registers out of range and calls whose argument count does not match the callee, over the classes
-/// that load.
-pub fn invalid_registers(a: App) -> u64 fails { dex.Bad } {
+priv struct Checked { missing: Vec<str>, invalid_registers: u64 }
+
+/// Reads the written DEX files back in full, one at a time, and keeps only what `unresolved_references` needs.
+/// Registers count only if `code`.
+priv fn check_written(units: [Unit], code: bool) -> Checked fails { dex.Bad } {
+    let a = App.new()
+    let invalid: u64 = 0
+    for written in units {
+        let raw = written.raw.view_of()
+        let u = Unit.from_dex(written.name, dex.read_pools(raw)?, mut a.symbols)?
+        for i in 0..dex.class_count(raw)? {
+            u.dex.classes.push(dex.read_class_lean(raw, i)?)
+        }
+        a.add(move u)
+        let unit = a.units.len() - 1
+        for class in 0..a.units[unit].dex.classes.len() {
+            if code { invalid = invalid + invalid_registers(a, Home { unit, class })? }
+            for m in mut a.units[unit].dex.classes[class].direct_methods { m.code = .None }
+            for m in mut a.units[unit].dex.classes[class].virtual_methods { m.code = .None }
+        }
+    }
+    Checked { missing: unresolved_references(a), invalid_registers: invalid }
+}
+
+/// Registers out of range and calls whose argument count does not match the callee, in a class that loads.
+priv fn invalid_registers(a: App, h: Home) -> u64 fails { dex.Bad } {
     let count: u64 = 0
-    for unit in 0..a.units.len() {
-        let u = a.units[unit]
-        for class in 0..u.dex.classes.len() {
-            if !a.is_loaded(Home { unit, class }) { continue }
-            let c = u.dex.classes[class]
-            for at in 0..method_count(c) {
-                let m = method_at(c, at)
-                if m.code is .Some(code) {
-                    let incoming = a.symbols.incoming(u.methods[m.id.to_u64()], m.flags)
-                    count = count + invalid_in(u, a.symbols, code, incoming)?
-                }
-            }
+    if !a.is_loaded(h) { return count }
+    let u = a.units[h.unit]
+    let c = a.class(h)
+    for at in 0..method_count(c) {
+        let m = method_at(c, at)
+        if m.code is .Some(code) {
+            count = count + invalid_in(u, a.symbols, code, a.symbols.incoming(u.methods[m.id.to_u64()], m.flags))?
         }
     }
     count

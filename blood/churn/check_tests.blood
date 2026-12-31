@@ -1,0 +1,109 @@
+namespace churn
+
+/// The check of written files as it was when it read them all back into the full model.
+priv fn check_fully(units: [Unit]) -> str {
+    try {
+        let a = App.new()
+        for u in units { a.add(Unit.read(u.name, u.raw.clone(), mut a.symbols)?) }
+        let invalid: u64 = 0
+        for unit in 0..a.units.len() {
+            for class in 0..a.units[unit].dex.classes.len() { invalid = invalid + invalid_registers(a, Home { unit, class })? }
+        }
+        "${unresolved_references(a)} $invalid"
+    } catch { dex.Bad { .. } => "refused" }
+}
+
+priv fn check(units: [Unit]) -> str {
+    try {
+        let found = check_written(units, true)?
+        "${found.missing} ${found.invalid_registers}"
+    } catch { dex.Bad { .. } => "refused" }
+}
+
+/// Whether both checks can run on a file: an index past its pool, or code that ends in the middle of an instruction,
+/// ends the process in either.
+priv fn runs(raw: [u8]) -> bool {
+    try {
+        let d = dex.read(raw)?
+        for c in d.classes {
+            if c.ty.to_u64() >= d.types.len() || (c.super != dex.NO_INDEX && c.super.to_u64() >= d.types.len()) { return false }
+            for t in c.interfaces { if t.to_u64() >= d.types.len() { return false } }
+            for at in 0..field_count(c) { if field_at(c, at).id.to_u64() >= d.fields.len() { return false } }
+            for at in 0..method_count(c) {
+                let m = method_at(c, at)
+                if m.id.to_u64() >= d.methods.len() { return false }
+                if m.code is .Some(code) {
+                    for i in dex.starts(code.insns)? {
+                        let op = (code.insns[i] & 0xff).to_u8()
+                        if (is_static_invoke(op) || is_direct_invoke(op)) && code.insns[i + 1].to_u64() >= d.methods.len() { return false }
+                    }
+                }
+            }
+        }
+        true
+    } catch { dex.Bad { what, .. } => what != "truncated instruction" }
+}
+
+/// Adds what the fixtures lack: annotations, a static value, and debug info.
+priv fn decorated(raw: [u8]) -> Vec<u8> fails { dex.Bad } {
+    let d = dex.read(raw)?
+    let note = dex.Annotation { visibility: 1, body: [0, 1, 0, 0x04, 5] }
+    d.fields.push(dex.FieldId { class: d.classes[0].ty, ty: 0, name: 0 })
+    let field = dex.Field { id: (d.fields.len() - 1).to_u32(), flags: 8, value: [0x17, 1], annotations: [note.clone()] }
+    d.classes[0].annotations = [note.clone()]
+    d.classes[0].static_fields.push(move field)
+    for c in mut d.classes {
+        for m in mut c.direct_methods {
+            m.annotations = [note.clone()]
+            m.param_annotations = [[note.clone()]]
+            if m.code is .Some(code) {
+                let traced = code.clone()
+                traced.debug = [1, 1, 0, 3, 0, 1, 1, 9, 1, 14, 0]
+                m.code = .Some(move traced)
+            }
+        }
+    }
+    dex.write(d)?
+}
+
+test "the check of written files finds what reading them back in full finds" {
+    provide { std.sys.Host } {
+        let roll: u64 = 1
+        let kinds = Set.new<u16>()
+        let refused: u64 = 0
+        let faulty: u64 = 0
+        for name in ["base", "compose", "merged", "switch"] {
+            let made = churn_fixture(name, ["stress"])?
+            made.result.units[0].raw = decorated(made.result.units[0].raw)?
+            let good = made.result.units[0].raw.view_of()
+            let clean = check(made.result.units)
+            assert clean != "refused" && clean == check_fully(made.result.units)
+            // Damage every kind of section: header, pools, class data, code, debug info, annotations, values, map.
+            let map: u64 = 0x34
+            map = dex.get_u32(good, mut map)?.to_u64()
+            let items = dex.get_u32(good, mut map)?.to_u64()
+            for item in 0..items {
+                let at = map + item * 12
+                let start = std.bytes.load_u32_le(good, at + 8).to_u64()
+                let end = if item + 1 < items { std.bytes.load_u32_le(good, at + 20).to_u64() } else { good.len() }
+                kinds.insert(std.bytes.load_u16_le(good, at))
+                for _ in 0..40u64 {
+                    roll = (roll * 48271) % 2147483647
+                    let bad = good.to_vec()
+                    let hit = start + (roll / 16) % (end - start)
+                    bad[hit] = if roll % 3 == 0 { (roll / 7 % 256).to_u8() } else { bad[hit] ^ (1u8 << (roll / 5 % 8).to_u8()) }
+                    if !runs(bad) { continue }
+                    let units = [Unit.written(u.name, u.raw.clone(), true) for u in made.result.units]
+                    units[0].raw = move bad
+                    let want = check_fully(units)
+                    assert check(units) == want
+                    if want == "refused" { refused = refused + 1 } else if want != clean { faulty = faulty + 1 }
+                }
+            }
+        }
+        for kind in [0u16, 1, 2, 3, 4, 5, 6, 0x1000, 0x1001, 0x1002, 0x1003, 0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005, 0x2006] {
+            assert kinds.contains(kind)
+        }
+        assert refused > 100 && faulty > 50
+    }
+}
