@@ -3,43 +3,52 @@
 Measured 2026-12-31 with Blood 0.0.28 on an Apple silicon Mac with 10 cores and 16 GB of memory. "Kotlin" is the
 JVM implementation, run without a daemon and with `-Xmx4g`.
 
-## `hook-diff`
+## `churn` and `hook-diff`
 
-`hook-diff` against a copy churned with `--mode stress`, release build, before and after the change below:
+Release build, before the work of 2026-12-31 and after it. `churn` runs with `--mode stress`, and `hook-diff` compares
+a patched APK with its churned copy.
 
-| Baseline | Peak before | Peak after | Time before | Time after |
+| | Peak before | Peak after | Time before | Time after |
 |---|---|---|---|---|
-| YouTube 20.51.39, patched | 1.55 GB | **0.54 GB** | 2.04 s | 1.58 s |
-| YouTube Music 8.51.51, patched | 0.95 GB | 0.24 GB | 1.45 s | 1.17 s |
-| X 12.45.1, patched | 3.04 GB | 0.71 GB | 5.3 s | 3.9 s |
-| Instagram 448, not patched | 3.24 GB | 0.78 GB | 9.4 s | 8.3 s |
+| `churn`, X 12.45.1 | 2.84 GB | 1.20 GB | 13.2 s | 9.2 s |
+| `churn`, Threads 457 | 2.31 GB | 0.90 GB | 5.5 s | 4.2 s |
+| `churn`, YouTube Music 8.51.51 | 0.80 GB | 0.32 GB | 2.8 s | 2.0 s |
+| `hook-diff`, X 12.45.1 | 3.1 GB | 0.25 GB | 5.4 s | 3.7 s |
+| `hook-diff`, Threads 457 | 2.6 GB | 0.15 GB | 4.0 s | 2.5 s |
+| `hook-diff`, YouTube 20.51.39 | 1.55 GB | 0.09 GB | 2.0 s | 1.3 s |
 
-The YouTube copy is a full APK. The other copies hold only the DEX files, so a full copy would add to their peak.
-Instagram used `Landroid/content/` as its hook prefix. The times come from a slower session than the 1.16 s measured
-earlier for the YouTube comparison, so compare them only with each other.
+Kotlin peaked at 0.98 to 1.01 GB on the YouTube `hook-diff` with `-Xmx4g`, and took 2.1 s with JVM startup.
 
-Kotlin was first measured at 0.58 GB on YouTube, which was the goal. Repeated in this session with `-Xmx4g`, it peaked
-at 0.98 to 1.01 GB and took 2.1 s, JVM startup included.
+- `HookDiff` (`blood/churn/hookdiff.blood`) decodes one class at a time and keeps only the hook calls and the symbol table.
+- `ApkDex` (`blood/client/apk_dex.blood`) reads the ZIP directory and then one DEX file at a time. It handles only plain
+  archives that `zip` is sure to accept. Archives with comments, data descriptors, ZIP64, or any fault go to `zip`
+  whole, so what is accepted and what the errors say stays the same. An APK that changes while it is read is an error.
+- `churn` frees each DEX model once it is written, and checks its output one file at a time.
+- Replacing an instruction with one of the same length does not recompute the method. This saved the most time.
+- Opcode sizes, formats, and pools come from tables built at compile time.
 
-What used the memory, from `blood profile --alloc` and `--heap-live` on the YouTube pair:
+Tried and dropped: writing three DEX files at once was about 9% faster on X, for 31 MB more and a `Tasks` requirement on
+every caller. `hook-diff` scans DEX files on one core, since each adds to one symbol table whose order must not change.
 
-- Every class of both APKs was held at once in the editable model, though only one is looked at at a time. The live heap
-  peaked at 934 MiB. The largest parts were methods (252 MiB allocated), debug items (75), code units (67), and fields (67).
-- Each APK was in memory twice while it was opened: the file, and the copy of every entry that `zip` makes.
-- The macOS allocator kept the first APK's file buffer after it was freed, and the second APK was too large to reuse it.
-  Live heap was down to 438 MiB while the process still peaked at 720 MB.
+## Daemon commands
 
-`HookDiff` (`blood/churn/hookdiff.blood`) now scans each DEX file as it is added. It decodes one class at a time with the
-reader `churn` uses and keeps only the hook calls and the symbol table. One file buffer serves both APKs. It does not use
-`blood/view`, which would skip debug items and annotations and so accept damaged files that are an error today.
+Wall time of the whole command, client included (about 4 ms), before and after the same work. All but the first row are
+repeated requests on an open APK.
 
-Most of what is left is the opened APK, held twice. `zip` always copies the entries, and mapping the file instead would
-crash the command if the file shrank while being read. DEX files are still scanned on one core.
+| | Before | After |
+|---|---|---|
+| First command on X 12.46.1 / YouTube 20.51.39 | 290 / 112 ms | 51 / 26 ms |
+| `verify-diff`, X 12.45.1 patched | 2197 ms | 159 ms |
+| `dry-run`, two versions of X | 738 ms | 49 ms |
+| `check-stability`, two versions of X | 698 ms | 6 ms |
+| `grep-insns`, X, `com.twitter`, no match | 241 ms | 41 ms |
+| `color`, YouTube | 240 ms | 23 ms |
+| `find`, YouTube | 105 ms | 23 ms |
+| `res search` / `res refs`, YouTube | 89 / 86 ms | 16 / 17 ms |
+| `xref` / `xref --depth 2` of `StringBuilder.append`, X | 25 / 68 ms | 7 / 36 ms |
+| `anchors --method` of the same, X | 16 ms | 11 ms |
 
-## `churn`
-
-`churn --mode stress` on YouTube Music 8.51.51: 3.1 s and 0.88 GB in Blood; Kotlin reported 8.3 s, without JVM startup.
-`churn` needs the editable model, but it also reads its own output back in full to check it, which adds to the peak.
+`inspect-class`, `inspect-method`, `smali`, and `search-classes --prefix` take 4 ms, which is the start of the client.
 
 ## Daemon and full build
 
@@ -70,5 +79,6 @@ the daemon drops, even after `dexscope daemon trim`. macOS does not document the
   running. The client starts a new daemon on the next command.
 - `stack` reads `DBG_START_LOCAL_EXTENDED` correctly. Rust's `line_events` reads five numbers where the DEX format has
   four, so it can give wrong lines for methods with generic locals in their debug info.
+- `res`, `color`, and `find` read resource tables with several packages, as in X. Rust refuses them.
 - Unusual regular expressions (`\h`, a leading `{2}`, `[\d-z]`, `(?-u)`) can behave differently.
 - The wording of errors for damaged APK and DEX files can differ.

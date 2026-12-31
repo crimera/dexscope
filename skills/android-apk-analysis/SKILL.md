@@ -38,8 +38,9 @@ disk is opened again. A multi-APK request runs one APK at a time.
 
 - `DEXSCOPE_MAX_CACHED_APKS=1..4` (default 2): raise it to 3-4 for sweeps across 3+ versions. It takes effect after
   `dexscope daemon restart`. `dexscope server --max-cached-apks N` does the same for a daemon you start yourself.
-- YouTube 20.51.39 (171 MB, 48,566 classes) on a 10-core Apple Silicon Mac: the first command on the APK took
-  0.1-0.3 s and most later ones 5-15 ms. `find` and `color` took 0.1-0.25 s every time. The daemon used about 90 MB.
+- On a 10-core Apple Silicon Mac, the first command on YouTube 20.51.39 (171 MB) took 0.03 s and on X 12.46.1
+  (150,000 classes) 0.05 s. Most later ones take 4-25 ms, and `verify-diff` of two X builds 0.2 s. Two open X
+  versions take about 320 MB; `dexscope daemon trim` gives that back.
 - There is nothing to prepare before a session.
 
 ## Token-preservation rules
