@@ -31,8 +31,8 @@ pub fn check_anchor_stability(ctx: Ctx, args: Args) -> Answer needs { std.sys.Fs
         results.push(StabilityResult {
             apk: apk.clone(), count, targets: move targets, diagnostics: stability_diagnostics(apk, count, diagnostic_value(anchor), filter),
         })
-        // One open APK at a time, since several versions of a large app do not fit in memory together.
-        if apks.len() > 1 { ctx.repo.clear() }
+        // More versions of a large app than the cache holds may not fit in memory together.
+        if apks.len() > ctx.repo.capacity() { ctx.repo.clear() }
     }
 
     let stable: Vec<AnchorTarget> = []

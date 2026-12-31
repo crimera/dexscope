@@ -55,7 +55,7 @@ pub fn dry_run_fingerprint(ctx: Ctx, args: Args) -> Answer needs { std.sys.Fs, s
     let results: Vec<DryRunResult> = []
     for apk in f.apks {
         let outcome = try ctx.repo.with_apk(apk) { a => try run_fingerprint(a, apk, f) }
-        if f.apks.len() > 1 { ctx.repo.clear() }
+        if f.apks.len() > ctx.repo.capacity() { ctx.repo.clear() }
         results.push(outcome?)
     }
     let items: Vec<str> = []

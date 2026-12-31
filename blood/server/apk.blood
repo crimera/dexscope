@@ -205,6 +205,9 @@ pub fn Repository.close(move r: Repository) {
     Vec.drain_with(std.sync.Mutex.into_inner(move cached)) { move c => drop_cached(move c) }
 }
 
+/// How many APKs stay open.
+pub fn Repository.capacity(r: Repository) -> u64 { r.max }
+
 pub fn Repository.clear(r: Repository) {
     let old = r.cached.with { mut list => std.mem.replace(mut list, Vec.new_linear<Cached>()) }
     Vec.drain_with(move old) { move c => drop_cached(move c) }
