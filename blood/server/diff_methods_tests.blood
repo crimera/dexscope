@@ -47,3 +47,18 @@ test "parameters that Compose adds" {
     assert notes.items[0].contains("COMPOSE_COMPOSER_ADDED") && notes.items[1].contains("Parameter p3 (type 'I')")
     assert notes.items[3].contains("Method allocated 1 additional register\"")
 }
+
+priv fn request_problem(more: str) -> str needs { std.sys.Fs } {
+    let given = r#""source_apk":"/a.apk","target_apk":"/b.apk","source_method":"La;->m()V""#
+    let text = "{$given$more}"
+    let root = std.json.Value.parse(text) catch { std.json.Bad { .. } => return "bad JSON" }
+    let _ = diff_request(Args.of(root)) catch { Failure { message, .. } => return message }
+    ""
+}
+
+test "hints are accepted and unknown arguments are not" {
+    provide { std.sys.MemFs } {
+        assert request_problem(r#","hints":true"#) == ""
+        assert request_problem(r#","hints":true,"hint":true"#) == "Unknown diff_methods argument 'hint'."
+    }
+}

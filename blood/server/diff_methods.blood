@@ -57,7 +57,8 @@ priv fn first_diff_given(args: Args, names: [str]) -> std.json.Value {
 }
 
 priv fn diff_request(args: Args) -> DiffRequest needs { std.sys.Fs } fails { Failure } {
-    let m = args.without("apk")
+    // The server reads `hints` for every command.
+    let m = args.without("apk").without("hints")
     for name in [("source_apk", "sourceApk"), ("target_apk", "targetApk")] {
         if !m.has(name.0) {
             let value = first_diff_given(m, [name.1.clone()])

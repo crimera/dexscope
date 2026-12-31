@@ -56,10 +56,12 @@ Client and daemon in one binary, against the same program in Rust:
 The Rust times come from touching `main.rs`, the Blood times from real edits to a server file.
 
 `tests/daemon_parity.sh` runs every case of `tests/parity/cases` against the Rust daemon: 3,738 of 3,738 responses are
-identical (1,869 cases, compact and JSON).
+identical (1,869 cases, compact and JSON). `tests/client_smoke.py` runs every command through the real client, with hints,
+with `--no-hints`, and with `--json`.
 
 ## Known differences
 
+- `diff` works with hints on, which is the default, and tags its output with handles. Rust rejects the `hints` argument.
 - A trap in a command (index out of range, overflow) ends the whole Blood daemon. Rust answers `INTERNAL_ERROR` and keeps
   running. The client starts a new daemon on the next command.
 - `stack` reads `DBG_START_LOCAL_EXTENDED` correctly. Rust's `line_events` reads five numbers where the DEX format has
