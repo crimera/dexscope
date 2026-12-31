@@ -52,9 +52,6 @@ pub fn Args.for_apk(a: Args, apk: str) -> Args {
     out
 }
 
-/// The arguments as one JSON object.
-pub fn Args.value(a: Args) -> std.json.Value { .Object { keys: a.keys.clone().items, values: a.values.clone().items } }
-
 priv fn first(a: Args, names: [str]) -> Option<u64> {
     for name in names { if position(a, name) is .Some(i) { return .Some(i) } }
     .None

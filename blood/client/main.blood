@@ -73,7 +73,7 @@ needs {
         }
         build(command, tokens, json)?
     } catch { Fail { message } => fail Exit { code: 2, message } }
-    if hints && !json && output.is_none() && !listed(["smali", "jadx", "churn", "hook-diff"], command) {
+    if hints && !json && output.is_none() && !listed(["smali", "churn", "hook-diff"], command) {
         request.allow_hints()
     }
     let long = command == "index" && tokens[0] == "prewarm"
@@ -107,33 +107,17 @@ priv fn write_listing(path: str, body: str) -> () needs { std.sys.Fs } fails { s
     std.sys.Fs.write_all(fd, body)?
 }
 
-/// Runs the daemon in this process, or the JVM one with `DEXSCOPE_JVM_SERVER=1`.
+/// Runs the daemon in this process.
 priv fn serve(args: [str]) -> u8
 needs {
     std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals,
     std.sys.Stdio, std.sys.Unix, std.tasks.Tasks,
-} fails { Exit, std.sys.IoError } {
+} fails { std.sys.IoError } {
     if listed(args, "--help") || listed(args, "-h") {
         print(SERVER_USAGE)?
         return 0
     }
-    if (std.sys.Env.var("DEXSCOPE_JVM_SERVER") ?? "") != "1" { return server.run(args) }
-    let launcher = server.JvmHost.read().launcher()
-    if launcher.len() == 0 {
-        fail Exit {
-            code: 1, message: "cannot find dexscope server launcher (expected ~/.local/bin/dexscope-server or cached jar)",
-        }
-    }
-    let command = std.sys.command(launcher[0])
-    for i in 1..launcher.len() { command.args.push(launcher[i].clone()) }
-    command.args.push("server")
-    for a in args { command.args.push(a.clone()) }
-    command.stdout = .Inherit
-    command.stderr = .Inherit
-    let done = std.sys.Process.run_status(command) catch {
-        std.sys.IoError { kind, .. } => fail Exit { code: 1, message: "failed to run server: ${kind.message()}" }
-    }
-    if done.status is .Code(code) { code } else { 1 }
+    server.run(args)
 }
 
 /// Replaces every `@N` argument with the descriptor the daemon stored under that number.

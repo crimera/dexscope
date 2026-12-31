@@ -307,17 +307,6 @@ pub fn build(command: str, tokens: [str], json: bool) -> Request needs { std.sys
             args.set_flag(o, "--table", "table")
             request("search_color", [apk_path(o.positionals[0])?], move args, json)
         }
-        "jadx" => {
-            let o = parse_options(tokens, ["--limit", "--line-start", "--around-line", "--around-method", "--apk", "--apks"], ["--table"])?
-            let i = inputs(o, 2)?
-            args.text("class", class_descriptor(i.last("jadx requires class")?))
-            args.lenient_int(o, "--limit", "limit")
-            args.lenient_int(o, "--line-start", "line_start")
-            args.lenient_int(o, "--around-line", "around_line")
-            args.option(o, "--around-method", "around_method")
-            args.set_flag(o, "--table", "table")
-            request("jadx", i.apks, move args, json)
-        }
         "verify-hook" => {
             let o = parse_options(tokens, ["--expect", "--at-index", "--apk", "--apks"], [])?
             let i = inputs(o, 2)?

@@ -3,7 +3,7 @@ namespace server
 priv const MAX_CONNECTIONS: u64 = 12
 priv const ANALYSIS_PERMITS: u64 = 4
 priv const MAX_REQUEST_LINE: u64 = 262144
-pub const MAX_RESPONSE_BYTES: u64 = 67108864
+priv const MAX_RESPONSE_BYTES: u64 = 67108864
 priv const SECOND: u64 = 1000000000
 priv const IO_TIMEOUT: u64 = 30000000000
 
@@ -13,13 +13,12 @@ priv struct Refusal { code: u8, message: str }
 priv fn refuse(message: str) -> Refusal { Refusal { code: 1, message: message.clone() } }
 
 /// `idle` is in nanoseconds; none means the daemon never stops by itself.
-priv struct Options { socket: str, idle: Option<u64>, max_cached: u64, index_bytes: Option<u64> }
+priv struct Options { socket: str, idle: Option<u64>, max_cached: u64 }
 
 /// What the connections share. `next` hands accepted sockets to the connection tasks.
 priv struct Daemon {
     ctx: Ctx,
     handles: std.sync.Mutex<Handles>,
-    sidecar: Sidecar,
     analysis: std.sync.Semaphore,
     next: std.sync.Channel<std.os.Fd>,
     connections: std.sync.Atomic<u64>,
@@ -52,7 +51,7 @@ needs {
 }
 
 priv fn parse_options(args: [str]) -> Options needs { std.sys.Env } fails { Refusal } {
-    let out = Options { socket: "", idle: .Some(30 * 60 * SECOND), max_cached: 0, index_bytes: .None }
+    let out = Options { socket: "", idle: .Some(30 * 60 * SECOND), max_cached: 0 }
     let i: u64 = 0
     while i < args.len() {
         let option = args[i].clone()
@@ -77,9 +76,8 @@ priv fn parse_options(args: [str]) -> Options needs { std.sys.Env } fails { Refu
             _ => {
                 let count = whole_number(value) ?? 0
                 if count == 0 { fail usage_error("$option must be a positive integer") }
-                if option == "--max-index-bytes" {
-                    out.index_bytes = .Some(count)
-                } else {
+                // There is no index to limit any more, but scripts still pass the option.
+                if option != "--max-index-bytes" {
                     if count > std.u64.MAX / 60 { fail usage_error("$option is too large") }
                     out.idle = .Some(std.num.min(count * 60, std.u64.MAX / SECOND) * SECOND)
                 }
@@ -150,7 +148,7 @@ needs {
             repo: Repository.new(options.max_cached, configured_limits()),
             socket: socket.clone(),
         },
-        handles: std.sync.Mutex.new(move handles), sidecar: Sidecar.new(socket, options.index_bytes),
+        handles: std.sync.Mutex.new(move handles),
         analysis: std.sync.Semaphore.new(ANALYSIS_PERMITS),
         next: std.sync.Channel.new<std.os.Fd>(MAX_CONNECTIONS),
         connections: std.sync.Atomic.new(0u64), active: std.sync.Atomic.new(0u64),
@@ -164,7 +162,6 @@ needs {
         accept_loop(d, listener, signals, mut poller, options.idle)
         // Requests still running are abandoned: an analysis cannot be interrupted, and the caller asked to stop.
         if (try std.sys.Fs.lstat(socket)) is .Ok(st) { if st.inode == bound.inode { let _ = try std.sys.Fs.remove(socket) } }
-        d.sidecar.stop()
         std.sys.Process.exit(0)
         Vec.drain_with(move tasks) { move t => std.tasks.Task.cancel(move t) }
     }
@@ -172,10 +169,9 @@ needs {
 }
 
 priv fn close_daemon(move d: Daemon) needs { std.sys.Net } {
-    let Daemon { ctx, handles, sidecar, next, waker, .. } = move d
+    let Daemon { ctx, handles, next, waker, .. } = move d
     std.sys.Waker.release(move waker)
     let _ = std.sync.Mutex.into_inner(move handles)
-    Sidecar.close(move sidecar)
     std.sync.Channel.close_drain(move next) { move fd => std.sys.Net.close_quiet(move fd) }
     let Ctx { repo, .. } = move ctx
     Repository.close(move repo)
@@ -201,7 +197,6 @@ needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio
                 return
             }
         }
-        d.sidecar.connect_waiting()
         while !d.stopping.load(.SeqCst) {
             let client = std.sys.Unix.accept(listener) catch { std.sys.IoError { .. } => break }
             if d.connections.fetch_add(1, .SeqCst) >= MAX_CONNECTIONS {
@@ -219,7 +214,7 @@ needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio
 }
 
 priv fn connection_task(d: Daemon)
-needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.tasks.Tasks } {
+needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
     while true {
         let client = d.next.recv() catch { std.sync.ChannelClosed { .. } => return }
         // A connection that breaks concerns only its client.
@@ -237,7 +232,7 @@ priv fn ready(mut poller: std.sys.Poller) -> () needs { std.sys.Poll } fails { s
 
 /// Serves request lines until the client is done, breaks a limit, or asks for a shutdown.
 priv fn serve_connection(d: Daemon, client: std.os.Fd) -> ()
-needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError } {
     std.sys.Net.set_nonblocking(client, true)?
     let poller = std.sys.Poll.open()?
     defer std.sys.Poll.close(mut poller)?
@@ -336,7 +331,7 @@ pub fn utf16_units(b: [u8]) -> u64 {
 }
 
 priv fn answer_line(d: Daemon, line: str) -> Reply
-needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.tasks.Tasks } {
+needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
     d.active.fetch_add(1, .SeqCst)
     d.last_activity.store(std.sys.Clock.now(), .SeqCst)
     let reply = respond(d, line)
@@ -346,22 +341,12 @@ needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, s
 }
 
 priv fn respond(d: Daemon, line: str) -> Reply
-needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.tasks.Tasks } {
+needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
     let request = parse_request(line) catch {
         f => return Reply { close: false, ..rejected(f) }
     }
     let command = canonical_command(request.command)
     let hints = wants_hints(request, command)
-    if is_forwarded(command) || command == "trim_cache" {
-        // The JVM daemon does not know the hints option.
-        let sent = if hints { without_hints(line) } else { line.clone() }
-        if command == "trim_cache" {
-            d.sidecar.tell(d.waker, sent)
-        } else {
-            let text = d.sidecar.forward(d.waker, command, sent) catch { f => encode_failure(request.id, request.format, f) }
-            return Reply { text, stop: false, close: false }
-        }
-    }
     match (try dispatch(d.ctx, d.analysis, request)) {
         .Ok(a) => {
             if hints && a.text != "" { a.text = d.handles.with { mut h => h.annotate(a.text) } }
@@ -374,16 +359,8 @@ needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, s
 /// Whether the request asked for handles, for output that is not source text.
 priv fn wants_hints(r: Request, command: str) -> bool {
     if r.format != .Compact || !((r.args.get("hints") ?? .Null) is .Bool { value: true }) { return false }
-    if is_forwarded(command) || command == "smali" || command == "dump_class" { return false }
+    if command == "smali" || command == "dump_class" { return false }
     command != "manifest" || (r.args.get("type") ?? .Null).as_str() != .Some("xml")
-}
-
-priv fn without_hints(line: str) -> str {
-    let root = parse_strict(line) catch { Failure { .. } => return line.clone() }
-    let top = Args.of(root)
-    let args = Args.of(top.get("args") ?? .Null).without("hints")
-    top.set("args", args.value())
-    json_of(top.value())
 }
 
 /// Checks the socket's directories, takes the lock file, and removes a dead socket. The lock is held

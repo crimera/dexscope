@@ -1,6 +1,5 @@
 namespace server
 
-/// Answers a request for anything but a forwarded command.
 pub fn dispatch(ctx: Ctx, analysis: std.sync.Semaphore, r: Request) -> Answer
 needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { Failure } {
     let command = canonical_command(r.command)
@@ -18,6 +17,10 @@ needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { Failure } {
             let _ = std.mem.trim_heap()
             return answer("{\"status\":\"CACHE_CLEARED\"}", "CACHE_CLEARED")
         }
+        "churn" | "hook_diff" => fail failure(
+            "UNKNOWN_COMMAND", "'${r.command}' runs in the dexscope client, not in the daemon.",
+            "Run 'dexscope ${command.replace("_", "-")}' from the command line.",
+        )
         _ => {}
     }
     analysis.with_permit(1) {

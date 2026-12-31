@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # Compares the responses of the Rust daemon and the Blood daemon byte by byte.
 #
+# Known difference: the Rust daemon forwards jadx, churn, and hook_diff to a Java daemon. The Blood one
+# has no jadx and answers that the client runs the other two. No case covers them.
+#
 # usage: daemon_parity.sh [--cases FILE]... [--filter TEXT]
 #
 #   RUST_BIN     the reference (default ~/.local/bin/dexscope)
 #   BLOOD_BIN    the binary to test (default blood/build/dexscope; build one of your own to try a private copy)
-#   JVM_BIN      dexscope-server for the commands both forward (default ~/.local/bin/dexscope-server)
 #   SOCK_PREFIX  path prefix of the sockets (default: unique per run)
 #   KEEP=1       leave the run's directory, with both daemon logs, in place
 
@@ -13,7 +15,6 @@ here="$(cd "$(dirname "$0")" && pwd)"
 parity="$here/../../tests/parity"
 rust="${RUST_BIN:-$HOME/.local/bin/dexscope}"
 blood="${BLOOD_BIN:-$here/../build/dexscope}"
-jvm="${JVM_BIN:-$HOME/.local/bin/dexscope-server}"
 prefix="${SOCK_PREFIX:-/tmp/dsb-$$}"
 downloads=/Volumes/realme/Dev/morphe/downloads
 run="$(mktemp -d "/tmp/dsb-run.XXXXXX")" || exit 1
@@ -34,8 +35,8 @@ cleanup() {
     sleep 0.3
   done
   for pid in "${pids[@]}"; do kill -9 "$pid" 2>/dev/null; done
-  # A sidecar outlives a daemon that was killed.
-  pkill -f -- "--socket $prefix-(rust|blood).sock.jvm" 2>/dev/null
+  # The Rust daemon's sidecar outlives it, if a case of your own started one.
+  pkill -f -- "--socket $prefix-rust.sock.jvm" 2>/dev/null
   rm -f "$prefix"-rust.sock* "$prefix"-blood.sock*
   if [ -n "${KEEP:-}" ]; then echo "logs in $run" >&2; else rm -rf "$run"; fi
   exit "$status"
@@ -45,7 +46,7 @@ trap 'exit 130' INT TERM
 
 start() { # NAME BINARY
   mkdir -p "$run/$1"
-  env -u DEXSCOPE_SOCKET -u DEXSCOPE_JVM_SERVER HOME="$run/$1" DEXSCOPE_SERVER_BIN="$jvm" \
+  env -u DEXSCOPE_SOCKET -u DEXSCOPE_JVM_SERVER HOME="$run/$1" \
     DEXSCOPE_INDEX_HOME="$run/$1/index" DEXSCOPE_INDEX_MAX_BYTES=1 \
     "$2" server --socket "$prefix-$1.sock" --persistent >"$run/$1.log" 2>&1 &
   pids+=($!)

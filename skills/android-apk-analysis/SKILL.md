@@ -7,7 +7,7 @@ description: Android APK and Dalvik bytecode analysis, class inspection, cross-r
 
 The `dexscope` suite uses a high-performance **hybrid client–server architecture**:
 - **Native Client (`dexscope`)**: A lightweight native Rust binary installed at `~/.local/bin/dexscope`. It provides instant **sub-5ms** command-line invocation, parses and normalizes arguments, communicates with the local daemon via UNIX domain sockets (`/tmp/dexscope-${USER}.sock`), and streams output directly to stdout/stderr with zero JVM boot penalty.
-- **Persistent Daemon (`dexscope-server`)**: A background Java process installed at `~/.local/bin/dexscope-server`. It keeps parsed DEX ASTs (`dexlib2`), binary Android resources (`ARSCLib`), decompilers (`jadx-core`), in-memory string/descriptor index caches, and persistent on-disk SQLite V3 scopes alive across commands.
+- **Persistent Daemon (`dexscope-server`)**: A background Java process installed at `~/.local/bin/dexscope-server`. It keeps parsed DEX ASTs (`dexlib2`), binary Android resources (`ARSCLib`), in-memory string/descriptor index caches, and persistent on-disk SQLite V3 scopes alive across commands.
 - **Auto-Spawn**: If the daemon is not running when any command is invoked, `dexscope` automatically auto-spawns `dexscope-server server` in the background with default JVM options (`-Xmx4g -XX:+UseG1GC`).
 
 Requests use a hybrid lazy/scoped path:
@@ -65,7 +65,6 @@ A/B queries, repeated batches), not within one batch.
   - Warm queries (`inspect-class`, `anchors`, `xref`, `search-classes`, `diff`, `registers`): **10–35ms**.
   - Binary `manifest` queries: **< 10ms** (instant memory parsing via ARSCLib, 0 disk writes, no apktool).
   - Index status queries (`index stats`, `index list`): **< 50ms**.
-  - On-demand `jadx` single-class decompilation: **200–400ms** (fast DexPool single-class slice, no whole-APK decompilation).
   - Multi-APK pairwise diffing: **~35ms** warm.
   - Run `dexscope index prewarm --apk X --scope references_method --scope anchors_string` ahead of an interactive diff session (scopes: `class_headers`, `class_members`, `anchors_string`, `references_method`, `references_field`, `references_type`, `references_all`). `daemon trim` drops RAM without touching completed scopes.
 
@@ -89,7 +88,7 @@ You can inspect **any** readable APK file on the filesystem:
 ```bash
 dexscope search-classes /tmp/patched-sample.apk --prefix Lcom/example/ | head -n 10
 dexscope inspect-class ./build/app.apk "Lcom/example/app/MainActivity;"
-dexscope jadx /tmp/patched-sample.apk "Lcom/example/Loader;" | head -n 30
+dexscope smali /tmp/patched-sample.apk "Lcom/example/Loader;" | head -n 30
 ```
 
 ## CLI Cheat Sheet
@@ -229,11 +228,10 @@ Reading `hook-diff` output:
 Patches that failed loudly also lose their hooks. To see only silent failures, leave them out of the
 baseline too, or pass `--exclude-hook PREFIX`. See `docs/cli/CHURN.md`.
 
-### 7. Jadx Decompilation & Resources
-```bash
-# On-demand Java source slice
-dexscope jadx /data/sample_1.2.3.apk 'Lcom/example/Loader;' | head -n 30
+### 7. Resources & Java
+Dexscope does not decompile. For Java, use the `jadx` skill (`skills/jadx/SKILL.md`), which decompiles single classes.
 
+```bash
 # Batch resolve Android resource IDs (hex, decimal, or name) in a single command & socket round-trip
 dexscope res /data/sample_1.2.3.apk 0x7f040001 0x7f040002 0x7f140451 0x7f14044d
 
@@ -333,7 +331,7 @@ dexscope dry-run /data/sample.apk --return Z --string download --called-by 'Lofm
   (`<socket>.handles.tsv`) and stops growing at 200k entries (delete the file to reset). Unknown handle: exit 2.
 - **`next:`** ends compact output with the obvious follow-up (`inspect-method @N | xref @N --depth 3`,
   `xref @N --kind field`, `inspect-class @N`). The APK is omitted: it's the one you just used.
-- Turn both off with `--no-hints` or `DEXSCOPE_HINTS=0`. `--json`, smali/dump-class, jadx, `manifest --xml`
+- Turn both off with `--no-hints` or `DEXSCOPE_HINTS=0`. `--json`, smali/dump-class, `manifest --xml`
   and `inspect-method --out` are never annotated. Quoted descriptors stay untagged so suggestions paste cleanly.
 - **`find`**: case-insensitive substring over `@string` values in all configs. It reports `loads @string/x`,
   `loads @id/x` for views/menu items that use the string, and `inflates layout/x`. It skips plurals/arrays and

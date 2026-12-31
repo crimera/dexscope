@@ -29,7 +29,7 @@ find {A} hello --exact --limit 3|find {A} hello --limit x|find {A}|xref {A} {M}|
 xref {A} {M} --opcode a,b --offset 5 --limit 3 --depth 2 --table|xref {A} {M} --depth 7|xref {A} {M} --depth 2 --direction out|xref {A} {M} --direction up|xref {A} a.b.C|xref {A} plain
 check-stability t {A} {B} --kind type|check-stability t|registers {A} {M}|registers {A} {M} --param 1 --value v --liveness|registers {A}
 res {A} 0x7f01 0x7f02|res values {A} style/x --flatten|res refs {A} x|res references {A} x|res search {A} v --type color|res values {A} x --type color|res {A} x --flatten|res refs {A} x --flatten|res values {A} a b
-color {A} #fff --limit 3|color {A}|jadx {A} {C} --limit 9 --line-start 2 --around-line 3 --around-method m --table|verify-hook {A} {M} --expect a --expect b --at-index 2|verify-hook {A} {M}
+color {A} #fff --limit 3|color {A}|verify-hook {A} {M} --expect a --expect b --at-index 2|verify-hook {A} {M}
 verify-diff {A} {B} --table|verify-diff {A}|test-patch --patch p --apk {A}|test-patch --apk {A}|test-patch --patch p|index|index stats --apk {A}|index list|index list --apk {A}|index verify --apk {A} --scope s
 index gc --dry-run|index prewarm --apk {A} --scope a --scope b|index prewarm|index nope|churn {A} -o o.apk --mode a,,b --mode c --scope s --seed -7 --repack-to r --map m --touched-from t|churn {A} -o x --mode ,
 churn {A} --mode a|churn {A} -o x --mode a --seed z|churn -o x --mode a|hook-diff {A} {B} --map m --limit 5 --exclude-hook h|hook-diff {A} {B}|hook-diff {A} --map m|hook-diff {A} {B} --map m --limit 0
@@ -51,6 +51,10 @@ CASES += [
     (["stack", A, "STACK"], OK), (["stack", A], OK), (["stack", A, "-"], OK), (["stack", A, "/nope"], OK),
     (["stack", A, "BIGFILE"], OK), (["stack", A, "x", "y"], OK), (["stack", A, "BADUTF"], OK),
 ]
+# Known difference: the Blood client has no `jadx`; the user's own jadx program does that (skills/jadx).
+# Rust sends a request, Blood must refuse the command like any other it does not know.
+JADX = [c.split() for c in (f"jadx {A} {C}", f"jadx {A} {C} --limit 9 --line-start 2 --around-line 3 --around-method m --table",
+                            f"--json jadx {A} {C}", "jadx")]
 PING = ["ping"]
 for body in ["OK 200\n", "OK 200\nno newline", "OK 200", "ERR 404 not found here\nbody", "ERR 500\nonly body\n", "ERR 500\n", "OK x\ny",
              '{"ok":true,"r":1}\n', '{"ok":false,"error":{"message":"m"}}\n', '{"ok":false}', "plain\n\n", "OK 200\r\nx\n", "\n", "",
@@ -151,12 +155,21 @@ def main():
             continue
         b = run(blood, argv, reply, root)
         sent += len(a["requests"])
+        # Part of the same difference: only the Rust usage text lists jadx.
+        a["stdout"] = b"".join(l for l in a["stdout"].splitlines(True) if not l.startswith(b"  jadx APK CLASS "))
         if a != b:
             bad += 1
             print("DIFF", argv, repr(reply)[:80])
             for k in a:
                 if a[k] != b[k]:
                     print(f"  {k}\n    rust  {str(a[k])[:400]}\n    blood {str(b[k])[:400]}")
+    for argv in JADX:
+        b = run(blood, argv, OK, root)
+        want = {"status": 2, "stdout": b"", "stderr": b"dexscope: unsupported command 'jadx'\n", "requests": [], "listing": None}
+        if b != want:
+            bad += 1
+            print("JADX not refused", argv, b)
+    print(f"{len(JADX)} jadx cases checked against the refusal, not against Rust")
     print(f"{len(CASES) - bad - local}/{len(CASES) - local} identical, {local} run locally and skipped, {sent} requests reached the daemon")
     return bad != 0 or sent == 0
 

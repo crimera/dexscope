@@ -20,10 +20,10 @@ curl -fsSL "https://github.com/crimera/dexscope/releases/latest/download/dexscop
   tar -xz -C ~/.local/bin --strip-components 1 "dexscope-macos-$arch/dexscope" "dexscope-macos-$arch/dexscope-server"
 ```
 
-Keep `dexscope` and `dexscope-server` in the same directory. `jadx`, `churn`
-and `hook-diff` run in `dexscope-server` and need Java 17 or newer. The
-binaries are not notarized: if you download the archive with a browser, clear
-the quarantine flag with `xattr -d com.apple.quarantine <archive>` before
+Keep `dexscope` and `dexscope-server` in the same directory. `churn` and
+`hook-diff` run in `dexscope-server` and need Java 17 or newer. The binaries
+are not notarized: if you download the archive with a browser, clear the
+quarantine flag with `xattr -d com.apple.quarantine <archive>` before
 extracting it.
 
 ### From source
@@ -61,7 +61,6 @@ dexscope manifest ./app.apk --package
 dexscope anchors ./app.apk --string 'anchor'
 dexscope color ./app.apk '#0C1014'
 dexscope xref ./app.apk 'Lcom/example/Main;->render()V'
-dexscope jadx ./app.apk 'Lcom/example/Main;' --limit 40
 dexscope churn ./app.apk -o churned.apk --mode names --map map.json
 dexscope churn ./app.apk -o churned.apk --mode strict --touched-from patched.apk --map map.json
 dexscope churn ./app.apk -o churned.apk --mode prepend-param --scope Lcom/example/ --map map.json

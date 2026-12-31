@@ -56,7 +56,6 @@ Commands:
   res refs APK RESOURCE
   res search APK VALUE [--type TYPE]
   res values|refs|search [--apk APK ...] RESOURCE_OR_VALUE [--flatten] [--type TYPE]
-  jadx APK CLASS [--limit N (10..10000)] [--line-start N] [--around-line N] [--around-method METHOD] [--table]
   verify-hook PATCHED_APK METHOD --expect REGEX [--expect REGEX ...] [--at-index N]
   stack APK [FILE|-]                 (reads stdin when FILE is omitted or '-'; companion to diff)
   color APK COLOR [--limit N] [--table]

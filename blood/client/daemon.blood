@@ -123,8 +123,8 @@ needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, st
     }
     let command = std.sys.command(own)
     command.args = ["server", "--socket", socket.clone()]
-    let log = server.private_log(home(), "daemon.log") catch { std.sys.IoError { .. } => .Null }
-    server.detach(command, log, false) catch {
+    let log = open_log() catch { std.sys.IoError { .. } => .Null }
+    detach(command, log) catch {
         std.sys.IoError { kind, .. } => fail bad("failed to spawn daemon: ${kind.message()}")
     }
     let seconds = parse_int(env("DEXSCOPE_STARTUP_TIMEOUT"), 10) ?? 25
@@ -134,4 +134,31 @@ needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, st
         std.sys.Clock.sleep(std.time.millis(5))
     }
     fail bad("daemon did not open socket within startup timeout")
+}
+
+/// `~/.dexscope/daemon.log` for the daemon to append to, readable only by the user.
+priv fn open_log() -> std.sys.Stream needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = "${home()}/.dexscope"
+    if !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir_mode(dir, 0o700)? }
+    let path = "$dir/daemon.log"
+    // Creating it here makes it private.
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, 0o600)?
+    std.sys.Fs.close_quiet(move fd)
+    .File { path, append: true }
+}
+
+/// Starts `command` so that it outlives this process, with its errors in `log`.
+priv fn detach(command: std.sys.Command, log: std.sys.Stream) -> () needs { std.sys.Process } fails { std.sys.IoError } {
+    let options = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: log.clone(), own_group: false, reset_sigpipe: true, detached: true,
+    }
+    let child = std.sys.spawn_io(command, options)?
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => {}
+        .Err(e) => {
+            let std.sys.IoDetachError { child, .. } = move e
+            std.sys.IoChild.abort(move child)
+            fail std.sys.IoError { path: command.program.clone(), kind: .Invalid }
+        }
+    }
 }
