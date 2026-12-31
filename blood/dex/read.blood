@@ -108,11 +108,10 @@ pub fn class_count(d: [u8]) -> u32 fails { Bad } {
 }
 
 /// Parses class `i` of a file that `read_pools` accepts.
-pub fn read_class(d: [u8], i: u32) -> Class fails { Bad } {
-    let at: u64 = 0x64
-    at = get_u32(d, mut at)?.to_u64() + i.to_u64() * 32
-    class_def(d, mut at)?
-}
+pub fn read_class(d: [u8], i: u32) -> Class fails { Bad } { class_def(d, i, true)? }
+
+/// Like `read_class` and as strict, but leaves out the annotations, static values, and debug info.
+pub fn read_class_lean(d: [u8], i: u32) -> Class fails { Bad } { class_def(d, i, false)? }
 
 priv fn type_list(d: [u8], off: u64) -> Vec<u32> fails { Bad } {
     let types: Vec<u32> = []
@@ -123,8 +122,11 @@ priv fn type_list(d: [u8], off: u64) -> Vec<u32> fails { Bad } {
     types
 }
 
-priv fn class_def(d: [u8], mut at: u64) -> Class fails { Bad } {
+/// Unless `whole`, annotations, static values, and debug info are checked but not kept.
+priv fn class_def(d: [u8], i: u32, whole: bool) -> Class fails { Bad } {
     let nowhere = Remap.identity()
+    let at: u64 = 0x64
+    at = get_u32(d, mut at)?.to_u64() + i.to_u64() * 32
     let ty = get_u32(d, mut at)?
     let flags = get_u32(d, mut at)?
     let super = get_u32(d, mut at)?
@@ -145,20 +147,24 @@ priv fn class_def(d: [u8], mut at: u64) -> Class fails { Bad } {
         let virtuals = get_uleb(d, mut p)?
         class.static_fields = fields(d, mut p, statics)?
         class.instance_fields = fields(d, mut p, instances)?
-        class.direct_methods = methods(d, mut p, directs)?
-        class.virtual_methods = methods(d, mut p, virtuals)?
+        class.direct_methods = methods(d, mut p, directs, whole)?
+        class.virtual_methods = methods(d, mut p, virtuals, whole)?
     }
     if values != 0 {
         let p = values
         let size = get_uleb(d, mut p)?.to_u64()
         if size > class.static_fields.len() { fail Bad { at: values, what: "more values than static fields" } }
         for i in 0..size {
+            if !whole {
+                walk_value(d, mut p, mut nowhere, 0)?
+                continue
+            }
             let value: Vec<u8> = []
             copy_value(d, mut p, mut nowhere, 0, mut value)?
             class.static_fields[i].value = move value
         }
     }
-    if directory != 0 { annotate(d, directory, mut class)? }
+    if directory != 0 { annotate(d, directory, whole, mut class)? }
     class
 }
 
@@ -172,20 +178,20 @@ priv fn fields(d: [u8], mut at: u64, size: u32) -> Vec<Field> fails { Bad } {
     out
 }
 
-priv fn methods(d: [u8], mut at: u64, size: u32) -> Vec<Method> fails { Bad } {
+priv fn methods(d: [u8], mut at: u64, size: u32, whole: bool) -> Vec<Method> fails { Bad } {
     let out: Vec<Method> = []
     let id: u32 = 0
     for _ in 0..size {
         id = id + get_uleb(d, mut at)?
         let flags = get_uleb(d, mut at)?
         let off = get_uleb(d, mut at)?.to_u64()
-        let code: Option<Code> = if off == 0 { .None } else { .Some(code_item(d, off)?) }
+        let code: Option<Code> = if off == 0 { .None } else { .Some(code_item(d, off, whole)?) }
         out.push(Method { id, flags, code: move code, annotations: [], param_annotations: [] })
     }
     out
 }
 
-priv fn code_item(d: [u8], off: u64) -> Code fails { Bad } {
+priv fn code_item(d: [u8], off: u64, whole: bool) -> Code fails { Bad } {
     let nowhere = Remap.identity()
     let at = off
     let registers = get_u16(d, mut at)?
@@ -203,7 +209,7 @@ priv fn code_item(d: [u8], off: u64) -> Code fails { Bad } {
     let debug: Vec<u8> = []
     if debug_off != 0 {
         let p = debug_off
-        copy_debug(d, mut p, mut nowhere, mut debug)?
+        if whole { copy_debug(d, mut p, mut nowhere, mut debug)? } else { walk_debug(d, mut p, mut nowhere)? }
     }
     Code { registers, ins, outs, insns: move insns, tries: move tries, handlers: move handlers, debug: move debug }
 }
@@ -252,7 +258,7 @@ priv fn handler(d: [u8], mut at: u64) -> Handler fails { Bad } {
     Handler { catches: move catches, catch_all }
 }
 
-priv fn annotation_set(d: [u8], off: u64) -> Vec<Annotation> fails { Bad } {
+priv fn annotation_set(d: [u8], off: u64, whole: bool) -> Vec<Annotation> fails { Bad } {
     let nowhere = Remap.identity()
     let out: Vec<Annotation> = []
     if off == 0 { return out }
@@ -261,6 +267,10 @@ priv fn annotation_set(d: [u8], off: u64) -> Vec<Annotation> fails { Bad } {
     for _ in 0..size {
         let p = get_u32(d, mut at)?.to_u64()
         let visibility = get_u8(d, mut p)?
+        if !whole {
+            walk_annotation(d, mut p, mut nowhere, 0)?
+            continue
+        }
         let body: Vec<u8> = []
         copy_annotation(d, mut p, mut nowhere, 0, mut body)?
         out.push(Annotation { visibility, body: move body })
@@ -269,15 +279,15 @@ priv fn annotation_set(d: [u8], off: u64) -> Vec<Annotation> fails { Bad } {
 }
 
 /// Attaches the annotations of a class's `annotations_directory_item`.
-priv fn annotate(d: [u8], off: u64, mut class: Class) -> () fails { Bad } {
+priv fn annotate(d: [u8], off: u64, whole: bool, mut class: Class) -> () fails { Bad } {
     let at = off
-    class.annotations = annotation_set(d, get_u32(d, mut at)?.to_u64())?
+    class.annotations = annotation_set(d, get_u32(d, mut at)?.to_u64(), whole)?
     let on_fields = get_u32(d, mut at)?
     let on_methods = get_u32(d, mut at)?
     let on_params = get_u32(d, mut at)?
     for _ in 0..on_fields {
         let id = get_u32(d, mut at)?
-        let set = annotation_set(d, get_u32(d, mut at)?.to_u64())?
+        let set = annotation_set(d, get_u32(d, mut at)?.to_u64(), whole)?
         if field_at(class.static_fields, id) is .Some(i) {
             class.static_fields[i].annotations = move set
         } else if field_at(class.instance_fields, id) is .Some(i) {
@@ -288,7 +298,7 @@ priv fn annotate(d: [u8], off: u64, mut class: Class) -> () fails { Bad } {
     }
     for _ in 0..on_methods {
         let id = get_u32(d, mut at)?
-        let set = annotation_set(d, get_u32(d, mut at)?.to_u64())?
+        let set = annotation_set(d, get_u32(d, mut at)?.to_u64(), whole)?
         if method_at(class.direct_methods, id) is .Some(i) {
             class.direct_methods[i].annotations = move set
         } else if method_at(class.virtual_methods, id) is .Some(i) {
@@ -302,7 +312,7 @@ priv fn annotate(d: [u8], off: u64, mut class: Class) -> () fails { Bad } {
         let p = get_u32(d, mut at)?.to_u64()
         let size = get_u32(d, mut p)?
         let sets: Vec<Vec<Annotation>> = []
-        for _ in 0..size { sets.push(annotation_set(d, get_u32(d, mut p)?.to_u64())?) }
+        for _ in 0..size { sets.push(annotation_set(d, get_u32(d, mut p)?.to_u64(), whole)?) }
         if method_at(class.direct_methods, id) is .Some(i) {
             class.direct_methods[i].param_annotations = move sets
         } else if method_at(class.virtual_methods, id) is .Some(i) {

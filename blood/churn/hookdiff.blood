@@ -281,14 +281,14 @@ priv fn scan(raw: [u8], stop: bool, prefix: [u8], excluded: [Vec<u8>], hoisted: 
     let u = Unit.from_dex("", move parsed, mut s) catch {
         dex.Bad { at, what } => {
             // Damaged classes are reported before damaged pools.
-            for i in 0..count { let _ = dex.read_class(raw, i)? }
+            for i in 0..count { let _ = dex.read_class_lean(raw, i)? }
             fail dex.Bad { at, what: what.clone() }
         }
     }
     let hooks = dex_has_hook_types(u, s, prefix)
     let bad: Option<dex.Bad> = .None
     for i in 0..count {
-        let c = dex.read_class(raw, i)?
+        let c = dex.read_class_lean(raw, i)?
         if stop || bad.is_some() { continue }
         scan_class(u, c, hooks, prefix, excluded, hoisted, l, mut s, mut out) catch {
             dex.Bad { at, what } => { bad = .Some(dex.Bad { at, what: what.clone() }) }
@@ -344,12 +344,16 @@ priv fn hook_target(u: Unit, s: Symbols, insns: [u16], at: u64, prefix: [u8]) ->
 
 priv fn hook_calls(u: Unit, mid: MethodKey, flags: u32, code: dex.Code, prologue: Option<Prologue>, prefix: [u8], excluded: [Vec<u8>], l: MapLookup, mut s: Symbols) -> Vec<(Call, Vec<HookCall>)> fails { dex.Bad } {
     let insns = code.insns
-    let starts = dex.starts(insns)?
     let found: Vec<(u64, MethodKey)> = []
-    for pos in 0..starts.len() {
-        if hook_target(u, s, insns, starts[pos], prefix) is .Some(key) {
+    let pos: u64 = 0
+    let at: u64 = 0
+    while at < insns.len() {
+        let units = dex.insn_units(insns, at)?
+        if hook_target(u, s, insns, at, prefix) is .Some(key) {
             if counted(s.method_bytes(key), prefix, excluded) { found.push((pos, key)) }
         }
+        pos = pos + 1
+        at = at + units
     }
     if found.len() == 0 { return [] }
     let cleared = Map.new<u64, u64>()

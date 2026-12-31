@@ -1,0 +1,96 @@
+namespace dex
+
+/// One class that uses every part of the format the reader handles.
+priv fn sample() -> Dex {
+    let note: Vec<u8> = [3, 2, 4, 0x04, 9, 5, 0x1c, 2, 0x17, 6, 0x1d, 3, 1, 4, 0x1f]
+    let on = Annotation { visibility: 1, body: move note }
+    let debug: Vec<u8> = [7, 2, 5, 0, 1, 2, 2, 0x7f, 3, 1, 5, 2, 4, 0, 5, 2, 6, 5, 1, 6, 1, 7, 8, 9, 7, 0x20, 0]
+    let insns: Vec<u16> = [0x001a, 4, 0x001c, 1, 0x0060, 0, 0x1071, 0, 0, 0x01ed, 0, 0x000e]
+    let code = Code {
+        registers: 3, ins: 1, outs: 1, insns: move insns, debug: move debug,
+        tries: [Try { start: 0, count: 4, handler: 0 }, Try { start: 4, count: 2, handler: 1 }],
+        handlers: [
+            Handler { catches: [Catch { ty: 3, addr: 11 }], catch_all: 11 },
+            Handler { catches: [Catch { ty: 3, addr: 11 }], catch_all: NO_INDEX },
+        ],
+    }
+    let method = Method { id: 0, flags: 9, code: .Some(move code), annotations: [on.clone()], param_annotations: [[on.clone()], []] }
+    Dex {
+        version: 35, types: [0, 1, 2, 3], protos: [Proto { shorty: 7, ret: 2, params: [1] }],
+        strings: [b"La;".to_vec(), b"I".to_vec(), b"V".to_vec(), b"Lb;".to_vec(), b"x".to_vec(), b"m".to_vec(), b"src".to_vec(), b"VI".to_vec()],
+        fields: [FieldId { class: 0, ty: 1, name: 4 }, FieldId { class: 0, ty: 1, name: 5 }],
+        methods: [MethodId { class: 0, proto: 0, name: 5 }, MethodId { class: 0, proto: 0, name: 4 }],
+        handles: [], call_sites: [],
+        classes: [Class {
+            ty: 0, flags: 1, super: 3, interfaces: [3], source: 6, annotations: [on.clone()],
+            static_fields: [Field { id: 0, flags: 8, value: [0x44, 1, 2, 3], annotations: [on.clone()] }],
+            instance_fields: [Field { id: 1, flags: 0, value: [], annotations: [on.clone()] }],
+            direct_methods: [move method], virtual_methods: [Method { id: 1, flags: 1, code: .None, annotations: [], param_annotations: [] }],
+        }],
+    }
+}
+
+/// What `read_class_lean` should make of class `i`, going by `read_class`.
+priv fn lean_of(d: [u8], i: u32) -> str {
+    let c = read_class(d, i) catch { bad => return failure(bad) }
+    c.annotations = []
+    for f in mut c.static_fields { f.annotations = []; f.value = [] }
+    for f in mut c.instance_fields { f.annotations = [] }
+    for m in mut c.direct_methods { strip(mut m) }
+    for m in mut c.virtual_methods { strip(mut m) }
+    shape(c)
+}
+
+priv fn strip(mut m: Method) {
+    m.annotations = []
+    for p in mut m.param_annotations { p = [] }
+    if m.code is .Some(code) {
+        let bare = code.clone()
+        bare.debug = []
+        m.code = .Some(move bare)
+    }
+}
+
+priv fn shape(c: Class) -> str {
+    let out = "${c.ty} ${c.flags} ${c.super} ${c.interfaces} ${c.source} ${c.annotations.len()}"
+    for f in c.static_fields { out.push(" s${f.id} ${f.flags} ${f.value} ${f.annotations.len()}") }
+    for f in c.instance_fields { out.push(" i${f.id} ${f.flags} ${f.value} ${f.annotations.len()}") }
+    for m in c.direct_methods { out.push(" d${method_shape(m)}") }
+    for m in c.virtual_methods { out.push(" v${method_shape(m)}") }
+    out
+}
+
+priv fn method_shape(m: Method) -> str {
+    let out = "${m.id} ${m.flags} ${m.annotations.len()} ${[p.len() for p in m.param_annotations]}"
+    if m.code is .Some(c) {
+        out.push(" ${c.registers} ${c.ins} ${c.outs} ${c.insns} ${c.debug}")
+        for t in c.tries { out.push(" t${t.start} ${t.count} ${t.handler}") }
+        for h in c.handlers {
+            out.push(" h${h.catch_all}")
+            for x in h.catches { out.push(" ${x.ty} ${x.addr}") }
+        }
+    }
+    out
+}
+
+test "the lean reader rejects what the full one does, for the same reason" {
+    let good = write(sample())?
+    let c = read_class(good, 0)?
+    assert c.annotations.len() == 1 && c.static_fields[0].value.len() == 4 && c.direct_methods[0].param_annotations.len() == 2
+    assert shape(read_class_lean(good, 0)?) == lean_of(good, 0)
+    let refused: u64 = 0
+    for at in 0..good.len() {
+        for bit in 0..9u8 {
+            let d = good.clone()
+            d[at] = if bit == 8 { 0xff } else { d[at] ^ (1u8 << bit) }
+            let lean = try { shape(read_class_lean(d, 0)?) } catch { bad => failure(bad) }
+            assert lean == lean_of(d, 0)
+            if lean.contains(" at ") { refused = refused + 1 }
+        }
+    }
+    for len in 0..good.len() {
+        let lean = try { shape(read_class_lean(good[0..len], 0)?) } catch { bad => failure(bad) }
+        assert lean == lean_of(good[0..len], 0)
+    }
+    assert refused > 500
+}
