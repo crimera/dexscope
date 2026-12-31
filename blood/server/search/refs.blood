@@ -95,6 +95,8 @@ pub struct DexRefs {
     priv slots: Vec<u16>,
     /// Some method holds an odd opcode, see `op_is_odd`.
     pub odd: bool,
+    /// The method table can be searched by class, see `searchable_methods`.
+    pub searchable: bool,
     /// Why reference searches must not use the file. The index still covers what could be read.
     pub problem: Option<str>,
 }
@@ -120,9 +122,32 @@ priv fn key_of(k: Keys, kind: u8, index: u64) -> u64 {
 priv const NO_SLOT: u32 = 0xffffffff
 
 pub fn index_refs(v: view.Dex) -> DexRefs {
-    let out = DexRefs { first: Vec.with_capacity<u32>(v.class_count.to_u64() + 1), ends: [], slots: [], odd: false, problem: .None }
+    let out = DexRefs {
+        first: Vec.with_capacity<u32>(v.class_count.to_u64() + 1), ends: [], slots: [], odd: false,
+        searchable: searchable_methods(v), problem: .None,
+    }
     fill_refs(v, mut out) catch { dex.Bad { what, .. } => { out.problem = .Some(what) } }
     out
+}
+
+/// Whether types are in the order of their descriptors and methods in the order of their classes, as the
+/// format wants. A damaged file may have them in any order, repeat a type, or have an arrow in a
+/// descriptor, so that a method's text does not tell where its class ends.
+priv fn searchable_methods(v: view.Dex) -> bool {
+    let last: [u8] = v.data.view_of()[0..0]
+    for i in 0..v.type_count {
+        let name = v.type_bytes(i)
+        if i > 0 && dex.cmp_mutf8(last, name) != .Less { return false }
+        if std.bytes.find_byte(name, 0, name.len(), '>') < name.len() { return false }
+        last = name
+    }
+    let class: u32 = 0
+    for i in 0..v.method_count {
+        let next = v.method(i).class
+        if next < class || next >= v.type_count { return false }
+        class = next
+    }
+    true
 }
 
 /// Walks the code twice, to count and then to place, so that nothing larger than the result is kept.

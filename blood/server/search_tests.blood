@@ -197,3 +197,147 @@ test "text matching" {
     assert mentions_id([9, 1, 1, 0xa4, 1, 0x13, 0x7f, 0], [0x7f1301a4])
     assert !mentions_id([9, 9, 2, 0xa4, 1, 0x13, 0x7f, 0], [0x7f1301a4])
 }
+
+priv fn string_index(strings: [Vec<u8>], text: str) -> u32 {
+    for i in 0..strings.len() { if std.bytes.eq(strings[i], dex.mutf8(text)) { return i.to_u32() } }
+    dex.NO_INDEX
+}
+
+/// A DEX file with these types, whose class `caller` has `count` methods `c000()V`, `c001()V`, and so on.
+/// Each calls `m()V` of every other class and ends with the opcode `last`.
+priv fn calling_dex(types: [str], caller: str, count: u64, last: u8) -> view.Dex fails { dex.Bad } {
+    let names: Vec<str> = []
+    for i in 0..count { names.push("c${i / 100}${i / 10 % 10}${i % 10}") }
+    let strings: Vec<Vec<u8>> = [dex.mutf8("m")]
+    for text in names { strings.push(dex.mutf8(text)) }
+    for text in types { strings.push(dex.mutf8(text)) }
+    strings.sort_by { (x: Vec<u8>, y: Vec<u8>) -> std.Ordering => dex.cmp_mutf8(x, y) }
+    strings.dedup()
+    let type_ids: Vec<u32> = []
+    let methods: Vec<dex.MethodId> = []
+    let insns: Vec<u16> = []
+    let void: u32 = 0
+    let class: u32 = 0
+    for i in 0..types.len() {
+        let ty = i.to_u32()
+        type_ids.push(string_index(strings, types[i]))
+        if types[i] == "V" {
+            void = ty
+        } else if types[i] == caller {
+            class = ty
+            for name in names { methods.push(dex.MethodId { class: ty, proto: 0, name: string_index(strings, name) }) }
+        } else {
+            // invoke-static {}, m()V
+            for unit in [0x0071u16, methods.len().to_u16(), 0] { insns.push(unit) }
+            methods.push(dex.MethodId { class: ty, proto: 0, name: string_index(strings, "m") })
+        }
+    }
+    insns.push(RETURN_VOID.to_u16())
+    let bodies: Vec<dex.Method> = []
+    for id in 0..methods.len() {
+        if methods[id].class != class { continue }
+        let code = dex.Code { registers: 1, ins: 0, outs: 0, insns: insns.clone(), tries: [], handlers: [], debug: [] }
+        bodies.push(dex.Method { id: id.to_u32(), flags: 8, code: .Some(move code), annotations: [], param_annotations: [] })
+    }
+    let defined = dex.Class {
+        ty: class, flags: 1, super: dex.NO_INDEX, interfaces: [], source: dex.NO_INDEX, annotations: [], static_fields: [],
+        instance_fields: [], direct_methods: move bodies, virtual_methods: [],
+    }
+    let shorty = string_index(strings, "V")
+    let d = dex.Dex {
+        version: 35, strings: move strings, types: move type_ids, protos: [dex.Proto { shorty, ret: void, params: [] }],
+        fields: [], methods: move methods, handles: [], call_sites: [], classes: [move defined],
+    }
+    let bytes = dex.write(d)?
+    let v = view.open(bytes.clone())?
+    // The writer refuses bad code, so the last unit is put in afterwards.
+    let written: Vec<view.Member> = []
+    methods_into(v, 0, mut written)?
+    for m in written {
+        let c = v.code(m.code)?
+        bytes[c.insns + c.units.to_u64() * 2 - 2] = last
+    }
+    view.open(move bytes)?
+}
+
+priv const RETURN_VOID: u8 = 0x0e
+/// The opcode of a three-unit instruction.
+priv const CUT_OFF: u8 = 0x14
+
+priv fn apk_of(move dexes: Vec<view.Dex>) -> Apk {
+    let entries: Vec<Entry> = []
+    for d in move dexes { entries.push(Entry { name: "classes${entries.len()}.dex", dex: move d }) }
+    let sorted = sorted_classes(entries)
+    Apk { path: "/t.apk", entries: move entries, sorted: move sorted, refs: Lazy.new() }
+}
+
+/// The number of matches, or -1 for an error.
+priv fn method_anchor_count(a: Apk, anchor: str) -> i64 needs { std.tasks.Tasks } {
+    let found = search_anchor(a, .Method, anchor, .None) catch { Failure { .. } => return -1 }
+    found.len().to_i64()
+}
+
+priv const CALLER: str = "Lc;"
+/// By UTF-16 unit the emoji comes before the ligature, which is the order of a DEX file. In UTF-8 it is after.
+priv const NAMED_TYPES: [str; 5] = ["La;", "Lc;", "L😀;", "Lﬀ;", "V"]
+
+/// `v` with an entry of the table whose offset is at `header` changed for another one, or both swapped.
+/// Entries take `size` bytes.
+priv fn damaged(v: view.Dex, header: u64, size: u64, from: u64, to: u64, swap: bool) -> view.Dex fails { dex.Bad } {
+    let bytes = v.data.clone()
+    let table = std.bytes.load_u32_le(bytes, header).to_u64()
+    for i in 0..size {
+        bytes[table + to * size + i] = v.data[table + from * size + i]
+        if swap { bytes[table + from * size + i] = v.data[table + to * size + i] }
+    }
+    view.open(move bytes)?
+}
+
+test "method anchors in sorted and damaged tables" {
+    provide { std.tasks.PoolTasks } {
+        let sound = calling_dex(NAMED_TYPES, CALLER, 1, RETURN_VOID)?
+        assert index_refs(sound).searchable
+        let types = damaged(sound, 0x44, 4, 0, 2, true)?
+        let methods = damaged(sound, 0x5c, 8, 0, 3, true)?
+        // Two types with one descriptor: `La;` has two methods then, and the emoji none.
+        let twice = damaged(sound, 0x44, 4, 0, 2, false)?
+        let arrow = calling_dex(["La->b;", "La;", CALLER, "V"], CALLER, 1, RETURN_VOID)?
+        let a = apk_of([move sound, move types, move methods, move twice, move arrow])
+        for i in 1..a.entries.len() { assert !index_refs(a.entries[i].dex).searchable }
+        for anchor in ["L😀;->m()V", "L😀;->m"] { assert method_anchor_count(a, anchor) == 3 }
+        for anchor in ["Lﬀ;->m()V", "Lﬀ;->m("] { assert method_anchor_count(a, anchor) == 4 }
+        assert method_anchor_count(a, "La;->m()V") == 6
+        assert method_anchor_count(a, "La->b;->m()V") == 1
+        assert method_anchor_count(a, "->m") == 14
+        for anchor in ["L😁;->m()V", "Lﬀ;->n", "Lb;->m()V", "La;->m()", "La;->m(I)V", "m"] { assert method_anchor_count(a, anchor) == 0 }
+        close_apk(move a)
+    }
+}
+
+test "a search by class finds what a scan finds" {
+    let v = calling_dex(NAMED_TYPES, CALLER, 12, RETURN_VOID)?
+    for text in ["Lc;->c003()V", "Lc;->c00", "Lc;->", "Lc;-", "Lc;", "L", "", "->m()V", "->c01", "L😀;->m()V", "L😁;->m()V", "La;->m()V->", "La;->m()Vx"] {
+        for exact in [true, false] {
+            let found = wanted_methods(v, [dex.mutf8(text)], exact, true)
+            let scanned = wanted_methods(v, [dex.mutf8(text)], exact, false)
+            assert found.len() == scanned.len()
+            for i in 0..found.len() { assert found[i].id == scanned[i].id }
+        }
+    }
+    // The groups follow the texts, the order follows the table.
+    let two = wanted_methods(v, [dex.mutf8("L😀;->m()V"), dex.mutf8("La;->m()V")], true, true)
+    assert two.len() == 2 && two[0].group == 1 && two[1].group == 0 && two[0].id < two[1].id
+}
+
+test "a DEX file that cannot be read fails only the anchors it has" {
+    provide { std.tasks.PoolTasks } {
+        let a = apk_of([calling_dex(["La;", "Lc;", "V"], CALLER, 1, RETURN_VOID)?, calling_dex(["Lb;", "Lc;", "V"], CALLER, 1, CUT_OFF)?])
+        // The first round makes the index.
+        for _ in 0..2 {
+            assert method_anchor_count(a, "Lx;->m()V") == 0
+            assert method_anchor_count(a, "La;->m()V") == 1
+            assert method_anchor_count(a, "Lb;->m()V") == -1
+        }
+        close_apk(move a)
+    }
+}

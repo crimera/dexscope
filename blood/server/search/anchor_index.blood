@@ -181,19 +181,40 @@ priv fn scan_methods(a: Apk, texts: [str], exact: bool, within: Option<Vec<u8>>,
 needs { std.tasks.Tasks } fails { Failure } {
     let patterns: Vec<Vec<u8>> = []
     for t in texts { patterns.push(dex.mutf8(t)) }
-    let wanted = std.tasks.par_map_dynamic(a.entries, 1) { e =>
-        let out: Vec<Wanted> = []
-        for id in 0..e.dex.method_count {
-            for group in 0..patterns.len() {
-                if method_text_matches(e.dex, id, patterns[group], exact) {
-                    out.push(Wanted { id, group: group.to_u32() })
-                    break
-                }
-            }
-        }
-        out
+    let entries: Vec<u64> = []
+    for e in 0..a.entries.len() { entries.push(e) }
+    let wanted = a.with_refs { refs =>
+        std.tasks.par_map_dynamic(entries, 1) { e => wanted_methods(a.entries[e].dex, patterns, exact, refs.dexes[e].searchable) }
     }
     scan_refs(a, .Method, REF_METHOD, wanted, within, by_site)?
+}
+
+/// The methods whose text is, or starts with, one of `texts`, by index.
+priv fn wanted_methods(v: view.Dex, texts: [Vec<u8>], exact: bool, searchable: bool) -> Vec<Wanted> {
+    let out: Vec<Wanted> = []
+    for group in 0..texts.len() {
+        let (from, to) = if searchable { methods_to_try(v, texts[group], exact) } else { (0u32, v.method_count) }
+        for id in from..to { if method_text_matches(v, id, texts[group], exact) { out.push(Wanted { id, group: group.to_u32() }) } }
+    }
+    // Texts differ, so only an exact match can be asked of several, and no method matches two.
+    if texts.len() > 1 { out.sort_by { (x: Wanted, y: Wanted) -> std.Ordering => x.id.cmp(y.id) } }
+    out
+}
+
+/// The range of methods that can match a text, in a DEX file for which `searchable_methods` holds.
+priv fn methods_to_try(v: view.Dex, text: [u8], exact: bool) -> (u32, u32) {
+    let arrow = std.bytes.find(text, 0, text.len(), b"->")
+    if arrow == text.len() { return if exact { (0, 0) } else { (0, v.method_count) } }
+    if arrow == 0 && !exact { return (0, v.method_count) }
+    let owner = text[0..arrow]
+    let lo: u32 = 0
+    let hi = v.type_count
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if dex.cmp_mutf8(v.type_bytes(mid), owner) == .Less { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == v.type_count || !std.bytes.eq(v.type_bytes(lo), owner) { return (0, 0) }
+    ref_members_of(v, .Method, lo, .None)
 }
 
 /// Whether `Lowner;->name(params)ret` is, or starts with, a text, without building it. A text that
@@ -246,6 +267,7 @@ priv fn scan_refs(
 
 priv fn scan_users(a: Apk, refs: ApkRefs, entry: u64, ref: u8, wanted: [Wanted], within: Option<Vec<u8>>) -> AnchorScan {
     let v: view view.Dex = a.entries[entry].dex
+    let odd = refs.dexes[entry].odd
     let out = AnchorScan.new()
     for f in refs.dexes[entry].users_of_any(v, ref, wanted) {
         if !class_in_package(v, f.class, within) { continue }
@@ -254,15 +276,16 @@ priv fn scan_users(a: Apk, refs: ApkRefs, entry: u64, ref: u8, wanted: [Wanted],
             let code = v.code(f.method.code)?
             ref_hits(v, code, ref, wanted, mut out.hits)?
         } catch { dex.Bad { what, .. } => { out.problem = .Some(what) } }
-        keep_anchor_method(v, entry, f.class, f.method, from, mut out)
+        keep_anchor_method(v, entry, f.class, f.method, from, odd, mut out)
     }
     out
 }
 
-/// Records the method whose hits start at `from`, if there are any.
-priv fn keep_anchor_method(v: view.Dex, entry: u64, class: u32, m: view.Member, from: u64, mut out: AnchorScan) {
+/// Records the method whose hits start at `from`, if there are any. `odd` says whether the DEX file has
+/// opcodes to look for.
+priv fn keep_anchor_method(v: view.Dex, entry: u64, class: u32, m: view.Member, from: u64, odd: bool, mut out: AnchorScan) {
     if out.hits.len() == from { return }
-    if out.problem.is_none() && has_unknown_opcode(v, m.code) {
+    if odd && out.problem.is_none() && has_unknown_opcode(v, m.code) {
         out.problem = .Some(
             "invalid anchor search: Could not verify the Dalvik width of an instruction in ${v.type_text(v.class(class).ty)} (method ${m.id}).",
         )
@@ -290,14 +313,14 @@ priv fn has_unknown_opcode(v: view.Dex, off: u32) -> bool {
 }
 
 priv fn scan_literals(a: Apk, values: [i64], within: Option<Vec<u8>>) -> Matches needs { std.tasks.Tasks } fails { Failure } {
-    let scans = std.tasks.par_map_dynamic(class_runs(a), 1) { run => scan_run(a, run, values, within) }
     a.with_refs { refs => try {
         if refs.problem is .Some(what) { fail anchor_search_failed(a, what) }
+        let scans = std.tasks.par_map_dynamic(class_runs(a), 1) { run => scan_run(a, run, values, within, refs.dexes[run.entry].odd) }
         order_matches(a, refs, .Integer, scans, values.len() > 1, true)?
     } }?
 }
 
-priv fn scan_run(a: Apk, run: ClassRun, values: [i64], within: Option<Vec<u8>>) -> AnchorScan {
+priv fn scan_run(a: Apk, run: ClassRun, values: [i64], within: Option<Vec<u8>>, odd: bool) -> AnchorScan {
     let v: view view.Dex = a.entries[run.entry].dex
     let out = AnchorScan.new()
     let methods: Vec<view.Member> = []
@@ -310,7 +333,7 @@ priv fn scan_run(a: Apk, run: ClassRun, values: [i64], within: Option<Vec<u8>>) 
                 if m.code == 0 { continue }
                 let from = out.hits.len()
                 literal_hits(v, v.code(m.code)?, values, mut out.hits)?
-                keep_anchor_method(v, run.entry, class, m, from, mut out)
+                keep_anchor_method(v, run.entry, class, m, from, odd, mut out)
             }
         }
     } catch { dex.Bad { what, .. } => { out.problem = .Some(what) } }
