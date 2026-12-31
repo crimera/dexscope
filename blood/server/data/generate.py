@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Generates arsc_frameworks.blood and android_names.blood. Needs the zstd command.
 
-Usage: python3 -I generate.py FRAMEWORKS_DIR ANDROID_ATTRS_RS
+Usage: python3 -I blood/server/data/generate.py blood/server/data/frameworks ANDROID_ATTRS_RS
 
-FRAMEWORKS_DIR holds android-NN.apk. ANDROID_ATTRS_RS is reseam's axml/android_attrs/generated/mod.rs.
+The first argument is the directory with android-NN.apk. ANDROID_ATTRS_RS is a table from Reseam
+(https://github.com/Reseam/reseam), at revision 9c7eeb31e1e0646e57abd60881c6b3d976357106:
+crates/apk/src/axml/android_attrs/generated/mod.rs. Another revision gives other names.
 """
 
 import pathlib

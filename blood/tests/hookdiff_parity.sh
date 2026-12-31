@@ -14,6 +14,7 @@ key=$(printf '%s|' "$baseline" "$churned" "$map" "$prefix" "$excludes" "$limit" 
 ref=$PWD/build/ref/hdref-$key; mkdir -p build/ref
 out=$(mktemp -d "${TMPDIR:-/tmp}/hookdiff.XXXXXX"); trap 'rm -rf "$out"' EXIT
 if [ ! -f "$ref.txt" ]; then
+  [ -f build/dexscope.jar ] || { echo "missing reference: blood/build/dexscope.jar (the last Kotlin build of dexscope, which git does not track)" >&2; exit 1; }
   java -Xmx4g -cp build/dexscope.jar tests/ChurnReference.java hook-diff "$baseline" "$churned" "$map" "$prefix" "$excludes" "$limit" > "$ref.$$.txt"
   mv "$ref.$$.txt" "$ref.txt"
 fi

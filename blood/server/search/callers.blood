@@ -341,7 +341,7 @@ pub fn callers_tree(a: Apk, t: RefTarget, depth: i32, limit: u64) -> Answer need
         if refs.odd {
             fail failure(
                 "UNSUPPORTED_ARGUMENT",
-                "--depth is not available for this APK: it holds bytecode only the JVM daemon decodes, and the JVM does not support --depth.",
+                "--depth is not available for this APK: it holds bytecode that --depth cannot read.",
                 "Use xref without --depth.",
             )
         }

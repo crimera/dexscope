@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Runs the Rust and Blood clients against a fake daemon and compares request, output, and status.
 
-usage: client_parity.py RUST_BIN BLOOD_BIN
+usage: client_parity.py [RUST_BIN BLOOD_BIN]
+
+The defaults are blood/build/dexscope-rust, the last Rust build, which git does not track, and blood/build/dexscope.
 """
 import json, os, random, socket, subprocess, sys, tempfile, threading
 
@@ -134,7 +136,15 @@ def run(binary, argv, reply, root):
 
 
 def main():
-    rust, blood = map(os.path.abspath, sys.argv[1:3])
+    build = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../build")
+    bins = sys.argv[1:] or [os.path.join(build, "dexscope-rust"), os.path.join(build, "dexscope")]
+    if len(bins) != 2:
+        raise SystemExit("usage: client_parity.py [RUST_BIN BLOOD_BIN]")
+    rust, blood = map(os.path.abspath, bins)
+    if not os.access(rust, os.X_OK):
+        raise SystemExit(f"missing reference: {rust} (the last Rust build of dexscope)")
+    if not os.access(blood, os.X_OK):
+        raise SystemExit(f"missing binary: {blood}")
     root = os.path.realpath(tempfile.mkdtemp(prefix="dsc"))
     j = lambda n: os.path.join(root, n)
     open(j("fp.json"), "w").write(FP)

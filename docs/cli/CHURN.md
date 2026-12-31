@@ -12,7 +12,7 @@ dexscope churn app.apk -o churned.apk --mode strict --touched-from app-patched.a
 dexscope hook-diff app-patched.apk churned-patched.apk --map map.json
 ```
 
-Both commands need Java and run in the JVM sidecar.
+Both commands run in the client process and do not use the daemon.
 
 ## churn
 

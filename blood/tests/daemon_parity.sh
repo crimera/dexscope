@@ -6,22 +6,21 @@
 #
 # usage: daemon_parity.sh [--cases FILE]... [--filter TEXT]
 #
-#   RUST_BIN     the reference (default ~/.local/bin/dexscope)
+#   RUST_BIN     the reference, the last Rust build (default blood/build/dexscope-rust, which git does not track)
 #   BLOOD_BIN    the binary to test (default blood/build/dexscope; build one of your own to try a private copy)
 #   SOCK_PREFIX  path prefix of the sockets (default: unique per run)
 #   KEEP=1       leave the run's directory, with both daemon logs, in place
 
 here="$(cd "$(dirname "$0")" && pwd)"
-parity="$here/../../tests/parity"
-rust="${RUST_BIN:-$HOME/.local/bin/dexscope}"
+parity="$here/parity"
+rust="${RUST_BIN:-$here/../build/dexscope-rust}"
 blood="${BLOOD_BIN:-$here/../build/dexscope}"
 prefix="${SOCK_PREFIX:-/tmp/dsb-$$}"
 downloads=/Volumes/realme/Dev/morphe/downloads
 run="$(mktemp -d "/tmp/dsb-run.XXXXXX")" || exit 1
 
-for bin in "$rust" "$blood"; do
-  [ -x "$bin" ] || { echo "missing binary: $bin" >&2; exit 1; }
-done
+[ -x "$rust" ] || { echo "missing reference: $rust (the last Rust build of dexscope; set RUST_BIN to use another copy)" >&2; exit 1; }
+[ -x "$blood" ] || { echo "missing binary: $blood (build it, or set BLOOD_BIN)" >&2; exit 1; }
 
 pids=()
 cleanup() {

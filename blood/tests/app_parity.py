@@ -4,7 +4,8 @@
 usage: app_parity.py [--seed N] [--count N] [--patterns FILE] APK [OTHER_VERSION]
 
 Targets come from the APK itself, so any app works. PATTERNS holds one regular expression per line.
-RUST_BIN and BLOOD_BIN choose the binaries (default ~/.local/bin/dexscope and build/dexscope).
+RUST_BIN and BLOOD_BIN choose the binaries (default blood/build/dexscope-rust, the last
+Rust build, which git does not track, and blood/build/dexscope).
 """
 import argparse, collections, json, os, random, re, shutil, signal, socket, subprocess, sys, tempfile, time
 
@@ -19,8 +20,12 @@ signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))  # so that a time limit st
 rng = random.Random(o.seed)
 here = os.path.dirname(os.path.abspath(__file__))
 root = os.path.realpath(tempfile.mkdtemp(prefix="dsa", dir="/tmp"))
-bins = {"rust": os.environ.get("RUST_BIN", os.path.expanduser("~/.local/bin/dexscope")),
+bins = {"rust": os.environ.get("RUST_BIN", os.path.join(here, "../build/dexscope-rust")),
         "blood": os.environ.get("BLOOD_BIN", os.path.join(here, "../build/dexscope"))}
+if not os.access(bins["rust"], os.X_OK):
+    raise SystemExit(f"missing reference: {bins['rust']} (the last Rust build of dexscope; set RUST_BIN to use another copy)")
+if not os.access(bins["blood"], os.X_OK):
+    raise SystemExit(f"missing binary: {bins['blood']} (build it, or set BLOOD_BIN)")
 procs, spent, slowest = {}, collections.Counter(), collections.defaultdict(lambda: [0, 0])
 
 

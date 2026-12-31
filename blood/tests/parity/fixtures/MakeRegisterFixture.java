@@ -1,8 +1,8 @@
-// Generates the DEX files behind tests/parity/fixtures/registers.apk (see make-fixture.sh).
+// Generates the DEX files behind blood/tests/parity/fixtures/registers.apk (see make-fixture.sh).
 // The methods are not meant to run; they exist to give analyze_registers parameter layouts that
 // the YouTube APKs lack (Compose, Kotlin $default, wide parameters, huge register frames).
 //
-//   java --class-path build/libs/dexscope.jar MakeRegisterFixture.java OUT_DIR
+//   java --class-path blood/build/dexscope.jar MakeRegisterFixture.java OUT_DIR
 import com.android.tools.smali.dexlib2.AccessFlags;
 import com.android.tools.smali.dexlib2.Opcode;
 import com.android.tools.smali.dexlib2.Opcodes;

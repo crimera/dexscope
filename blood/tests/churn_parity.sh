@@ -12,6 +12,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 modes=$1; apk=${2:--}; scopes=${3:--}; touched=${4:--}; repack=${5:--}
 [ "$apk" = - ] && apk=/Volumes/realme/Dev/morphe/downloads/youtube-music-8.51.51.apk
 bin=${BLOOD_BIN:-build/churnrt}; seed=${SEED:-7}
+[ -f build/dexscope.jar ] || { echo "missing reference: blood/build/dexscope.jar (the last Kotlin build of dexscope, which git does not track)" >&2; exit 1; }
 key=$(printf '%s|' "$modes" "$apk" "$scopes" "$touched" "$repack" "$seed" | shasum | cut -c1-12)
 ref=$PWD/build/ref/$key; mkdir -p build/ref
 out=$(mktemp -d "${TMPDIR:-/tmp}/churn.XXXXXX"); trap 'rm -rf "$out"' EXIT

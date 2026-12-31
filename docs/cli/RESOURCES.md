@@ -48,8 +48,7 @@ reports how many XML files were scanned or skipped.
 `res search` performs an exact search across scalar resource values in every
 configuration. It follows reference aliases before comparing, so the results
 also include resources that resolve to the requested literal. Color matching
-is case-insensitive and accepts six- or eight-digit hex colors. The reusable
-Kotlin API is `ResolveResource.searchResolvedValues(apk, value, type?)`.
+is case-insensitive and accepts six- or eight-digit hex colors.
 
 ## Bundled layout XML in Instagram 449
 

@@ -17,9 +17,9 @@ are trademarks of their owners; this license grants no rights to use them.
 Source files that contain code taken or adapted from Reseam keep Reseam's
 copyright notice in their headers, alongside any Dexscope notice.
 
-The native daemon bundles the Android framework resource tables found in
-client-native/assets/frameworks/android-NN.apk. blood/server/arsc_frameworks.blood
-embeds the same tables, compressed. They are the same tables that
+Dexscope bundles the Android framework resource tables found in
+blood/server/data/frameworks/android-NN.apk. blood/server/arsc_frameworks.blood
+embeds them, compressed. They are the same tables that
 ARSCLib (https://github.com/REAndroid/ARSCLib, Apache License 2.0) ships, and
 they are derived from the Android Open Source Project's framework-res
 resources (Copyright The Android Open Source Project, Apache License 2.0). The

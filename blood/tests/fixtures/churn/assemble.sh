@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Rebuilds NAME.dex from base/*.smali plus NAME/*.smali. Needs Java and smali 3.0.10 in the Gradle cache.
+# Rebuilds NAME.dex from base/*.smali plus NAME/*.smali. Needs Java, and smali 3.0.10 with its
+# dependencies in the Gradle cache (~/.gradle/caches). Dexscope itself no longer uses Gradle, so any other project
+# that depends on com.android.tools.smali:smali:3.0.10 has to put them there.
 set -euo pipefail
 cd "$(dirname "$0")"
 cache=~/.gradle/caches/modules-2/files-2.1

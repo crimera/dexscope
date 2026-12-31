@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Differential parity harness: JVM dexscope daemon vs native dexscope daemon.
+"""Compares the replies of two dexscope daemons: the reference ("jvm") and the one to test ("native").
 
+../daemon_parity.sh starts both and runs this. Today the reference is the last Rust build.
 Each case is sent to both sockets in compact and json format and the raw
 response bytes are compared. Run with `python3 -I` (stdlib only).
 """
@@ -213,9 +214,9 @@ def check(case, fmt, apks, args):
 
 
 def build_parser():
-    parser = argparse.ArgumentParser(description="Compare JVM and native dexscope daemon responses byte-for-byte.")
-    parser.add_argument("--jvm-socket", required=True, metavar="PATH", help="socket of the JVM daemon")
-    parser.add_argument("--native-socket", required=True, metavar="PATH", help="socket of the native daemon")
+    parser = argparse.ArgumentParser(description="Compare the responses of two dexscope daemons byte for byte.")
+    parser.add_argument("--jvm-socket", required=True, metavar="PATH", help="socket of the reference daemon")
+    parser.add_argument("--native-socket", required=True, metavar="PATH", help="socket of the daemon to test")
     parser.add_argument("--cases", required=True, action="append", metavar="FILE",
                         help="JSON Lines case file; repeat to load several files")
     parser.add_argument("--filter", metavar="SUBSTR", help="only run cases whose name contains SUBSTR")

@@ -1,7 +1,10 @@
 # Dexscope
 
-Dexscope is a path-first Android APK and Dalvik bytecode analysis CLI. It
-provides one command-line entry point backed by a persistent local daemon.
+Dexscope is a path-first Android APK and Dalvik bytecode analysis CLI. It is one
+binary, written in [Blood](https://github.com/anomalyco/blood), that is both the
+client and the local daemon. The daemon keeps opened APKs in memory between
+commands. It starts with the first command that needs it and stops after 30 idle
+minutes.
 
 ```bash
 dexscope inspect-class ./app.apk 'Lcom/example/Main;'
@@ -10,44 +13,28 @@ dexscope server
 
 ## Install
 
-Download the macOS build for your Mac from the
-[latest release](https://github.com/crimera/dexscope/releases/latest), or:
+Dexscope runs on Apple Silicon Macs. Build it from source with
+[Blood](https://github.com/anomalyco/blood) 0.0.28. `blood/workspace.blood` pins
+that version, and a newer `blood` offers to download it.
 
 ```bash
-arch=$(uname -m) # arm64 or x86_64
+git clone https://github.com/crimera/dexscope
+cd dexscope/blood
+blood build dexscope.main --release -o build/dexscope
 mkdir -p ~/.local/bin
-curl -fsSL "https://github.com/crimera/dexscope/releases/latest/download/dexscope-macos-$arch.tar.gz" |
-  tar -xz -C ~/.local/bin --strip-components 1 "dexscope-macos-$arch/dexscope" "dexscope-macos-$arch/dexscope-server"
+install -m 755 build/dexscope ~/.local/bin/dexscope
 ```
 
-Keep `dexscope` and `dexscope-server` in the same directory. `churn` and
-`hook-diff` run in `dexscope-server` and need Java 17 or newer. The binaries
-are not notarized: if you download the archive with a browser, clear the
-quarantine flag with `xattr -d com.apple.quarantine <archive>` before
-extracting it.
-
-### From source
-
-Build and install the native client and JVM daemon launcher:
-
-```bash
-./gradlew install
-```
-
-Verify the installation:
+Verify the installation. After an upgrade, `restart` replaces a daemon that still
+runs the old version:
 
 ```bash
 dexscope --version
+dexscope daemon restart
 dexscope ping
-dexscope daemon status
 ```
 
-For machines without Java, build the optional platform-specific runtime
-distribution:
-
-```bash
-./gradlew clean jlinkDist
-```
+A build from source reports version `0.0.0-dev`.
 
 ## Common commands
 
@@ -89,13 +76,19 @@ artifacts can be supplied with repeated `--apk` options for comparisons.
 
 ## Development
 
+Run these in `blood/`:
+
 ```bash
-./gradlew clean test --no-daemon
-cargo test --manifest-path client-native/Cargo.toml
+blood check                                           # type-check
+blood test                                            # all tests; name a package to run fewer, such as `server`
+blood build dexscope.main --release -o build/dexscope
 ```
 
-`bin/dexscope` is a source-tree development wrapper. It uses the native client
-when available and otherwise falls back to the JVM launcher.
+To try a build without touching the daemon you use, give it a socket of its own
+with `DEXSCOPE_SOCKET=/tmp/dexscope-dev.sock`.
+
+The scripts in `blood/tests` compare Dexscope with its earlier Rust and Kotlin
+versions. They need builds of those in `blood/build`, which are not in git.
 
 ## Releases
 
@@ -120,7 +113,7 @@ later](LICENSE). See [NOTICE](NOTICE) for third-party attributions.
 
 ### Credits
 
-Dexscope's native DEX and APK handling uses code from
+Dexscope's DEX and APK handling uses code from
 [Reseam](https://github.com/Reseam/reseam), Copyright (C) 2026 Reseam contributors,
 licensed under AGPL-3.0-or-later with additional terms under section 7.
 Dexscope is a separate project and is not affiliated with or endorsed by
