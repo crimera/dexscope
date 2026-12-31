@@ -6,6 +6,8 @@ const MAX_DIFF_METHODS: u64 = 10000
 const MAX_CLASS_METHODS: u64 = 256
 /// How many results of each kind a comparison lists.
 const MAX_LISTED_METHODS: u64 = 64
+/// How many changed methods one task verifies.
+priv const VERIFY_BATCH: u64 = 64
 
 /// `verify_method`: checks the bytecode of one method, conservatively.
 pub fn verify_method(ctx: Ctx, args: Args) -> Answer needs { std.sys.Clock, std.sys.Fs } fails { Failure } {
@@ -237,7 +239,7 @@ priv fn method_json(apk: str, r: MethodResult) -> str {
 }
 
 /// `verify_diff`: verifies the methods whose code differs between two APKs.
-pub fn verify_diff(ctx: Ctx, args: Args) -> Answer needs { std.sys.Clock, std.sys.Fs } fails { Failure } {
+pub fn verify_diff(ctx: Ctx, args: Args) -> Answer needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { Failure } {
     let source = normalize(apk_named(args, ["source_apk", "sourceApk", "apk1", "original_apk"])?)?
     let target = normalize(apk_named(args, ["target_apk", "targetApk", "apk2", "patched_apk", "apk"])?)?
     let millis = args.strict_int("timeout_millis", DEFAULT_VERIFY_MILLIS)?
@@ -247,8 +249,10 @@ pub fn verify_diff(ctx: Ctx, args: Args) -> Answer needs { std.sys.Clock, std.sy
     ctx.repo.with_apk(source) { a => try ctx.repo.with_apk(t.apk) { b => try verify_changes_in_time(a, source, b, t) } }?
 }
 
-priv fn verify_changes_in_time(a: Apk, source: str, b: Apk, t: TimeLimit) -> Answer needs { std.sys.Clock } fails { Failure } {
-    verify_changes(a, source, b, t.apk, t.deadline) catch { TimedOut { stage } => fail t.failure(stage), _ => ? }
+priv fn verify_changes_in_time(
+    a: Apk, source: str, b: Apk, t: TimeLimit,
+) -> Answer needs { std.sys.Clock, std.tasks.Tasks } fails { Failure } {
+    verify_changes(a, source, b, t) catch { TimedOut { stage } => fail t.failure(stage), _ => ? }
 }
 
 /// The first of several arguments that is present, which must then be a string.
@@ -262,55 +266,22 @@ priv fn apk_named(args: Args, names: [str]) -> str fails { Failure } {
     fail failure("INVALID_ARGUMENT", "${names[0]} must be provided.", "Provide source and target APKs.")
 }
 
+@derive(Copy)
 priv struct Changed { class: ClassRef, slot: MethodSlot }
 
-priv fn verify_changes(
-    a: Apk, source: str, b: Apk, target: str, deadline: Deadline,
-) -> Answer needs { std.sys.Clock } fails { TimedOut, Failure } {
-    deadline.check("comparing classes across APKs")?
-    let changed: Vec<Changed> = []
-    let count: u64 = 0
-    for c in b.classes() {
-        deadline.check_every(count, "scanning target classes")?
-        let v = b.dex(c)
-        let olds: Vec<MethodSlot> = []
-        let before = a.lower_bound(b.descriptor_bytes(c))
-        // The last definition counts.
-        let old_class: Option<ClassRef> = .None
-        while before < a.sorted.len() {
-            if !std.bytes.eq(a.descriptor_bytes(a.sorted[before]), b.descriptor_bytes(c)) { break }
-            old_class = .Some(a.sorted[before])
-            before = before + 1
-        }
-        let slots = class_methods(b.dex(c), c.index)?
-        if old_class is .Some(old) { olds = class_methods(a.dex(old), old.index)? }
-        for k in 0..slots.len() {
-            let slot = slots[k]
-            if !slot.has_bytecode() { continue }
-            if old_class is .Some(old) {
-                if old_method(a.dex(old), olds, v, slot, k) is .Some(m) {
-                    let same = source == target && old == c
-                    if !code_differs(a.dex(old), olds[m].code, v, slot, same, b.descriptor_bytes(c))? { continue }
-                }
-            }
-            if changed.len() < MAX_DIFF_METHODS { changed.push(Changed { class: c, slot }) }
-            count = count + 1
-        }
-    }
+/// The methods that differ in a part of the target, in order, and how many there are.
+priv struct Changes { methods: Vec<Changed>, count: u64 }
 
-    let invalid: Vec<MethodResult> = []
-    let sample: Vec<MethodResult> = []
-    let totals: [u64; 3] = [0, 0, 0]
-    for x in changed {
-        let class = b.descriptor(x.class)
-        let ty = b.class(x.class).ty
-        let r = verify_or_time_out(b.dex(x.class), class, ty, x.slot, deadline, "verifying modified method")?
-        let kind = match r.result.status { .Invalid => 0u64, .Inconclusive => 1, .Valid => 2 }
-        totals[kind] = totals[kind] + 1
-        if sample.len() < MAX_LISTED_METHODS { sample.push(r.result.clone()) }
-        if kind == 0 && invalid.len() < MAX_LISTED_METHODS { invalid.push(r.result.clone()) }
-        if r.late { break }
-    }
+/// How many methods of each status there are, and the first of them. `late` says that time ran out.
+priv struct Tally { totals: [u64; 3], invalid: Vec<MethodResult>, sample: Vec<MethodResult>, late: bool }
+
+priv fn verify_changes(
+    a: Apk, source: str, b: Apk, t: TimeLimit,
+) -> Answer needs { std.sys.Clock, std.tasks.Tasks } fails { TimedOut, Failure } {
+    let target = t.apk.clone()
+    t.deadline.check("comparing classes across APKs")?
+    let Changes { methods: changed, count } = changed_methods(a, b, source == target, t)?
+    let Tally { totals, invalid, sample, .. } = verify_changed(b, changed, t.deadline)?
     let status = overall(totals[0], totals[1])
     let o = Obj.new()
     o.text("source_apk", source)
@@ -328,6 +299,102 @@ priv fn verify_changes(
     for r in sample { listed.push(method_json(target, r)) }
     o.json("sample_methods", array(listed))
     answer(o.done(), trim_newline(diff_text("$source -> $target", count, totals, invalid, sample)))
+}
+
+/// Compares the classes of `b` with those of `a`. `same` says that both are the same APK.
+priv fn changed_methods(
+    a: Apk, b: Apk, same: bool, t: TimeLimit,
+) -> Changes needs { std.sys.Clock, std.tasks.Tasks } fails { Failure } {
+    let twins = std.tasks.par_map_dynamic(b.entries, 1) { e => pool_twin(a, e.dex) }
+    let runs = class_runs(b)
+    let parts = std.tasks.par_map_dynamic(runs, 1) { run => try changes_in_time(a, b, same, twins[run.entry], run, t) }
+    let out = Changes { methods: [], count: 0 }
+    // In order, so that the first failure is the one reported.
+    for part in move parts {
+        let Changes { methods, count } = (move part)?
+        for m in methods { if out.methods.len() < MAX_DIFF_METHODS { out.methods.push(m) } }
+        out.count = out.count + count
+    }
+    out
+}
+
+priv fn changes_in_time(
+    a: Apk, b: Apk, same: bool, twin: Option<u32>, run: ClassRun, t: TimeLimit,
+) -> Changes needs { std.sys.Clock } fails { Failure } {
+    changes_in_run(a, b, same, twin, run, t.deadline) catch { TimedOut { stage } => fail t.failure(stage), _ => ? }
+}
+
+priv fn changes_in_run(
+    a: Apk, b: Apk, same: bool, twin: Option<u32>, run: ClassRun, deadline: Deadline,
+) -> Changes needs { std.sys.Clock } fails { TimedOut, Failure } {
+    let out = Changes { methods: [], count: 0 }
+    let v: view view.Dex = b.entries[run.entry].dex
+    for index in run.from..run.to {
+        deadline.check("scanning target classes")?
+        let c = ClassRef { entry: run.entry.to_u32(), index }
+        let class = b.descriptor_bytes(c)
+        // The last definition counts.
+        let old_class: Option<ClassRef> = .None
+        for at in a.lower_bound(class)..a.sorted.len() {
+            if !std.bytes.eq(a.descriptor_bytes(a.sorted[at]), class) { break }
+            old_class = .Some(a.sorted[at])
+        }
+        let slots = class_methods(v, index)?
+        let olds: Vec<MethodSlot> = []
+        if old_class is .Some(old) { olds = class_methods(a.dex(old), old.index)? }
+        for k in 0..slots.len() {
+            let slot = slots[k]
+            if !slot.has_bytecode() { continue }
+            if old_class is .Some(old) {
+                if old_method(a.dex(old), olds, v, slot, k) is .Some(m) {
+                    let pools: Pools = if same && old == c { .SameFile } else if twin == .Some(old.entry) { .Equal } else { .Different }
+                    if !code_differs(a.dex(old), olds[m].code, v, slot, pools, class)? { continue }
+                }
+            }
+            if out.methods.len() < MAX_DIFF_METHODS { out.methods.push(Changed { class: c, slot }) }
+            out.count = out.count + 1
+        }
+    }
+    out
+}
+
+/// Verifies methods up to the first that runs out of time, which is part of the result.
+priv fn verify_changed(
+    b: Apk, changed: [Changed], deadline: Deadline,
+) -> Tally needs { std.sys.Clock, std.tasks.Tasks } fails { Failure } {
+    let starts: Vec<u64> = []
+    for i in 0..changed.len() { if i % VERIFY_BATCH == 0 { starts.push(i) } }
+    let parts = std.tasks.par_map_dynamic(starts, 1) { from =>
+        try verify_batch(b, changed[from..std.num.min(from + VERIFY_BATCH, changed.len())], deadline)
+    }
+    let out = Tally { totals: [0, 0, 0], invalid: [], sample: [], late: false }
+    for part in move parts {
+        let Tally { totals, invalid, sample, late } = (move part)?
+        for kind in 0..3u64 { out.totals[kind] = out.totals[kind] + totals[kind] }
+        for r in move invalid { if out.invalid.len() < MAX_LISTED_METHODS { out.invalid.push(move r) } }
+        for r in move sample { if out.sample.len() < MAX_LISTED_METHODS { out.sample.push(move r) } }
+        if late {
+            out.late = true
+            break
+        }
+    }
+    out
+}
+
+priv fn verify_batch(b: Apk, changed: [Changed], deadline: Deadline) -> Tally needs { std.sys.Clock } fails { Failure } {
+    let out = Tally { totals: [0, 0, 0], invalid: [], sample: [], late: false }
+    for x in changed {
+        let r = verify_or_time_out(b.dex(x.class), b.descriptor(x.class), b.class(x.class).ty, x.slot, deadline, "verifying modified method")?
+        let kind = match r.result.status { .Invalid => 0u64, .Inconclusive => 1, .Valid => 2 }
+        out.totals[kind] = out.totals[kind] + 1
+        if out.sample.len() < MAX_LISTED_METHODS { out.sample.push(r.result.clone()) }
+        if kind == 0 && out.invalid.len() < MAX_LISTED_METHODS { out.invalid.push(r.result.clone()) }
+        if r.late {
+            out.late = true
+            break
+        }
+    }
+    out
 }
 
 priv fn diff_text(apks: str, count: u64, totals: [u64; 3], invalid: [MethodResult], sample: [MethodResult]) -> str {
@@ -380,16 +447,51 @@ priv fn same_signature(a: view.Dex, x: u32, b: view.Dex, y: u32) -> bool {
 
 priv fn same_proto(a: view.Dex, x: u32, b: view.Dex, y: u32) -> bool {
     if !std.bytes.eq(a.type_bytes(a.proto(x).ret), b.type_bytes(b.proto(y).ret)) { return false }
-    let p = a.params(x)
-    let q = b.params(y)
+    let p = type_list_bytes(a.data, a.proto(x).params)
+    let q = type_list_bytes(b.data, b.proto(y).params)
     if p.len() != q.len() { return false }
-    for i in 0..p.len() { if !std.bytes.eq(a.type_bytes(p[i]), b.type_bytes(q[i])) { return false } }
+    for i in 0..p.len() / 2 {
+        let (l, r) = (std.bytes.load_u16_le(p, i * 2), std.bytes.load_u16_le(q, i * 2))
+        if !std.bytes.eq(a.type_bytes(l.to_u32()), b.type_bytes(r.to_u32())) { return false }
+    }
+    true
+}
+
+/// The type indices `Dex.type_list` reads at `off`, still in the file.
+priv fn type_list_bytes(d: [u8], off: u32) -> [u8] {
+    let at = off.to_u64()
+    if at == 0 || at + 4 > d.len() { return d[0..0] }
+    let count = std.num.min(std.bytes.load_u32_le(d, at).to_u64(), (d.len() - at - 4) / 2)
+    d[at + 4..at + 4 + count * 2]
+}
+
+/// How the pools of two DEX files relate. In `Equal` ones an index names the same string, type,
+/// proto, field, or method in both. That says nothing of call sites and method handles.
+@derive(Copy, Eq)
+priv enum Pools { SameFile, Equal, Different }
+
+/// The first entry of `a` with pools equal to those of `v`. Patching often leaves them as they were.
+priv fn pool_twin(a: Apk, v: view.Dex) -> Option<u32> {
+    for i in 0..a.entries.len() { if equal_pools(a.entries[i].dex, v) { return .Some(i.to_u32()) } }
+    .None
+}
+
+priv fn equal_pools(a: view.Dex, b: view.Dex) -> bool {
+    if a.string_count != b.string_count || a.type_count != b.type_count || a.proto_count != b.proto_count { return false }
+    if a.field_count != b.field_count || a.method_count != b.method_count { return false }
+    for i in 0..a.type_count { if a.type_string(i) != b.type_string(i) { return false } }
+    for i in 0..a.method_count { if a.method(i) != b.method(i) { return false } }
+    for i in 0..a.field_count { if a.field(i) != b.field(i) { return false } }
+    for i in 0..a.proto_count {
+        let (p, q) = (a.proto(i), b.proto(i))
+        if p.ret != q.ret || !std.bytes.eq(type_list_bytes(a.data, p.params), type_list_bytes(b.data, q.params)) { return false }
+    }
+    for i in 0..a.string_count { if !std.bytes.eq(a.string_bytes(i), b.string_bytes(i)) { return false } }
     true
 }
 
 /// Whether two bodies have different frames or instructions. References compare by what they name.
-/// `same` says that both are in the very same DEX file.
-priv fn code_differs(a: view.Dex, old: u32, b: view.Dex, slot: MethodSlot, same: bool, class: [u8]) -> bool fails { Failure } {
+priv fn code_differs(a: view.Dex, old: u32, b: view.Dex, slot: MethodSlot, pools: Pools, class: [u8]) -> bool fails { Failure } {
     if old == 0 { return true }
     let x = old.to_u64()
     let y = slot.code.to_u64()
@@ -398,12 +500,18 @@ priv fn code_differs(a: view.Dex, old: u32, b: view.Dex, slot: MethodSlot, same:
     let y_end = y + 16 + read_u32(b.data, y + 12)?.to_u64() * 2
     x = x + 16
     y = y + 16
+    // Equal bytes decode alike, so reading one of them is enough.
+    let alike = x_end <= a.data.len() && y_end <= b.data.len()
+        && std.bytes.eq(a.data.view_of()[x..x_end], b.data.view_of()[y..y_end])
     while x < x_end && y < y_end {
         let l = decode_one(a.data, x)?
         check_walk(l, x, x_end, b, slot, class)?
-        let r = decode_one(b.data, y)?
-        check_walk(r, y, y_end, b, slot, class)?
-        if !same_instruction(a, l, b, r, same)? { return true }
+        let r = l
+        if !alike {
+            r = decode_one(b.data, y)?
+            check_walk(r, y, y_end, b, slot, class)?
+        }
+        if !same_instruction(a, l, b, r, pools)? { return true }
         x = x + l.units.to_u64() * 2
         y = y + r.units.to_u64() * 2
     }
@@ -418,7 +526,7 @@ priv fn check_walk(i: VInsn, at: u64, end: u64, v: view.Dex, slot: MethodSlot, c
     }
 }
 
-priv fn same_instruction(a: view.Dex, l: VInsn, b: view.Dex, r: VInsn, same: bool) -> bool fails { Failure } {
+priv fn same_instruction(a: view.Dex, l: VInsn, b: view.Dex, r: VInsn, pools: Pools) -> bool fails { Failure } {
     if l.op != r.op || l.units != r.units || l.shape != r.shape || l.count != r.count { return false }
     for k in 0..(if l.shape == .Range { 1u64 } else { l.register_count() }) { if l.regs[k] != r.regs[k] { return false } }
     if l.literal != r.literal || l.branch != r.branch { return false }
@@ -426,9 +534,11 @@ priv fn same_instruction(a: view.Dex, l: VInsn, b: view.Dex, r: VInsn, same: boo
     if r.bad_index is .Some(at) { if l.reference != .None { fail small_uint_failure(at) } }
     if l.reference == .None || r.reference == .None { return true }
     if l.reference != r.reference { return false }
-    if same && l.index == r.index { return true }
+    if pools == .SameFile && l.index == r.index { return true }
     check_reference(a, l)?
     check_reference(b, r)?
+    let linked = l.reference == .CallSite || l.reference == .MethodHandle
+    if pools == .Equal && l.index == r.index && !linked { return true }
     let (x, y) = (l.index, r.index)
     match l.reference {
         .String => std.bytes.eq(a.string_bytes(x), b.string_bytes(y))

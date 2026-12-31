@@ -47,3 +47,115 @@ test "type errors and frame errors are reported" {
         assert jump.diagnostics[0].code == "BRANCH_TARGET_INVALID" && jump.instructions == 2
     }
 }
+
+/// What changed between two DEX files, and the check of that. Each part has its own deadline.
+priv fn compared(before: Vec<u8>, after: Vec<u8>, compare: Deadline, verify: Deadline) -> (Changes, Tally)
+needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { Failure, std.sys.IoError } {
+    let dir = std.test.TempDir.new()?
+    defer std.test.TempDir.close(move dir)?
+    let (x, y) = (dir.join("a.dex")?, dir.join("b.dex")?)
+    std.sys.Fs.write(x, before)?
+    std.sys.Fs.write(y, after)?
+    let repo = Repository.new(2, Limits { entries: 4096, classes: 1000000 })
+    defer Repository.close(move repo)
+    let t = TimeLimit { apk: "b", class: "<diff>", method: .None, millis: 1, deadline: compare }
+    repo.with_apk(x) { a => try repo.with_apk(y) { b => try {
+        let changes = changed_methods(a, b, false, t)?
+        let tally = verify_changed(b, changes.methods, verify)?
+        (move changes, move tally)
+    } } }?
+}
+
+/// The failure of a comparison.
+priv fn refused(before: Vec<u8>, after: Vec<u8>, compare: Deadline) -> Failure
+needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let _ = compared(before, after, compare, compare) catch {
+        Failure { code, message, .. } => return failure(code, message, "")
+        _ => ?
+    }
+    failure("NONE", "", "")
+}
+
+/// `return-void` after `n` nops.
+priv fn nops(n: u64) -> Vec<u16> {
+    let out = Vec.filled<u16>(n, 0)
+    out.push(0x000e)
+    out
+}
+
+test "changed methods keep their order, and only the first ones are verified" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let names = class_names(6000)
+        let before = dex_bytes(names) { _ => [nops(1), nops(1), nops(1)] }?
+        // The middle method is the same everywhere.
+        let after = dex_bytes(names) { _ => [nops(2), nops(1), nops(3)] }?
+        let (changes, tally) = compared(before, after, Deadline.after(60000), Deadline.after(60000))?
+        assert changes.count == 12000 && changes.methods.len() == 10000
+        for i in 0..10000u64 {
+            let m = changes.methods[i]
+            assert m.class.index.to_u64() == i / 2 && m.slot.method.to_u64() == i / 2 * 3 + i % 2 * 2
+        }
+        assert tally.totals == [0, 0, 10000] && !tally.late && tally.invalid.len() == 0 && tally.sample.len() == 64
+        for i in 0..64u64 {
+            assert tally.sample[i].class == names[i / 2] && tally.sample[i].signature == "m${i % 2 * 2}()V"
+        }
+    }
+}
+
+test "the first damaged class is reported, changed or not" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let before = dex_bytes(class_names(3000)) { _ => [nops(1)] }?
+        let after = before.clone()
+        // A const-wide does not fit where the return was.
+        for index in [2900u32, 1700, 1701, 2300] { damage(mut after, index, 0x18)? }
+        assert refused(before, after, Deadline.after(60000))?.message.contains("Lp/c11700;->m0()V is truncated")
+        // The same damage on both sides.
+        assert refused(after, after, Deadline.after(60000))?.message.contains("Lp/c11700;->m0()V is truncated")
+    }
+}
+
+test "a comparison stops when time is up" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let names = class_names(3000)
+        let before = dex_bytes(names) { _ => [nops(1)] }?
+        let after = dex_bytes(names) { _ => [nops(2)] }?
+        let f = refused(before, after, Deadline.after(0))?
+        assert f.code == "VERIFIER_TIMEOUT"
+        assert f.message == "Verification exceeded its bounded timeout while scanning target classes."
+        // The verification of the changed methods ends with the first one that is too late.
+        let (_, tally) = compared(before, after, Deadline.after(60000), Deadline.after(0))?
+        assert tally.late && tally.totals == [0, 1, 0] && tally.sample.len() == 1 && tally.sample[0].class == names[0]
+        assert tally.sample[0].diagnostics[0].message == "Verification exceeded its bounded timeout while verifying modified method."
+    }
+}
+
+/// Whether the first methods of two files differ.
+priv fn differs(a: view.Dex, b: view.Dex) -> bool fails { Failure } {
+    let pools: Pools = if equal_pools(a, b) { .Equal } else { .Different }
+    code_differs(a, class_methods(a, 0)?[0].code, b, class_methods(b, 0)?[0], pools, b"Lp/a;")?
+}
+
+test "pools are equal only when every index means the same" {
+    // const-string v0, "Lp/a;"; const-class v0, Lp/a;; return-void
+    let bytes = dex_bytes(["Lp/a;", "Lp/b;"]) { _ => [[0x001a, 1, 0x001c, 1, 0x000e]] }?
+    let a = view.open(bytes.clone())?
+    assert equal_pools(a, view.open(bytes.clone())?)
+    assert !differs(a, a)?
+    // The tables stay the same, but one string has other text.
+    let at = std.bytes.find(bytes, 0, bytes.len(), b"Lp/a;")
+    bytes[at + 3] = 'A'
+    let renamed = view.open(bytes.clone())?
+    assert !equal_pools(a, renamed) && differs(a, renamed)?
+}
+
+test "a reference outside its pool fails with equal pools too" {
+    let bytes = dex_bytes(["Lp/a;"]) { _ => [[0x001a, 0, 0x000e]] }?
+    let slot = only_slot(view.open(bytes.clone())?)?
+    bytes[slot.code.to_u64() + 18] = 0xff
+    let v = view.open(move bytes)?
+    for pools in [Pools.Equal, .Different] {
+        let result = try code_differs(v, slot.code, v, slot, pools, b"Lp/a;")
+        assert result is .Err(Failure { message, .. }) && message.contains("Invalid string index 255")
+    }
+    assert !code_differs(v, slot.code, v, slot, .SameFile, b"Lp/a;")?
+}
