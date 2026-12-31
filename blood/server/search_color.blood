@@ -118,7 +118,7 @@ priv fn color_strings(v: view.Dex, argb: u32) -> Vec<u32> {
     let hi = v.string_count
     while lo < hi {
         let mid = lo + (hi - lo) / 2
-        if std.bytes.cmp(v.string_bytes(mid), b"#") == .Less { lo = mid + 1 } else { hi = mid }
+        if sorts_before_hash(v.string_bytes(mid)) { lo = mid + 1 } else { hi = mid }
     }
     while lo < v.string_count {
         let text = v.string_bytes(lo)
@@ -132,6 +132,10 @@ priv fn color_strings(v: view.Dex, argb: u32) -> Vec<u32> {
     }
     out
 }
+
+/// Whether a string comes before `#` in a DEX file, whose order is by character: a zero character is
+/// first, though its encoding starts with 0xc0.
+priv fn sorts_before_hash(text: [u8]) -> bool { text.len() == 0 || text[0] < '#' || text[0] == 0xc0 }
 
 /// Whether a literal is the color, sign-extended or not.
 priv fn is_raw_color(value: i64, argb: u32) -> bool { value == argb.to_i64() || value == argb.to_i32().to_i64() }

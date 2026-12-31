@@ -95,7 +95,7 @@ test "every bundled framework table opens" {
     for version in 23..=36i32 {
         let bytes = framework_table(.Some(version))?
         let a = Arsc.of(ResTable.parse(bytes)?, [])?
-        assert a.package_id() == 1
+        assert a.has_package("android")
         assert a.name(0x0106000b)? is .Some("white")
         assert a.type_name(0x0106000b)? is .Some("color")
     }

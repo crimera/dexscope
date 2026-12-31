@@ -1,0 +1,272 @@
+namespace server
+
+// Small tables made here: every type has one name pool, and strings are in the table's pool.
+
+priv struct TestEntry { key: u32, value: ResValue, parent: u32 = 0, items: Vec<BagItem> = [] }
+priv struct TestType { id: u8, sdk: u8, entries: Vec<TestEntry> }
+priv struct TestPackage { id: u32, name: str, type_offset: u32 = 0, types: Vec<TestType> }
+
+priv const STRING_TYPE: u8 = 1
+priv const COLOR_TYPE: u8 = 2
+priv const STYLE_TYPE: u8 = 3
+priv const ATTR_TYPE: u8 = 4
+
+priv fn put(mut out: Vec<u8>, value: u32, bytes: u32) { for i in 0..bytes { out.push(((value >> (i * 8)) & 0xff).to_u8()) } }
+
+priv fn test_chunk(kind: u32, head: [u8], body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    put(mut out, kind, 2)
+    put(mut out, head.len().to_u32() + 8, 2)
+    put(mut out, (head.len() + body.len()).to_u32() + 8, 4)
+    for b in head { out.push(b) }
+    for b in body { out.push(b) }
+    out
+}
+
+priv fn test_pool(texts: [str]) -> Vec<u8> {
+    let offsets: Vec<u8> = []
+    let data: Vec<u8> = []
+    for text in texts {
+        put(mut offsets, data.len().to_u32(), 4)
+        let b: [u8] = text
+        put(mut data, b.len().to_u32(), 1)
+        put(mut data, b.len().to_u32(), 1)
+        for c in b { data.push(c) }
+        data.push(0)
+    }
+    while data.len() % 4 != 0 { data.push(0) }
+    let head: Vec<u8> = []
+    for word in [texts.len().to_u32(), 0, 0x100, 28 + offsets.len().to_u32(), 0] { put(mut head, word, 4) }
+    for b in data { offsets.push(b) }
+    test_chunk(1, head, offsets)
+}
+
+priv fn test_type(t: TestType) -> Vec<u8> {
+    let offsets: Vec<u8> = []
+    let data: Vec<u8> = []
+    for e in t.entries {
+        if e.key == NO_STRING {
+            put(mut offsets, NO_STRING, 4)
+            continue
+        }
+        put(mut offsets, data.len().to_u32(), 4)
+        let complex = e.parent != 0 || e.items.len() > 0
+        put(mut data, if complex { 16 } else { 8 }, 2)
+        put(mut data, if complex { 1 } else { 0 }, 2)
+        put(mut data, e.key, 4)
+        let items: Vec<BagItem> = if complex { e.items.clone() } else { [BagItem { name: 0, value: e.value }] }
+        if complex {
+            put(mut data, e.parent, 4)
+            put(mut data, items.len().to_u32(), 4)
+        }
+        for item in items {
+            if complex { put(mut data, item.name, 4) }
+            put(mut data, 8, 3)
+            put(mut data, item.value.kind.to_u32(), 1)
+            put(mut data, item.value.data, 4)
+        }
+    }
+    let head: Vec<u8> = []
+    put(mut head, t.id.to_u32(), 4)
+    put(mut head, t.entries.len().to_u32(), 4)
+    put(mut head, 84 + offsets.len().to_u32(), 4)
+    put(mut head, 64, 4)
+    for i in 0..60u64 { head.push(if i == 20 { t.sdk } else { 0 }) }
+    for b in data { offsets.push(b) }
+    test_chunk(0x201, head, offsets)
+}
+
+priv fn test_table(strings: [str], keys: [str], packages: [TestPackage]) -> Vec<u8> {
+    let body = test_pool(strings)
+    for p in packages {
+        let kinds = test_pool(["string", "color", "style", "attr"])
+        let names = test_pool(keys)
+        let head: Vec<u8> = []
+        put(mut head, p.id, 4)
+        let letters: [u8] = p.name
+        for i in 0..128u64 { put(mut head, if i < letters.len() { letters[i].to_u32() } else { 0 }, 2) }
+        for word in [288u32, 0, 288 + kinds.len().to_u32(), 0, p.type_offset] { put(mut head, word, 4) }
+        let inner = kinds.clone()
+        for b in names { inner.push(b) }
+        for t in p.types { for b in test_type(t) { inner.push(b) } }
+        for b in test_chunk(0x200, head, inner) { body.push(b) }
+    }
+    let count: Vec<u8> = []
+    put(mut count, packages.len().to_u32(), 4)
+    test_chunk(2, count, body)
+}
+
+priv fn simple(key: u32, kind: u8, data: u32) -> TestEntry { TestEntry { key, value: ResValue { kind, data } } }
+priv fn hole() -> TestEntry { simple(NO_STRING, 0, 0) }
+
+priv const APP: str = "com.app"
+priv const FEATURE: str = "com.app.feature"
+
+/// An app and a feature module that refer to each other. Both have a string `title` and a color `tint`.
+priv fn app_and_feature() -> Vec<u8> {
+    let app = TestPackage {
+        id: 0x7f, name: APP,
+        types: [
+            TestType { id: STRING_TYPE, sdk: 0, entries: [simple(0, VALUE_STRING, 0), hole()] },
+            TestType { id: STRING_TYPE, sdk: 26, entries: [simple(0, VALUE_STRING, 1), hole()] },
+            TestType { id: COLOR_TYPE, sdk: 0, entries: [simple(1, 0x1c, 0xff102030), simple(2, 1, 0x80020000)] },
+        ],
+    }
+    let item = BagItem { name: 0x80040000, value: ResValue { kind: 1, data: 0x7f020000 } }
+    let feature = TestPackage {
+        id: 0x80, name: FEATURE,
+        types: [
+            TestType { id: STRING_TYPE, sdk: 0, entries: [simple(0, VALUE_STRING, 2)] },
+            TestType { id: COLOR_TYPE, sdk: 0, entries: [simple(1, 0x1c, 0xff405060), simple(3, 7, 0x7f020000)] },
+            TestType { id: STYLE_TYPE, sdk: 0, entries: [TestEntry { items: [item], ..simple(4, 0, 0) }] },
+            TestType { id: ATTR_TYPE, sdk: 0, entries: [simple(5, 0x10, 0)] },
+        ],
+    }
+    test_table(["Home", "Home 26", "Pay"], ["title", "tint", "to_feature", "to_app", "Theme", "accent"], [app, feature])
+}
+
+priv fn ids_named(a: Arsc, query: str) -> Vec<u32> {
+    target_resources(a, query, "a.apk") catch {
+        ResBad { .. } => []
+        Failure { .. } => []
+    }
+}
+
+test "resources of several packages have the names and values of their own" {
+    let bytes = app_and_feature()
+    let a = Arsc.of(ResTable.parse(bytes)?, [])?
+    assert a.ids()? == [0x7f010000, 0x7f010001, 0x7f020000, 0x7f020001, 0x80010000, 0x80020000, 0x80020001, 0x80030000, 0x80040000]
+    assert a.package_name(0x7f010000) == APP && a.package_name(0x80010000) == FEATURE
+    assert a.name(0x80030000)? is .Some("Theme")
+    assert a.type_name(0x80030000)? is .Some("style")
+    assert string_values(a, 0x7f010000)? == ["Home", "Home 26"]
+    assert string_values(a, 0x80010000)? == ["Pay"]
+    assert a.exists(0x7f010001) && a.name(0x7f010001)?.is_none()
+    assert !a.exists(0x81010000) && !a.exists(0x7f030000) && !a.exists(0x00010000)
+}
+
+test "references cross packages" {
+    let bytes = app_and_feature()
+    let a = Arsc.of(ResTable.parse(bytes)?, [])?
+    let to_feature = detailed_resource(a, 0x7f020001, false)?
+    assert to_feature.configurations[0].value.shown() == "@color/tint -> #ff405060"
+    let to_app = detailed_resource(a, 0x80020001, false)?
+    assert to_app.configurations[0].value.shown() == "@color/tint -> #ff102030"
+    let style = detailed_resource(a, 0x80030000, false)?
+    assert style.configurations[0].items[0].name == "accent"
+    assert style.configurations[0].items[0].value.shown() == "@color/tint -> #ff102030"
+    let found = search_values(a, "#102030", .None, true)?
+    assert [m.id for m in found] == [0x80020001, 0x80030000, 0x7f020000]
+    let targets = Set.new<u32>()
+    targets.insert(0x7f020000)
+    let labels = ConfigLabels { map: Map.new<ResType, str>() }
+    let hits: Vec<ReferenceHit> = []
+    let files: Vec<FileUse> = []
+    scan_table(a, targets, mut labels, mut hits, mut files)?
+    assert [h.name.clone() for h in hits] == ["color/to_app", "style/Theme"]
+    assert hits[1].location == "item accent"
+}
+
+test "a name in two packages finds both unless one is named" {
+    let bytes = app_and_feature()
+    let a = Arsc.of(ResTable.parse(bytes)?, [])?
+    assert ids_named(a, "color/tint") == [0x80020000, 0x7f020000]
+    assert ids_named(a, "@com.app:color/tint") == [0x7f020000]
+    assert ids_named(a, "com.app.feature:tint") == [0x80020000]
+    // Any other package means nothing, as before.
+    assert ids_named(a, "android:color/tint") == [0x80020000, 0x7f020000]
+    assert ids_named(a, "com.app:color/to_app") == []
+}
+
+test "packages that share an id count as one" {
+    let first = TestPackage {
+        id: 0x7f, name: APP, types: [TestType { id: STRING_TYPE, sdk: 0, entries: [simple(0, VALUE_STRING, 0), hole(), hole()] }],
+    }
+    let second = TestPackage {
+        id: 0x7f, name: FEATURE,
+        types: [TestType { id: STRING_TYPE, sdk: 26, entries: [simple(1, VALUE_STRING, 1), simple(1, VALUE_STRING, 1)] }],
+    }
+    let bytes = test_table(["a", "b"], ["one", "two"], [first, second])
+    let a = Arsc.of(ResTable.parse(bytes)?, [])?
+    assert a.ids()? == [0x7f010000, 0x7f010001, 0x7f010002]
+    assert string_values(a, 0x7f010000)? == ["a", "b"]
+    assert a.name(0x7f010000)? is .Some("one") && a.package_name(0x7f010000) == APP
+    assert a.name(0x7f010001)? is .Some("two") && a.package_name(0x7f010001) == FEATURE
+    assert a.name(0x7f010002)?.is_none() && a.exists(0x7f010002)
+}
+
+test "text is found in a package from 0x80 on, and so is the code that loads it" {
+    let feature = TestPackage { id: 0x80, name: FEATURE, types: [TestType { id: STRING_TYPE, sdk: 0, entries: [simple(0, VALUE_STRING, 2)] }] }
+    let alone = test_table(["Home", "Home 26", "Pay"], ["title"], [feature])
+    for bytes in [alone, app_and_feature()] {
+        let hits = string_hits(ResTable.parse(bytes)?, TextMatcher.new("Pay", true))?
+        assert hits.len() == 1 && hits[0].id == 0x80010000
+        // An `int` constant is signed; a `long` one need not be.
+        assert id_literals([hits[0].id.to_i64()]) == [0x80010000, -2147418112]
+    }
+    assert id_literals([0x7f010000]) == [0x7f010000]
+}
+
+priv fn why(bytes: [u8]) -> str {
+    let table = ResTable.parse(bytes) catch { ResBad { what } => return what.clone() }
+    let a = Arsc.of(move table, []) catch { ResBad { what } => return what.clone() }
+    let _ = a.ids() catch { ResBad { what } => return what.clone() }
+    ""
+}
+
+test "too many packages or entries are refused" {
+    assert why(test_table([], [], [])) == "the table has no package"
+    let empty = [TestPackage { id: 0x7f, name: APP, types: [] } for _ in 0..256u64]
+    assert why(test_table([], [], empty)) == "the table has more than 255 packages"
+    assert why(test_table([], [], empty[1..])) == ""
+    // A sparse type covers every index up to its last one.
+    let types = [TestType { id: STRING_TYPE, sdk: 0, entries: [simple(0, VALUE_STRING, 0)] } for _ in 0..4097u64]
+    let bytes = test_table(["a"], ["one"], [TestPackage { id: 0x7f, name: APP, types }])
+    let size = test_type(TestType { id: STRING_TYPE, sdk: 0, entries: [simple(0, VALUE_STRING, 0)] }).len()
+    for i in 0..4097u64 {
+        let at = bytes.len() - size * (i + 1)
+        bytes[at + 9] = 1
+        bytes[at + 84] = 0xff
+        bytes[at + 85] = 0xff
+    }
+    assert why(bytes) == "invalid resource table: too many entries"
+    let uses = try ResTable.parse(bytes)?.string_uses([true])
+    assert uses is .Err(ResBad { what: "invalid resource table: too many entries" })
+}
+
+/// Goes everywhere a damaged index could lead.
+priv fn use_everything(bytes: [u8]) -> () fails { ResBad } {
+    let table = ResTable.parse(bytes)?
+    for id in [0x7f010000u32, 0x80030000, 0xffffffff, 0] {
+        let _ = table.name(id) catch { ResBad { .. } => .None }
+        let _ = table.values(id)
+    }
+    let _ = string_hits(table, TextMatcher.new("Pay", false)) catch { ResBad { .. } => [] }
+    let a = Arsc.of(move table, [])?
+    let _ = search_values(a, "#ff102030", .None, true) catch { ResBad { .. } => [] }
+    let targets = Set.new<u32>()
+    targets.insert(0x7f020000)
+    let labels = ConfigLabels { map: Map.new<ResType, str>() }
+    let hits: Vec<ReferenceHit> = []
+    let files: Vec<FileUse> = []
+    let _ = try scan_table(a, targets, mut labels, mut hits, mut files)
+    for id in a.ids()? { let _ = try detailed_resource(a, id, true) }
+}
+
+test "damaged tables fail without a crash" {
+    let good = app_and_feature()
+    for size in 0..good.len() { let _ = try use_everything(good[0..size]) }
+    for at in 0..good.len() {
+        for value in [0u8, 1, 0x7f, 0x80, 0xff] {
+            let bad = good.clone()
+            bad[at] = value
+            let _ = try use_everything(bad)
+        }
+    }
+    let far = test_table(["a"], ["one"], [TestPackage {
+        id: 0x7f, name: APP, type_offset: 0xffffffff, types: [TestType { id: STRING_TYPE, sdk: 0, entries: [simple(0, VALUE_STRING, 0)] }],
+    }])
+    assert ResTable.parse(far)?.name(0x7f000000)?.is_none()
+    assert ResTable.parse(far)?.values(0x7f000000).len() == 0
+    assert why(far) == "unexpected table layout"
+}

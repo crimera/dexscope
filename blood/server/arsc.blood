@@ -192,6 +192,9 @@ pub fn ResTable.item(t: ResTable, e: ResEntry, i: u64) -> BagItem {
     }
 }
 
+/// The type id used in resource ids. Damaged tables give ones past 255.
+priv fn type_id(ty: ResType, offset: u32) -> u64 { ty.id.to_u64() + offset.to_u64() }
+
 /// A resource's type and entry name.
 pub struct ResName { pub kind: str, pub name: str }
 
@@ -203,7 +206,7 @@ pub fn ResTable.name(t: ResTable, id: u32) -> Option<ResName> fails { ResBad } {
         if t.packages[p].id != id >> 24 { continue }
         for k in 0..t.packages[p].types.len() {
             let ty = t.packages[p].types[k]
-            if ty.id.to_u32() + t.packages[p].type_offset != ((id >> 16) & 0xff) { continue }
+            if type_id(ty, t.packages[p].type_offset) != kind_of(id) { continue }
             match (try entry_name(t, p, ty, (id & 0xffff).to_u64())) {
                 .Ok(found) => if found.is_some() { return found }
                 .Err(e) => if bad.is_none() { bad = .Some(e) }
@@ -235,11 +238,14 @@ pub struct StringUse { pub string: u32, pub id: u32, pub ty: ResType }
 /// Reads every entry, so damage anywhere in the table fails the search.
 pub fn ResTable.string_uses(t: ResTable, wanted: [bool]) -> Vec<StringUse> fails { ResBad } {
     let out: Vec<StringUse> = []
+    let work: u64 = 0
+    for package in t.packages { for ty in package.types { work = work + ty.len } }
+    if work > MAX_LOOKUPS { fail res_invalid("resource table", TOO_MANY_ENTRIES) }
     for p in 0..t.packages.len() {
         let package = t.packages[p].id
         for k in 0..t.packages[p].types.len() {
             let ty = t.packages[p].types[k]
-            let kind = ty.id.to_u64() + t.packages[p].type_offset.to_u64()
+            let kind = type_id(ty, t.packages[p].type_offset)
             for i in 0..ty.len {
                 let .Some(e) = t.entry(ty, i)? else { continue }
                 if e.complex || e.value.kind != VALUE_STRING { continue }
@@ -266,7 +272,7 @@ pub fn ResTable.values(t: ResTable, id: u32) -> Vec<ConfigValue> {
         if t.packages[p].id != id >> 24 { continue }
         for k in 0..t.packages[p].types.len() {
             let ty = t.packages[p].types[k]
-            if ty.id.to_u32() + t.packages[p].type_offset != ((id >> 16) & 0xff) { continue }
+            if type_id(ty, t.packages[p].type_offset) != kind_of(id) { continue }
             let found = t.entry(ty, (id & 0xffff).to_u64()) catch { ResBad { .. } => .None }
             if found is .Some(e) { if !e.complex { out.push(ConfigValue { ty, value: e.value }) } }
         }
@@ -288,14 +294,33 @@ pub fn EntryBytes.view_of(b: EntryBytes, zip: ZipFile) -> [u8] fails { ZipBad } 
 // ---------------------------------------------------------------------------------------------
 // The tables of an APK with the Android framework it was built against.
 
+/// Android has no more package ids than this.
+priv const MAX_PACKAGES: u64 = 255
+
+/// Limits on going over a whole table, which damaged ones could make endless. The first is every id a
+/// package can have.
+priv const MAX_IDS: u64 = 0x1000000
+priv const MAX_LOOKUPS: u64 = 0x10000000
+priv const TOO_MANY_ENTRIES: str = "too many entries"
+
 /// The configurations of one type.
 priv struct TypeConfigs { name: Option<str>, name_error: Option<ResBad>, len: u64, types: Vec<ResType> }
 
-/// One package. `kinds` is indexed by the type id used in resource ids.
-priv struct ArscPackage { table: u64, id: u32, name: str, keys: Pool, kinds: Vec<TypeConfigs> }
+/// One package. `kinds` is indexed by the type id used in resource ids. `next` is the APK's next package
+/// with the same id.
+priv struct ArscPackage { table: u64, id: u32, name: str, keys: Pool, kinds: Vec<TypeConfigs>, next: Option<u64> }
 
 /// An APK's resource table together with the framework tables its references point into.
-pub struct Arsc { priv tables: Vec<ResTable>, priv packages: Vec<ArscPackage> }
+///
+/// An APK with a feature module merged into it has a package for each, with ids of their own. Packages
+/// that share an id count as one, as in Android: a resource has the configurations of all of them, and
+/// its name is from the first that defines it.
+pub struct Arsc {
+    priv tables: Vec<ResTable>,
+    priv packages: Vec<ArscPackage>,
+    /// The APK's first package with each id. The framework's are not in it.
+    priv own: Vec<Option<u64>>,
+}
 
 /// One entry of a resource in one configuration, and the package that holds it.
 @derive(Copy, Eq)
@@ -305,8 +330,21 @@ priv fn layout_error() -> ResBad { ResBad { what: "unexpected table layout" } }
 
 /// The model of `table`. `framework` is empty when the table is itself the framework.
 pub fn Arsc.of(move table: ResTable, framework: [u8]) -> Arsc fails { ResBad } {
-    let out = Arsc { tables: [], packages: [] }
-    out.packages.push(arsc_package(table, 0, 0)?)
+    if table.packages.len() == 0 { fail ResBad { what: "the table has no package" } }
+    if table.packages.len() > MAX_PACKAGES { fail ResBad { what: "the table has more than $MAX_PACKAGES packages" } }
+    let out = Arsc { tables: [], packages: [], own: Vec.filled<Option<u64>>(256, .None) }
+    for i in 0..table.packages.len() {
+        out.packages.push(arsc_package(table, i, 0)?)
+        let id = table.packages[i].id.to_u64()
+        // No resource id can name these.
+        if id == 0 || id > 255 { continue }
+        let .Some(last) = out.own[id] else {
+            out.own[id] = .Some(i)
+            continue
+        }
+        while out.packages[last].next is .Some(next) { last = next }
+        out.packages[last].next = .Some(i)
+    }
     out.tables.push(move table)
     if framework.len() > 0 {
         let other = ResTable.parse(framework)?
@@ -332,47 +370,89 @@ priv fn arsc_package(t: ResTable, index: u64, table: u64) -> ArscPackage fails {
         kinds.push(move configs)
     }
     for ty in t.packages[index].types {
-        let kind = ty.id.to_u64() + offset.to_u64()
+        let kind = type_id(ty, offset)
         if kind > 255 { fail layout_error() }
         kinds[kind].len = std.num.max(kinds[kind].len, ty.len)
         kinds[kind].types.push(ty)
     }
-    ArscPackage { table, id: t.packages[index].id, name: t.packages[index].name.clone(), keys: t.packages[index].keys, kinds }
+    ArscPackage { table, id: t.packages[index].id, name: t.packages[index].name.clone(), keys: t.packages[index].keys, kinds, next: .None }
 }
 
 priv fn kind_of(id: u32) -> u64 { ((id >> 16) & 0xff).to_u64() }
 priv fn index_of_id(id: u32) -> u64 { (id & 0xffff).to_u64() }
 
-pub fn Arsc.package_id(a: Arsc) -> u32 { a.packages[0].id }
-
-/// Every entry index of every type of the APK, in id order, defined or not.
-pub fn Arsc.ids(a: Arsc) -> Vec<u32> {
+/// Every entry index of every type of the APK, defined or not: by package in table order, then by id.
+pub fn Arsc.ids(a: Arsc) -> Vec<u32> fails { ResBad } {
     let out: Vec<u32> = []
-    for kind in 0..256u64 {
-        let base = ((a.packages[0].id & 0xff) << 24) | (kind.to_u32() << 16)
-        for i in 0..a.packages[0].kinds[kind].len { out.push(base | i.to_u32()) }
+    let lookups: u64 = 0
+    for p in 0..a.packages.len() {
+        if a.packages[p].table != 0 || a.packages[p].id > 255 { continue }
+        if a.own[a.packages[p].id.to_u64()] != .Some(p) { continue }
+        for kind in 0..256u64 {
+            let len: u64 = 0
+            let at: Option<u64> = .Some(p)
+            while at is .Some(i) {
+                len = std.num.max(len, a.packages[i].kinds[kind].len)
+                lookups = lookups + a.packages[i].kinds[kind].len * a.packages[i].kinds[kind].types.len()
+                at = a.packages[i].next
+            }
+            if len > MAX_IDS - out.len() || lookups > MAX_LOOKUPS { fail res_invalid("resource table", TOO_MANY_ENTRIES) }
+            let base = (a.packages[p].id << 24) | (kind.to_u32() << 16)
+            for i in 0..len { out.push(base | i.to_u32()) }
+        }
     }
     out
+}
+
+/// Whether package `p` has an entry for `id`. A damaged one does not count.
+priv fn Arsc.defines(a: Arsc, p: u64, id: u32) -> bool {
+    for ty in a.packages[p].kinds[kind_of(id)].types {
+        let found = a.tables[a.packages[p].table].entry(ty, index_of_id(id)) catch { ResBad { .. } => .None }
+        if found.is_some() { return true }
+    }
+    false
 }
 
 /// The package that holds `id`: the APK's own, else the first framework package that defines it.
 priv fn Arsc.owner(a: Arsc, id: u32) -> Option<u64> {
     if id >> 24 == 0 { return .None }
-    if id >> 24 == a.packages[0].id { return .Some(0) }
-    let fallback: Option<u64> = .None
-    for p in 1..a.packages.len() {
-        if a.packages[p].id != id >> 24 { continue }
-        for ty in a.packages[p].kinds[kind_of(id)].types {
-            let found = a.tables[a.packages[p].table].entry(ty, index_of_id(id)) catch { ResBad { .. } => .None }
-            if found.is_some() { return .Some(p) }
+    if a.own[(id >> 24).to_u64()] is .Some(first) {
+        let p = first
+        while a.packages[p].next is .Some(next) {
+            if a.defines(p, id) { return .Some(p) }
+            p = next
         }
+        // Most ids have one package, and nothing to choose from.
+        return .Some(if p == first || a.defines(p, id) { p } else { first })
+    }
+    let fallback: Option<u64> = .None
+    for p in 0..a.packages.len() {
+        if a.packages[p].table == 0 || a.packages[p].id != id >> 24 { continue }
+        if a.defines(p, id) { return .Some(p) }
         if fallback.is_none() && index_of_id(id) < a.packages[p].kinds[kind_of(id)].len { fallback = .Some(p) }
     }
     fallback
 }
 
+/// The first package to look for `id` in. The others follow by `next`.
+priv fn Arsc.first_package(a: Arsc, id: u32) -> Option<u64> {
+    let own = a.own[(id >> 24).to_u64()]
+    if own.is_some() { own } else { a.owner(id) }
+}
+
 pub fn Arsc.exists(a: Arsc, id: u32) -> bool {
-    if a.owner(id) is .Some(p) { index_of_id(id) < a.packages[p].kinds[kind_of(id)].len } else { false }
+    let at = a.first_package(id)
+    while at is .Some(p) {
+        if index_of_id(id) < a.packages[p].kinds[kind_of(id)].len { return true }
+        at = a.packages[p].next
+    }
+    false
+}
+
+/// Whether the APK has a package called `name`.
+pub fn Arsc.has_package(a: Arsc, name: str) -> bool {
+    for p in a.packages { if p.table == 0 && p.name == name { return true } }
+    false
 }
 
 pub fn Arsc.package_name(a: Arsc, id: u32) -> str { a.packages[a.owner(id) ?? 0].name.clone() }
@@ -396,9 +476,12 @@ pub fn Arsc.name(a: Arsc, id: u32) -> Option<str> fails { ResBad } {
 /// Replaces `out` with the entries of `id`, in configuration order.
 pub fn Arsc.entries_into(a: Arsc, id: u32, mut out: Vec<ConfigEntry>) -> () fails { ResBad } {
     out.clear()
-    let .Some(p) = a.owner(id) else { return }
-    for ty in a.packages[p].kinds[kind_of(id)].types {
-        if a.tables[a.packages[p].table].entry(ty, index_of_id(id))? is .Some(entry) { out.push(ConfigEntry { id, ty, entry, owner: p }) }
+    let at = a.first_package(id)
+    while at is .Some(p) {
+        for ty in a.packages[p].kinds[kind_of(id)].types {
+            if a.tables[a.packages[p].table].entry(ty, index_of_id(id))? is .Some(entry) { out.push(ConfigEntry { id, ty, entry, owner: p }) }
+        }
+        at = a.packages[p].next
     }
 }
 
@@ -517,10 +600,10 @@ priv fn open_arsc<R>(apk: str, zip: ZipFile, f: |Arsc, ZipFile| -> Result<R, Fai
     let table = ResTable.parse(bytes) catch { ResBad { what } => fail load_failed(apk, what) }
     let framework: Vec<u8> = []
     let model = try {
-        // References are looked up in one package; a table with several is not supported.
-        if table.packages.len() != 1 { fail ResBad { what: "the table has several packages" } }
         let version: Option<i32> = if manifest_at.is_some() { framework_version(manifest)? } else { .None }
-        if table.packages[0].id != 1 { framework = framework_table(version)? }
+        let own_framework = false
+        for p in table.packages { if p.id == 1 { own_framework = true } }
+        if !own_framework { framework = framework_table(version)? }
         Arsc.of(move table, framework)?
     } catch { ResBad { what } => fail table_failed(what) }
     f(model, zip)?

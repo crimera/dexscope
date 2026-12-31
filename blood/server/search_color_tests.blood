@@ -25,3 +25,8 @@ test "texts order by UTF-16 unit" {
     // A character outside the basic plane starts with a surrogate, which is below U+FFFD.
     assert cmp_utf16("\u{1f600}", "\u{fffd}") == .Less
 }
+
+test "strings that start with a zero character come before colors" {
+    assert sorts_before_hash(b"") && sorts_before_hash(b"\xc0\x80z") && sorts_before_hash(b"\" ")
+    assert !sorts_before_hash(b"#") && !sorts_before_hash(b"#000000") && !sorts_before_hash(b"$") && !sorts_before_hash(b"\xc3\xa9")
+}

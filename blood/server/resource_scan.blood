@@ -54,7 +54,7 @@ pub fn search_values(a: Arsc, value: str, kind: Option<str>, style_items: bool) 
     let expected = comparable_value(value)
     let out: Vec<ValueMatch> = []
     let entries: Vec<ConfigEntry> = []
-    for id in a.ids() {
+    for id in a.ids()? {
         if !has_type(a, id, kind)? || a.name(id)?.is_none() { continue }
         a.entries_into(id, mut entries)?
         if entries.len() == 0 { continue }
@@ -175,7 +175,7 @@ priv fn scan_table(
     a: Arsc, targets: Set<u32>, mut labels: ConfigLabels, mut hits: Vec<ReferenceHit>, mut files: Vec<FileUse>,
 ) -> () fails { ResBad } {
     let entries: Vec<ConfigEntry> = []
-    for id in a.ids() {
+    for id in a.ids()? {
         a.entries_into(id, mut entries)?
         if entries.len() == 0 { continue }
         let kind = a.type_name(id)?

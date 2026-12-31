@@ -493,7 +493,7 @@ priv fn lookup_resources(a: Arsc, apk: str, query: str, how: Lookup) -> Vec<Reso
         if has_type(a, id, how.kind)? { out.push(resource_of(a, id, apk, unique_values(a, id)?)?) }
         return out
     }
-    for id in a.ids() {
+    for id in a.ids()? {
         if out.len() >= how.limit { break }
         if !has_type(a, id, how.kind)? { continue }
         if by == .Name {
@@ -583,7 +583,12 @@ priv fn hex_digit(c: u8) -> u64 { (if c <= '9' { c - '0' } else { (c | 0x20) - '
 priv fn target_resources(a: Arsc, query: str, apk: str) -> Vec<u32> fails { ResBad, Failure } {
     let wanted = trim_space(query)
     if wanted.starts_with("@") { wanted = wanted[1..].clone() }
-    if find_text_at(wanted, ":") is .Some(at) { wanted = wanted[at + 1..].clone() }
+    // The package is a filter when it is one of the APK's, and else has no meaning here.
+    let package: Option<str> = .None
+    if find_text_at(wanted, ":") is .Some(at) {
+        if a.has_package(wanted[0..at]) { package = .Some(wanted[0..at].clone()) }
+        wanted = wanted[at + 1..].clone()
+    }
     if wanted == "" {
         fail failure(
             "INVALID_ARGUMENT", "resource query must not be empty.",
@@ -607,8 +612,11 @@ priv fn target_resources(a: Arsc, query: str, apk: str) -> Vec<u32> fails { ResB
         name = wanted[at + 1..].clone()
     }
     let out: Vec<u32> = []
-    for id in a.ids() {
-        if a.name(id)? is .Some(own) { if equals_ignore_case(name, own) && has_type(a, id, kind)? { out.push(id) } }
+    for id in a.ids()? {
+        let .Some(own) = a.name(id)? else { continue }
+        if !equals_ignore_case(name, own) || !has_type(a, id, kind)? { continue }
+        if package is .Some(wanted_package) { if a.package_name(id) != wanted_package { continue } }
+        out.push(id)
     }
     if out.len() == 0 {
         fail failure(

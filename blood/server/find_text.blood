@@ -331,8 +331,15 @@ priv fn wanted_ids(r: TextResources) -> Vec<i64> {
     out
 }
 
+/// The numbers code can load these ids as. The ones of packages from 0x80 on are negative as an `int`.
+priv fn id_literals(ids: [i64]) -> Vec<i64> {
+    let out = ids.to_vec()
+    for id in ids { if id > 0x7fffffff { out.push(id.to_u32().to_i32().to_i64()) } }
+    out
+}
+
 priv fn sites_by_id(a: Apk, ids: [i64]) -> Vec<IdSites> needs { std.tasks.Tasks } fails { Failure } {
-    let found = search_literals(a, ids.to_vec())?
+    let found = search_literals(a, id_literals(ids))?
     let out: Vec<IdSites> = []
     for id in ids { out.push(IdSites { id: id.to_u32(), total: 0, shown: [] }) }
     // A class that is defined twice gives the same site twice.
@@ -340,7 +347,7 @@ priv fn sites_by_id(a: Apk, ids: [i64]) -> Vec<IdSites> needs { std.tasks.Tasks 
     for s in found.sites(a, 0, found.len()) {
         let method = "${s.class_type}->${s.signature}"
         if !seen.insert("${s.value} ${s.index} $method") { continue }
-        let .Some(i) = position_of(ids, s.value) else { continue }
+        let .Some(i) = position_of(ids, s.value & 0xffffffff) else { continue }
         out[i].total = out[i].total + 1
         if out[i].shown.len() < SITES_PER_ID { out[i].shown.push((method, s.index)) }
     }
