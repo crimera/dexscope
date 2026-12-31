@@ -595,6 +595,10 @@ pub fn Body.units5(mut b: Body, i: u64) -> [u16; 5] fails { Bad } {
     out
 }
 
+/// Whether `fix` treats an instruction only by its length: not a nop, which can lead to a payload, nor a goto,
+/// a switch, or a payload (opcode zero).
+priv fn is_inert(op: u8) -> bool { op != 0 && op != 0x28 && op != 0x29 && op != 0x2b && op != 0x2c }
+
 /// Replaces the instruction at `index` with fixed-size units of a given length.
 pub fn Body.replace_array(mut b: Body, index: u64, units: [u16; 5], len: u64) fails { Bad } {
     if index + 1 >= b.order.len() { fail Bad { at: index, what: "instruction index out of range" } }
@@ -603,11 +607,17 @@ pub fn Body.replace_array(mut b: Body, index: u64, units: [u16; 5], len: u64) fa
         .Offset { target, .. } => .Some(target),
         _ => .None,
     }
-    let fmt = format_of((units[0] & 0xff).to_u8())
-    let insn = if old is .Some(target) && is_offset_format(fmt) {
+    let op = (units[0] & 0xff).to_u8()
+    let insn = if old is .Some(target) && is_offset_format(format_of(op)) {
         new_offset_n(units, len, target)
     } else {
         new_plain_n(units, len)
+    }
+    let replaced = b.slots[id.to_u64()].insn
+    if insn_units_of(replaced) == len && is_inert(opcode_of(replaced)) && is_inert(op) {
+        // No address moves, and there is nothing new to fix.
+        b.slots[id.to_u64()].insn = move insn
+        return
     }
     replace_at(mut b, index, move insn)
     b.dirty = true

@@ -184,3 +184,52 @@ test "an invoke that claims more than five registers is cut to five" {
     assert r.len() == 5
     assert r.at(4) == 5
 }
+
+/// `Body.replace_array` without its shortcut.
+priv fn replace_slowly(mut b: Body, index: u64, units: [u16; 5], len: u64) {
+    let old: Option<u32> = match b.slots[b.order[index].to_u64()].insn { .Offset { target, .. } => .Some(target), _ => .None }
+    let insn = if old is .Some(target) && is_offset_format(format_of((units[0] & 0xff).to_u8())) {
+        new_offset_n(units, len, target)
+    } else {
+        new_plain_n(units, len)
+    }
+    replace_at(mut b, index, move insn)
+    b.dirty = true
+}
+
+priv fn encoded(mut b: Body) -> str {
+    try { "${Body.encode(mut b, empty_dex())?.insns}" } catch { bad => "${bad.what} at ${bad.at}" }
+}
+
+test "replacing an instruction in place gives what recomputing the body gives" {
+    // A nop before a switch, a goto, an if, an array, and both payloads after nops.
+    let insns: Vec<u16> = [
+        0x0000, 0x002b, 17, 0, 0x0112, 0x0928, 0x0038, 5, 0x0026, 19, 0, 0x0029, 2, 0x0328, 0x0016, 4,
+        0x000e, 0x0000, 0x0100, 1, 5, 0, 3, 0, 0x000e, 0x0000, 0x0000, 0x0300, 2, 2, 0, 7, 8,
+    ]
+    let start = Body.decode(code_of(insns))?
+    let count = start.len()?
+    assert count > 12
+    let shortcuts: u64 = 0
+    for index in 0..count {
+        for op in 0..256u64 {
+            for touch in 0..2u64 {
+                let units: [u16; 5] = [op.to_u16() | 0x0100, 1, 0, 0, 0]
+                if op == 0 { units[0] = 0 }
+                let fast = start.clone()
+                let slow = start.clone()
+                // Also on a body that still has something to fix.
+                if touch == 1 {
+                    fast.insert_units(2, [0x000e])?
+                    slow.insert_units(2, [0x000e])?
+                }
+                let dirty = fast.dirty
+                fast.replace_array(index, units, op_units(op.to_u8()))?
+                replace_slowly(mut slow, index, units, op_units(op.to_u8()))
+                if !dirty && !fast.dirty { shortcuts = shortcuts + 1 }
+                assert encoded(mut fast) == encoded(mut slow)
+            }
+        }
+    }
+    assert shortcuts > 300
+}
