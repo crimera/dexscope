@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Cossale and Reseam contributors, AGPL-3.0-or-later.
+// Copyright (C) 2026 Reseam contributors, AGPL-3.0-or-later.
 //
 //! The XML text of a decoded `AndroidManifest.xml`, laid out the way ARSCLib's
 //! `serializeToXml` prints it: a single-quoted declaration, two-space indentation, the first

@@ -2,7 +2,7 @@
 //!
 //! Given the features of 2..=8 candidate methods, finds the features that separate one candidate from
 //! all the others and renders copy-pasteable `dry-run` flags that would select only that candidate.
-//! Copyright (C) 2026 Cossale and Reseam contributors, AGPL-3.0-or-later. The features are read from
+//! Copyright (C) 2026 Reseam contributors, AGPL-3.0-or-later. The features are read from
 //! DEX data through Reseam's reader in `dry_run.rs`; this module is pure logic over those features.
 //!
 //! Matching semantics follow the dry-run flags: `--string`, `--call` and `--field` are substring

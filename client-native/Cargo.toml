@@ -8,10 +8,10 @@ license = "AGPL-3.0-or-later"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
 # Reseam's DEX reader, pinned to the commit the memory benchmarks were taken on.
-# Copyright (C) 2026 Cossale and Reseam contributors, AGPL-3.0-or-later; see NOTICE.
+# Copyright (C) 2026 Reseam contributors, AGPL-3.0-or-later; see NOTICE.
 reseam-dex = { git = "https://github.com/Reseam/reseam", rev = "9c7eeb31e1e0646e57abd60881c6b3d976357106" }
 # Reseam's binary XML reader, pinned to the same commit as reseam-dex.
-# Copyright (C) 2026 Cossale and Reseam contributors, AGPL-3.0-or-later; see NOTICE.
+# Copyright (C) 2026 Reseam contributors, AGPL-3.0-or-later; see NOTICE.
 reseam-apk = { git = "https://github.com/Reseam/reseam", rev = "9c7eeb31e1e0646e57abd60881c6b3d976357106" }
 zip = { version = "8", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 regex = "1"
