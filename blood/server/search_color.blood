@@ -23,7 +23,7 @@ priv struct ColorHit {
     store: Option<str> = .None,
 }
 
-pub fn search_color(ctx: Ctx, args: Args) -> Answer needs { std.sys.Fs } fails { Failure } {
+pub fn search_color(ctx: Ctx, args: Args) -> Answer needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
     let apk = args.required_string(["apk"])?
     let color = args.required_string(["color"])?
     let limit = args.int("limit", 100)?
@@ -40,7 +40,7 @@ pub fn search_color(ctx: Ctx, args: Args) -> Answer needs { std.sys.Fs } fails {
     color_answer(color, shown, groups, found, limit.to_u64())
 }
 
-priv fn color_values(a: Arsc, color: str) -> Vec<ValueMatch> fails { Failure } {
+priv fn color_values(a: Arsc, color: str) -> Vec<ValueMatch> needs { std.tasks.Tasks } fails { Failure } {
     search_values(a, color, .None, true) catch { ResBad { what } => fail table_failed(what) }
 }
 
@@ -79,25 +79,30 @@ priv fn undecodable() -> Failure {
 @derive(Copy)
 priv struct ColorMethod { class: ClassRef, id: u32, offset: u32 }
 
-priv fn scan_code(a: Apk, argb: u32) -> Vec<Vec<ColorHit>> fails { Failure } {
-    let groups: Vec<Vec<ColorHit>> = []
-    for _ in 0..COLOR_GROUPS.len() { groups.push([]) }
+priv fn color_groups() -> Vec<Vec<ColorHit>> { [[] for _ in 0..COLOR_GROUPS.len()] }
+
+priv fn scan_code(a: Apk, argb: u32) -> Vec<Vec<ColorHit>> needs { std.tasks.Tasks } fails { Failure } {
     let strings: Vec<Vec<u32>> = []
     for i in 0..a.entries.len() { strings.push(color_strings(a.entries[i].dex, argb)) }
-    let insns: Vec<u16> = []
-    for class in a.sorted {
-        let v = a.dex(class)
-        let members = v.members(a.class(class)) catch { dex.Bad { .. } => fail undecodable() }
-        for methods in [members.direct_methods.view_of(), members.virtual_methods.view_of()] {
-            for m in methods {
-                if m.code == 0 { continue }
-                let method = ColorMethod { class, id: m.id, offset: m.code }
-                scan_body(a, method, argb, strings[class.entry.to_u64()], mut insns, mut groups) catch {
-                    dex.Bad { .. } => fail undecodable()
-                }
-            }
+    // Every failure is the same one, so it does not matter which class is first to fail.
+    let failed = std.sync.Atomic.new(false)
+    let parts = std.tasks.par_map_dynamic(class_runs(a), 1) { run =>
+        let found = color_groups()
+        if !failed.load(.Relaxed) {
+            scan_color_run(a, run, argb, strings[run.entry], mut found) catch { dex.Bad { .. } => { failed.store(true, .Relaxed) } }
+        }
+        found
+    }
+    if failed.load(.Relaxed) { fail undecodable() }
+    let groups = color_groups()
+    for part in move parts {
+        let g: u64 = 0
+        for hits in move part {
+            for hit in move hits { groups[g].push(move hit) }
+            g = g + 1
         }
     }
+    // Definitions of one class stay in file order, which the runs have.
     for i in 0..groups.len() {
         groups[i].sort_by { (x: ColorHit, y: ColorHit) -> std.Ordering =>
             let c = std.bytes.cmp(x.class, y.class)
@@ -109,6 +114,20 @@ priv fn scan_code(a: Apk, argb: u32) -> Vec<Vec<ColorHit>> fails { Failure } {
         }
     }
     groups
+}
+
+priv fn scan_color_run(a: Apk, run: ClassRun, argb: u32, strings: Vec<u32>, mut groups: Vec<Vec<ColorHit>>) -> () fails { dex.Bad } {
+    let v: view view.Dex = a.entries[run.entry].dex
+    for index in run.from..run.to {
+        let members = v.members(v.class(index))?
+        for methods in [members.direct_methods.view_of(), members.virtual_methods.view_of()] {
+            for m in methods {
+                if m.code == 0 { continue }
+                let class = ClassRef { entry: run.entry.to_u32(), index }
+                scan_body(a, ColorMethod { class, id: m.id, offset: m.code }, argb, strings, mut groups)?
+            }
+        }
+    }
 }
 
 /// The strings of a file that spell the color. They are sorted, so the ones with a `#` are together.
@@ -153,64 +172,74 @@ priv fn color_hit(a: Apk, m: ColorMethod, at: u64, op: u16, literal: str) -> Col
     ColorHit { class: a.descriptor(m.class), method: a.dex(m.class).signature(m.id), offset: at, opcode: color_opcode(op), literal: literal.clone() }
 }
 
-priv fn scan_body(
-    a: Apk, m: ColorMethod, argb: u32, strings: Vec<u32>, mut insns: Vec<u16>, mut groups: Vec<Vec<ColorHit>>,
-) -> () fails { dex.Bad } {
+/// Reads the code where it is in the file. Offsets of hits are in code units from the start of the body.
+priv fn scan_body(a: Apk, m: ColorMethod, argb: u32, strings: Vec<u32>, mut groups: Vec<Vec<ColorHit>>) -> () fails { dex.Bad } {
     let v = a.dex(m.class)
-    v.insns_into(v.code(m.offset)?, mut insns)
+    let code = v.code(m.offset)?
+    let d = v.data.view_of()
     // Few methods have a wide constant with the color, so only those get their blocks worked out.
     let wide = false
-    let at: u64 = 0
-    while at < insns.len() {
-        let units = dex.insn_units(insns, at)?
-        let op = if dex.is_payload(insns[at]) { insns[at] } else { insns[at] & 0xff }
-        // Optimized code is not decoded, and neither are the later invoke forms.
-        if op >= 0xe3 && op < 0x100 { fail dex.Bad { at, what: "unsupported opcode" } }
-        if op >= 0x12 && op <= 0x15 {
-            let value = dex.literal(insns, at) ?? 0
+    let at = code.insns
+    let left = code.units.to_u64()
+    while left > 0 {
+        let units = units_at(d, at, left)
+        if units == 0 { fail dex.Bad { at, what: "truncated instruction" } }
+        let op = d[at].to_u16()
+        let offset = (at - code.insns) / 2
+        if op == 0 {
+            if d[at + 1] == 3 { scan_array(a, m, argb, d, at, offset, mut groups[COLOR_ARRAY])? }
+        } else if op >= 0x12 && op <= 0x15 {
+            let value = literal_at(d, at)
             if value.to_u32() == argb {
-                groups[NARROW_INT].push(ColorHit { width: .Some(32), ..color_hit(a, m, at, op, color_literal(value, 32)) })
+                groups[NARROW_INT].push(ColorHit { width: .Some(32), ..color_hit(a, m, offset, op, color_literal(value, 32)) })
             }
         } else if op >= 0x16 && op <= 0x19 {
-            let value = dex.literal(insns, at) ?? 0
+            let value = literal_at(d, at)
             let raw = is_raw_color(value, argb)
             let packed = value.to_u64() == argb.to_u64() << 32
             wide = wide || raw
             if raw || packed {
-                let hit = ColorHit { width: .Some(64), ..color_hit(a, m, at, op, color_literal(value, 64)) }
+                let hit = ColorHit { width: .Some(64), ..color_hit(a, m, offset, op, color_literal(value, 64)) }
                 if raw { groups[WIDE_RAW].push(hit.clone()) }
                 if packed { groups[COMPOSE_PACKED].push(move hit) }
             }
         } else if op == 0x1a || op == 0x1b {
-            let index = dex.index_of(insns, at) ?? dex.NO_INDEX
-            if strings.len() > 0 && strings.contains(index) { groups[COLOR_STRING].push(color_hit(a, m, at, op, v.string(index))) }
-        } else if op == 0x0300 {
-            scan_array(a, m, argb, insns, at, mut groups[COLOR_ARRAY])?
-        } else if dexlib2_opcode_info(op).is_none() {
+            if strings.len() > 0 {
+                let index = if op == 0x1a { std.bytes.load_u16_le(d, at + 2).to_u32() } else { std.bytes.load_u32_le(d, at + 2) }
+                if strings.contains(index) { groups[COLOR_STRING].push(color_hit(a, m, offset, op, v.string(index))) }
+            }
+        } else if op >= 0xe3 {
+            // Optimized code is not decoded, and neither are the later invoke forms.
+            fail dex.Bad { at, what: "unsupported opcode" }
+        } else if op_is_odd(d[at]) && dexlib2_opcode_info(op).is_none() {
             fail dex.Bad { at, what: "unknown opcode" }
         }
-        at = at + units
+        at = at + units * 2
+        left = left - units
     }
-    if wide { scan_shifts(a, m, argb, insns, mut groups[COMPOSE_BUILD])? }
+    if wide {
+        let insns: Vec<u16> = []
+        v.insns_into(code, mut insns)
+        scan_shifts(a, m, argb, insns, mut groups[COMPOSE_BUILD])?
+    }
 }
 
-priv fn scan_array(a: Apk, m: ColorMethod, argb: u32, insns: [u16], at: u64, mut out: Vec<ColorHit>) -> () fails { dex.Bad } {
-    let width = insns[at + 1].to_u64()
+/// The elements of the array payload at `at` that are the color.
+priv fn scan_array(a: Apk, m: ColorMethod, argb: u32, d: [u8], at: u64, offset: u64, mut out: Vec<ColorHit>) -> () fails { dex.Bad } {
+    let width = std.bytes.load_u16_le(d, at + 2).to_u64()
     if width != 1 && width != 2 && width != 4 && width != 8 { fail dex.Bad { at, what: "bad element width" } }
-    let count = insns[at + 2].to_u64() | (insns[at + 3].to_u64() << 16)
-    for i in 0..count {
-        let value: u64 = 0
-        for k in 0..width {
-            let byte = i * width + k
-            let unit = insns[at + 4 + byte / 2].to_u64()
-            value = value | ((if byte % 2 == 0 { unit & 0xff } else { unit >> 8 }) << (k * 8))
+    let bits = (width * 8).to_u32()
+    for i in 0..std.bytes.load_u32_le(d, at + 4).to_u64() {
+        let p = at + 8 + i * width
+        let value: i64 = match width {
+            1 => d[p].to_i8().to_i64()
+            2 => std.bytes.load_u16_le(d, p).to_i16().to_i64()
+            4 => std.bytes.load_u32_le(d, p).to_i32().to_i64()
+            _ => std.bytes.load_u64_le(d, p).to_i64()
         }
-        let unused = 64 - width * 8
-        let signed = (value << unused).to_i64() >> unused.to_i64()
-        if !is_raw_color(signed, argb) { continue }
-        let bits = (width * 8).to_u32()
+        if !is_raw_color(value, argb) { continue }
         out.push(ColorHit {
-            width: .Some(bits.to_i64()), array_index: .Some(i.to_i64()), ..color_hit(a, m, at, 0x0300, color_literal(signed, bits)),
+            width: .Some(bits.to_i64()), array_index: .Some(i.to_i64()), ..color_hit(a, m, offset, 0x0300, color_literal(value, bits)),
         })
     }
 }

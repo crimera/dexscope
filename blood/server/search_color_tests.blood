@@ -30,3 +30,7 @@ test "strings that start with a zero character come before colors" {
     assert sorts_before_hash(b"") && sorts_before_hash(b"\xc0\x80z") && sorts_before_hash(b"\" ")
     assert !sorts_before_hash(b"#") && !sorts_before_hash(b"#000000") && !sorts_before_hash(b"$") && !sorts_before_hash(b"\xc3\xa9")
 }
+
+test "the opcodes that a scan has to look up are the odd ones" {
+    for op in 0..0xe3u16 { assert op_is_odd(op.to_u8()) || dexlib2_opcode_info(op).is_some() }
+}
