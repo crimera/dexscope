@@ -74,6 +74,23 @@ priv fn copy_uleb(d: [u8], mut at: u64, mut out: Vec<u8>) -> () fails { Bad } {
     put_uleb(mut out, get_uleb(d, mut at)?)
 }
 
+priv fn value_index(d: [u8], mut at: u64, size: u64) -> u32 fails { Bad } {
+    if size > 4 { fail Bad { at, what: "index wider than four bytes" } }
+    let index: u32 = 0
+    for i in 0..size { index = index | (get_u8(d, mut at)?.to_u32() << (i * 8).to_u32()) }
+    index
+}
+
+/// The new index for an `encoded_value` of a kind that holds one.
+priv fn move_value_index(kind: u8, index: u32, mut r: Remap) -> u32 fails { Bad } {
+    if kind == 0x15 { r.proto(index)? }
+        else if kind == 0x17 { r.string(index)? }
+        else if kind == 0x18 { r.ty(index)? }
+        else if kind == 0x19 || kind == 0x1b { r.field(index)? }
+        else if kind == 0x1a { r.method(index)? }
+        else { index }
+}
+
 /// Copies one `encoded_value`, moving the pool indices in it.
 priv fn copy_value(d: [u8], mut at: u64, mut r: Remap, depth: u64, mut out: Vec<u8>) -> () fails { Bad } {
     if depth > 64 { fail Bad { at, what: "values nested too deeply" } }
@@ -89,15 +106,7 @@ priv fn copy_value(d: [u8], mut at: u64, mut r: Remap, depth: u64, mut out: Vec<
     } else if kind == 0x1e || kind == 0x1f {
         out.push(head)
     } else if kind >= 0x15 && kind <= 0x1b {
-        if size > 4 { fail Bad { at, what: "index wider than four bytes" } }
-        let index: u32 = 0
-        for i in 0..size { index = index | (get_u8(d, mut at)?.to_u32() << (i * 8).to_u32()) }
-        let to = if kind == 0x15 { r.proto(index)? }
-            else if kind == 0x17 { r.string(index)? }
-            else if kind == 0x18 { r.ty(index)? }
-            else if kind == 0x19 || kind == 0x1b { r.field(index)? }
-            else if kind == 0x1a { r.method(index)? }
-            else { index }
+        let to = move_value_index(kind, value_index(d, mut at, size)?, mut r)?
         let width: u32 = if to > 0xffffff { 4 } else if to > 0xffff { 3 } else if to > 0xff { 2 } else { 1 }
         out.push(kind | ((width - 1) << 5).to_u8())
         for i in 0..width { out.push(((to >> (i * 8)) & 0xff).to_u8()) }
@@ -162,6 +171,94 @@ priv fn copy_debug(d: [u8], mut at: u64, mut r: Remap, mut out: Vec<u8>) -> () f
     }
 }
 
+// These pass over what the `copy_` functions above copy: they fail on the same input, and hand `r` the
+// same indices, without writing anything.
+
+priv fn walk_string_p1(d: [u8], mut at: u64, mut r: Remap) -> () fails { Bad } {
+    let v = get_uleb(d, mut at)?
+    if v != 0 { let _ = r.string(v - 1)? }
+}
+
+priv fn walk_value(d: [u8], mut at: u64, mut r: Remap, depth: u64) -> () fails { Bad } {
+    if depth > 64 { fail Bad { at, what: "values nested too deeply" } }
+    let head = get_u8(d, mut at)?
+    let kind = head & 0x1f
+    let size = (head >> 5).to_u64() + 1
+    if kind == 0x1c {
+        walk_array(d, mut at, mut r, depth + 1)?
+    } else if kind == 0x1d {
+        walk_annotation(d, mut at, mut r, depth + 1)?
+    } else if kind >= 0x15 && kind <= 0x1b {
+        let _ = move_value_index(kind, value_index(d, mut at, size)?, mut r)?
+    } else if kind != 0x1e && kind != 0x1f {
+        need(d, at, size)?
+        at = at + size
+    }
+}
+
+priv fn walk_array(d: [u8], mut at: u64, mut r: Remap, depth: u64) -> () fails { Bad } {
+    for _ in 0..get_uleb(d, mut at)? { walk_value(d, mut at, mut r, depth)? }
+}
+
+priv fn walk_annotation(d: [u8], mut at: u64, mut r: Remap, depth: u64) -> () fails { Bad } {
+    r.ty(get_uleb(d, mut at)?)?
+    for _ in 0..get_uleb(d, mut at)? {
+        r.string(get_uleb(d, mut at)?)?
+        walk_value(d, mut at, mut r, depth)?
+    }
+}
+
+priv fn walk_debug(d: [u8], mut at: u64, mut r: Remap) -> () fails { Bad } {
+    get_uleb(d, mut at)?
+    for _ in 0..get_uleb(d, mut at)? { walk_string_p1(d, mut at, mut r)? }
+    while true {
+        let op = get_u8(d, mut at)?
+        if op == 0 { return }
+        if op == 1 || op == 5 || op == 6 {
+            get_uleb(d, mut at)?
+        } else if op == 2 {
+            get_sleb(d, mut at)?
+        } else if op == 3 || op == 4 {
+            get_uleb(d, mut at)?
+            walk_string_p1(d, mut at, mut r)?
+            let ty = get_uleb(d, mut at)?
+            if ty != 0 { r.ty(ty - 1)? }
+            if op == 4 { walk_string_p1(d, mut at, mut r)? }
+        } else if op == 9 {
+            walk_string_p1(d, mut at, mut r)?
+        }
+    }
+}
+
+priv fn walk_insns(insns: [u16], mut r: Remap) -> () fails { Bad } {
+    let at: u64 = 0
+    while at < insns.len() {
+        let units = insn_units(insns, at)?
+        let op = (insns[at] & 0xff).to_u8()
+        if op == THROW_VERIFICATION_ERROR { move_verification_index(insns, at, mut r)? }
+        match ref_of(op) {
+            .String => { r.string(insns[at + 1].to_u32())? }
+            .JumboString => { r.string(unit32(insns, at + 1))? }
+            .Type => { r.ty(insns[at + 1].to_u32())? }
+            .Field => { r.field(insns[at + 1].to_u32())? }
+            .Method => { r.method(insns[at + 1].to_u32())? }
+            .MethodAndProto => {
+                r.method(insns[at + 1].to_u32())?
+                r.proto(insns[at + 3].to_u32())?
+            }
+            .Proto => { r.proto(insns[at + 1].to_u32())? }
+            .CallSite | .Handle | .None => {}
+        }
+        at = at + units
+    }
+}
+
+priv fn move_verification_index(insns: [u16], at: u64, mut r: Remap) -> u32 fails { Bad } {
+    let index = insns[at + 1].to_u32()
+    let pool = insns[at] >> 14
+    if pool == 0 { r.ty(index)? } else if pool == 1 { r.field(index)? } else { r.method(index)? }
+}
+
 priv fn narrow(index: u32) -> u16 fails { Bad } {
     if index > 0xffff { fail Bad { at: index.to_u64(), what: "index does not fit a 16-bit operand" } }
     index.to_u16()
@@ -177,10 +274,7 @@ priv fn copy_insns(insns: [u16], mut r: Remap, mut out: Vec<u8>) -> () fails { B
         let unit = insns[at]
         let op = (unit & 0xff).to_u8()
         if op == THROW_VERIFICATION_ERROR {
-            let index = insns[at + 1].to_u32()
-            let pool = insns[at] >> 14
-            let to = if pool == 0 { r.ty(index)? } else if pool == 1 { r.field(index)? } else { r.method(index)? }
-            out.put_u16_le(start + 2, narrow(to)?)
+            out.put_u16_le(start + 2, narrow(move_verification_index(insns, at, mut r)?)?)
         }
         // A payload starts with opcode 0x00, which has no operand.
         let kind = ref_of(op)

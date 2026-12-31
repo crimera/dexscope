@@ -128,22 +128,20 @@ priv fn used_entries(dex: Dex) -> Used fails { Bad } {
         fields: Vec.filled<bool>(dex.fields.len(), false),
         methods: Vec.filled<bool>(dex.methods.len(), false),
     }
-    // Copying marks what it passes; the copy itself is thrown away.
-    let out: Vec<u8> = []
     for c in dex.classes {
         r.ty(c.ty)?
         if c.super != NO_INDEX { r.ty(c.super)? }
         for t in c.interfaces { r.ty(t)? }
         if c.source != NO_INDEX { r.string(c.source)? }
-        use_annotations(c.annotations, mut r, mut out)?
-        use_fields(c.static_fields, mut r, mut out)?
-        use_fields(c.instance_fields, mut r, mut out)?
-        use_methods(c.direct_methods, mut r, mut out)?
-        use_methods(c.virtual_methods, mut r, mut out)?
+        use_annotations(c.annotations, mut r)?
+        use_fields(c.static_fields, mut r)?
+        use_fields(c.instance_fields, mut r)?
+        use_methods(c.direct_methods, mut r)?
+        use_methods(c.virtual_methods, mut r)?
     }
     for site in dex.call_sites {
         let at: u64 = 0
-        copy_array(site, mut at, mut r, 0, mut out)?
+        walk_array(site, mut at, mut r, 0)?
     }
     for h in dex.handles { if h.kind < 4 { r.field(h.member)? } else { r.method(h.member)? } }
     for i in 0..dex.fields.len() {
@@ -169,36 +167,34 @@ priv fn used_entries(dex: Dex) -> Used fails { Bad } {
     used
 }
 
-priv fn use_annotations(xs: [Annotation], mut r: Remap, mut out: Vec<u8>) -> () fails { Bad } {
+priv fn use_annotations(xs: [Annotation], mut r: Remap) -> () fails { Bad } {
     for a in xs {
-        out.clear()
         let at: u64 = 0
-        copy_annotation(a.body, mut at, mut r, 0, mut out)?
+        walk_annotation(a.body, mut at, mut r, 0)?
     }
 }
 
-priv fn use_fields(xs: [Field], mut r: Remap, mut out: Vec<u8>) -> () fails { Bad } {
+priv fn use_fields(xs: [Field], mut r: Remap) -> () fails { Bad } {
     for f in xs {
         r.field(f.id)?
-        use_annotations(f.annotations, mut r, mut out)?
+        use_annotations(f.annotations, mut r)?
         if f.value.len() > 0 {
             let at: u64 = 0
-            copy_value(f.value, mut at, mut r, 0, mut out)?
+            walk_value(f.value, mut at, mut r, 0)?
         }
     }
 }
 
-priv fn use_methods(xs: [Method], mut r: Remap, mut out: Vec<u8>) -> () fails { Bad } {
+priv fn use_methods(xs: [Method], mut r: Remap) -> () fails { Bad } {
     for m in xs {
         r.method(m.id)?
-        use_method_annotations(m, mut r, mut out)?
+        use_method_annotations(m, mut r)?
         if m.code is .Some(code) {
-            out.clear()
-            copy_insns(code.insns, mut r, mut out)?
+            walk_insns(code.insns, mut r)?
             for h in code.handlers { for c in h.catches { r.ty(c.ty)? } }
             if code.debug.len() > 0 {
                 let at: u64 = 0
-                copy_debug(code.debug, mut at, mut r, mut out)?
+                walk_debug(code.debug, mut at, mut r)?
             }
         }
     }
@@ -215,17 +211,16 @@ pub fn methods_named_outside_code(dex: Dex) -> Vec<bool> fails { Bad } {
         fields: Vec.filled<bool>(dex.fields.len(), false),
         methods: Vec.filled<bool>(dex.methods.len(), false),
     }
-    let out: Vec<u8> = []
     for c in dex.classes {
-        use_annotations(c.annotations, mut r, mut out)?
-        use_fields(c.static_fields, mut r, mut out)?
-        use_fields(c.instance_fields, mut r, mut out)?
-        for m in c.direct_methods { use_method_annotations(m, mut r, mut out)? }
-        for m in c.virtual_methods { use_method_annotations(m, mut r, mut out)? }
+        use_annotations(c.annotations, mut r)?
+        use_fields(c.static_fields, mut r)?
+        use_fields(c.instance_fields, mut r)?
+        for m in c.direct_methods { use_method_annotations(m, mut r)? }
+        for m in c.virtual_methods { use_method_annotations(m, mut r)? }
     }
     for site in dex.call_sites {
         let at: u64 = 0
-        copy_array(site, mut at, mut r, 0, mut out)?
+        walk_array(site, mut at, mut r, 0)?
     }
     for h in dex.handles { if h.kind >= 4 { r.method(h.member)? } }
     let Remap { used, .. } = move r
@@ -233,7 +228,7 @@ pub fn methods_named_outside_code(dex: Dex) -> Vec<bool> fails { Bad } {
     methods
 }
 
-priv fn use_method_annotations(m: Method, mut r: Remap, mut out: Vec<u8>) -> () fails { Bad } {
-    use_annotations(m.annotations, mut r, mut out)?
-    for p in m.param_annotations { use_annotations(p, mut r, mut out)? }
+priv fn use_method_annotations(m: Method, mut r: Remap) -> () fails { Bad } {
+    use_annotations(m.annotations, mut r)?
+    for p in m.param_annotations { use_annotations(p, mut r)? }
 }

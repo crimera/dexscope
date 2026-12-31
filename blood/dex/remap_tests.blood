@@ -1,0 +1,83 @@
+namespace dex
+
+/// A small generator, so the damage below is the same on every run.
+priv struct Rolls { state: u64 }
+
+@overflow(wrap)
+priv fn Rolls.below(mut r: Rolls, n: u64) -> u64 {
+    r.state = r.state * 6364136223846793005 + 1442695040888963407
+    (r.state >> 33) % n
+}
+
+priv fn failure(b: Bad) -> str { "${b.what} at ${b.at}" }
+
+priv fn marker(entries: u64) -> Remap {
+    let r = Remap.identity()
+    r.marking = true
+    r.used = Used {
+        strings: Vec.filled<bool>(entries, false), types: Vec.filled<bool>(entries, false), protos: Vec.filled<bool>(entries, false),
+        fields: Vec.filled<bool>(entries, false), methods: Vec.filled<bool>(entries, false),
+    }
+    r
+}
+
+/// Where a pass over input ended, and the pool entries it marked.
+priv fn marked(r: Remap, at: u64, end: Option<Bad>) -> str {
+    let u = r.used
+    "$at ${if end is .Some(b) { failure(b) } else { "ok" }} ${u.strings} ${u.types} ${u.protos} ${u.fields} ${u.methods}"
+}
+
+test "walking marks what copying marks and fails where it fails" {
+    let rolls = Rolls { state: 7 }
+    // Heads and opcodes that lead further are likelier than in random bytes.
+    let likely: [u8; 16] = [0, 1, 2, 3, 4, 0x15, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x37, 0x80]
+    let passed: u64 = 0
+    for _ in 0..20000 {
+        let d: Vec<u8> = []
+        for _ in 0..rolls.below(24) { d.push(if rolls.below(8) == 0 { rolls.below(256).to_u8() } else { likely[rolls.below(16)] }) }
+        for kind in 0..3u64 {
+            let a: u64 = 0
+            let b: u64 = 0
+            let copying = marker(6)
+            let walking = marker(6)
+            let out: Vec<u8> = []
+            let copied: Option<Bad> = try {
+                if kind == 0 { copy_value(d, mut a, mut copying, 0, mut out)? }
+                    else if kind == 1 { copy_annotation(d, mut a, mut copying, 0, mut out)? }
+                    else { copy_debug(d, mut a, mut copying, mut out)? }
+                .None
+            } catch { bad => .Some(bad) }
+            let walked: Option<Bad> = try {
+                if kind == 0 { walk_value(d, mut b, mut walking, 0)? }
+                    else if kind == 1 { walk_annotation(d, mut b, mut walking, 0)? }
+                    else { walk_debug(d, mut b, mut walking)? }
+                .None
+            } catch { bad => .Some(bad) }
+            if copied.is_none() { passed = passed + 1 }
+            assert marked(copying, a, copied) == marked(walking, b, walked)
+        }
+    }
+    assert passed > 5000
+}
+
+test "walking instructions marks what copying them marks" {
+    let rolls = Rolls { state: 11 }
+    let passed: u64 = 0
+    for _ in 0..20000 {
+        let insns: Vec<u16> = []
+        for _ in 0..1 + rolls.below(3) {
+            let op = rolls.below(256)
+            insns.push((op | (rolls.below(4) << 14)).to_u16())
+            for _ in 1..op_units(op.to_u8()) { insns.push(if rolls.below(20) == 0 { 9 } else { rolls.below(6).to_u16() }) }
+        }
+        if rolls.below(10) == 0 { insns.truncate(insns.len() - 1) }
+        let copying = marker(6)
+        let walking = marker(6)
+        let out: Vec<u8> = []
+        let copied: Option<Bad> = try { copy_insns(insns, mut copying, mut out)?; .None } catch { bad => .Some(bad) }
+        let walked: Option<Bad> = try { walk_insns(insns, mut walking)?; .None } catch { bad => .Some(bad) }
+        if copied.is_none() { passed = passed + 1 }
+        assert marked(copying, 0, copied) == marked(walking, 0, walked)
+    }
+    assert passed > 2000
+}
