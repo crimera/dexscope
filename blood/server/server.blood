@@ -219,8 +219,9 @@ needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.tasks.Tasks } 
         let client = d.next.recv() catch { std.sync.ChannelClosed { .. } => return }
         // A connection that breaks concerns only its client.
         let _ = try serve_connection(d, client)
-        std.sys.Net.close_quiet(move client)
+        // The slot is free before the client sees the end, so one that connects again at once gets in.
         d.connections.fetch_sub(1, .SeqCst)
+        std.sys.Net.close_quiet(move client)
     }
 }
 
