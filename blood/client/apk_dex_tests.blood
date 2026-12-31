@@ -1,0 +1,94 @@
+namespace dexscope
+
+priv fn sample_apk() -> Vec<u8> fails { zip.Error } {
+    let z = zip.Archive.new()
+    z.put("AndroidManifest.xml", b"manifest", .Stored)?
+    z.put("classes.dex", b"first first first first", .Deflated)?
+    z.put("classes2.dex", b"second", .Stored)?
+    z.put("classes02.dex", b"not a DEX name", .Stored)?
+    z.put("res/a", b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaa", .Deflated)?
+    z.to_bytes()
+}
+
+/// The DEX files or the error that `zip` gives for a file in memory, as the client words it.
+priv fn by_zip(raw: [u8]) -> str {
+    let archive = zip.Archive.from_bytes_with(raw, apk_options_zip()) catch { e => return "$e" }
+    let out = ""
+    for name in ["classes.dex", "classes2.dex", "classes3.dex"] {
+        if archive.find(name).is_none() { break }
+        out.push("${archive.bytes(name, apk_options_zip()) catch { e => return "$out$e" }}")
+    }
+    out
+}
+
+priv fn by_client(path: str) -> str needs { std.sys.Fs } {
+    let out = ""
+    try {
+        let apk = ApkDex.open(path)?
+        let number: u64 = 1
+        while apk.read(number)? is .Some(raw) {
+            out.push("$raw")
+            number = number + 1
+        }
+    } catch { churn.Failure { message, .. } => { out.push(message.replace("Could not read '$path' as an APK: ", "")) } }
+    out
+}
+
+test "DEX files read from disk are the ones zip reads, and so are the errors" {
+    provide { std.sys.MemFs } {
+        let good = sample_apk()?
+        std.sys.Fs.write("/a.apk", good)?
+        assert ApkDex.open("/a.apk")?.whole.is_none()
+        assert by_client("/a.apk") == by_zip(good) && by_zip(good).contains("[115, 101, 99, 111, 110, 100]")
+
+        let directory = std.bytes.load_u32_le(good, good.len() - 6).to_u64()
+        let roll: u64 = 1
+        let refused: u64 = 0
+        let direct: u64 = 0
+        for i in 0..6000u64 {
+            let d = good.clone()
+            for _ in 0..1 + i % 2 {
+                roll = (roll * 48271) % 2147483647
+                // Two in three land in the directory.
+                let at = if roll % 3 == 0 { (roll / 8) % directory } else { directory + (roll / 8) % (d.len() - directory) }
+                let bit = ((roll / 3) % 8).to_u8()
+                d[at] = if roll % 5 == 0 { 0xff } else if roll % 5 == 1 { 0 } else { d[at] ^ (1u8 << bit) }
+            }
+            if i % 40 == 0 { d.truncate((roll / 8) % d.len()) }
+            std.sys.Fs.write("/a.apk", d)?
+            let want = by_zip(d)
+            assert by_client("/a.apk") == want
+            if want.contains("Error") || !want.contains("[") { refused = refused + 1 }
+            if locate("/a.apk", d.len())?.is_some() { direct = direct + 1 }
+        }
+        assert refused > 1000 && direct > 300
+    }
+}
+
+test "an APK that changes while it is read is an error" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("a.apk")?
+        let good = sample_apk()?
+        for case in 0..4u64 {
+            std.sys.Fs.write(path, good)?
+            let apk = ApkDex.open(path)?
+            assert apk.read(1)?.is_some() && apk.clone().archive()?.entries().len() == 5
+            let d = good.clone()
+            if case == 0 { d[40] = d[40] ^ 1 }
+            if case == 1 { d.truncate(60) }
+            if case == 3 { d.clear() }
+            // The same bytes in another file count as a change too.
+            if case == 2 { std.sys.Fs.write(path, d)? } else {
+                let fd = std.sys.Fs.open(path, .ReadWriteCreateTrunc)?
+                defer std.sys.Fs.close_quiet(move fd)
+                std.sys.Fs.write_all(fd, d)?
+            }
+            let reading = try { let _ = apk.read(1)?; "read" } catch { churn.Failure { message, .. } => message.clone() }
+            assert reading == "Could not read '$path' as an APK: it changed while it was being read"
+            let whole = try { let _ = apk.clone().archive()?; "read" } catch { churn.Failure { message, .. } => message.clone() }
+            assert whole == reading
+        }
+    }
+}

@@ -114,43 +114,27 @@ priv fn apk_options_zip() -> zip.Options {
 
 priv fn open_apk(path: str) -> zip.Archive needs { std.sys.Fs } fails { churn.Failure } {
     let raw = std.sys.Fs.read(path) catch {
-        std.sys.IoError { kind, .. } => fail refuse("APK_PARSE_FAILED", "Could not read '$path' as an APK: ${kind.message()}")
+        std.sys.IoError { kind, .. } => fail unreadable(path, kind.message())
     }
-    zip.Archive.from_bytes_with(raw, apk_options_zip()) catch { e => fail refuse("APK_PARSE_FAILED", "Could not read '$path' as an APK: $e") }
+    zip.Archive.from_bytes_with(raw, apk_options_zip()) catch { e => fail unreadable(path, "$e") }
 }
 
 /// Loads the DEX files Android would, in class-lookup order.
-priv fn load_apk(archive: zip.Archive, path: str, move app: churn.App) -> churn.App fails { churn.Failure, dex.Bad } {
-    while true {
+priv fn load_apk(apk: ApkDex, move app: churn.App) -> churn.App needs { std.sys.Fs } fails { churn.Failure, dex.Bad } {
+    while apk.read(app.units.len() + 1)? is .Some(raw) {
         let number = app.units.len() + 1
-        let name = if number == 1 { "classes.dex" } else { "classes$number.dex" }
-        if archive.find(name).is_none() { break }
-        let raw = archive.bytes(name, apk_options_zip()) catch { e => fail refuse("APK_PARSE_FAILED", "Could not read '$path' as an APK: $e") }
-        let unit = churn.Unit.read(name, move raw, mut app.symbols)?
+        let unit = churn.Unit.read(if number == 1 { "classes.dex" } else { "classes$number.dex" }, move raw, mut app.symbols)?
         app.add(move unit)
     }
-    if app.units.len() == 0 { fail refuse("NO_DEX_FOUND", "'$path' has no top-level classes.dex.") }
+    if app.units.len() == 0 { fail refuse("NO_DEX_FOUND", "'${apk.path}' has no top-level classes.dex.") }
     app
 }
 
-priv fn file_size(path: str) -> u64 needs { std.sys.Fs } {
-    let st = std.sys.Fs.stat(path) catch { _ => return 0 }
-    st.len
-}
-
 /// Adds the DEX files `load_apk` would load to a hook comparison, holding one at a time.
-/// `buffer` holds the APK while it is opened.
-priv fn scan_apk(path: str, churned: bool, mut buffer: std.bytes.Bytes, mut diff: churn.HookDiff) -> () needs { std.sys.Fs } fails { churn.Failure, dex.Bad } {
-    buffer.clear()
-    std.sys.Fs.read_into(path, mut buffer) catch {
-        std.sys.IoError { kind, .. } => fail refuse("APK_PARSE_FAILED", "Could not read '$path' as an APK: ${kind.message()}")
-    }
-    let archive = zip.Archive.from_bytes_with(buffer.view_of(), apk_options_zip()) catch { e => fail refuse("APK_PARSE_FAILED", "Could not read '$path' as an APK: $e") }
+priv fn scan_apk(path: str, churned: bool, mut diff: churn.HookDiff) -> () needs { std.sys.Fs } fails { churn.Failure, dex.Bad } {
+    let apk = ApkDex.open(path)?
     let number: u64 = 1
-    while true {
-        let name = if number == 1 { "classes.dex" } else { "classes$number.dex" }
-        if archive.find(name).is_none() { break }
-        let raw = archive.bytes(name, apk_options_zip()) catch { e => fail refuse("APK_PARSE_FAILED", "Could not read '$path' as an APK: $e") }
+    while apk.read(number)? is .Some(raw) {
         if churned { diff.add_churned(raw)? } else { diff.add_baseline(raw)? }
         number = number + 1
     }
@@ -166,13 +150,19 @@ priv fn is_dex_entry(name: str) -> bool {
     (parse_int(digits, 10) ?? 0) > 0
 }
 
-priv fn write_apk(source: zip.Archive, units: [churn.Unit], path: str) -> () needs { std.sys.Fs } fails { churn.Failure } {
+/// Writes `source` with `units` in place of its DEX files.
+priv fn write_apk(move source: zip.Archive, move units: Vec<churn.Unit>, path: str) -> () needs { std.sys.Fs } fails { churn.Failure } {
     let out = zip.Archive.new()
     try {
-        for e in source.entries() {
-            if !e.path.ends_with("/") && !is_dex_entry(e.path) { out.put_entry(e.clone())? }
+        for e in move source.into_entries() {
+            if !e.path.ends_with("/") && !is_dex_entry(e.path) { out.put_entry(move e)? }
         }
-        for u in units { out.put(u.name, u.raw, .Stored)? }
+        for u in move units {
+            let raw = std.mem.take(mut u.raw)
+            out.put_entry(zip.Entry {
+                path: u.name.clone(), method: .Stored, crc32: std.hash.crc32(raw), uncompressed_size: raw.len(), raw_compressed: move raw,
+            })?
+        }
     } catch { e => fail refuse("OUTPUT_NOT_WRITABLE", "Could not write '$path': $e") }
     write_output(path, out.to_bytes())?
 }
@@ -205,16 +195,17 @@ priv fn churn_apk(apk: str, args: std.json.Value) -> Done needs { std.sys.Fs } f
         r.touched_from = .Some(patched)
     }
 
-    let archive = open_apk(r.apk)?
-    let app = load_apk(archive, r.apk, churn.App.new())?
+    let source = ApkDex.open(r.apk)?
+    let app = load_apk(source, churn.App.new())?
     let patched: Option<churn.App> = .None
-    if r.touched_from is .Some(t) { patched = .Some(load_apk(open_apk(t)?, t, churn.App.sharing(app.symbols))?) }
+    if r.touched_from is .Some(t) { patched = .Some(load_apk(ApkDex.open(t)?, churn.App.sharing(app.symbols))?) }
     let result = churn.run(move app, patched, r)?
-    write_apk(archive, result.units, r.output)?
-    if r.map is .Some(m) { write_output(m, std.bytes.of_str(result.map))? }
-
+    let dex_files = result.units.len()
     let rewritten: u64 = 0
     for u in result.units { if u.changed { rewritten = rewritten + 1 } }
+    write_apk((move source).archive()?, std.mem.take(mut result.units), r.output)?
+    if r.map is .Some(m) { write_output(m, std.bytes.of_str(result.map))? }
+
     let valid = result.unresolved == 0 && result.invalid_registers == 0
     let counts = Args.new()
     for c in result.counts { counts.int(c.name, c.value.to_i64()) }
@@ -230,7 +221,7 @@ priv fn churn_apk(apk: str, args: std.json.Value) -> Done needs { std.sys.Fs } f
     json.int("mutated_classes", result.mutated_classes.to_i64())
     json.int("mutated_methods", result.mutated_methods.to_i64())
     json.json("counts", counts.encode())
-    json.int("dex_files", result.units.len().to_i64())
+    json.int("dex_files", dex_files.to_i64())
     json.int("rewritten_dex_files", rewritten.to_i64())
     json.int("unresolved_references", result.unresolved.to_i64())
     json.list("unresolved_samples", result.samples)
@@ -244,7 +235,7 @@ priv fn churn_apk(apk: str, args: std.json.Value) -> Done needs { std.sys.Fs } f
     text.push(std.text.join(["${c.name}=${c.value}" for c in result.counts], ", "))
     text.push("\n  unresolved references: ${result.unresolved}, invalid registers: ${result.invalid_registers}\n")
     for s in result.samples { text.push("    $s\n") }
-    text.push("  output: ${r.output} ($rewritten of ${result.units.len()} dex rewritten, unsigned)\n")
+    text.push("  output: ${r.output} ($rewritten of $dex_files dex rewritten, unsigned)\n")
     if r.map is .Some(m) { text.push("  map: $m\n") }
     text.push("  ")
     Done { json: without_suffix(json.encode(), "}"), text }
@@ -269,12 +260,10 @@ priv fn diff_hooks(args: std.json.Value) -> Done needs { std.sys.Fs } fails { ch
         baseline_apk: baseline.clone(), churned_apk: churned.clone(), hook_prefix: string_arg(args, "hook_prefix") ?? DEFAULT_HOOK_PREFIX.clone(),
         excluded, limit: int_arg(args, "limit", 100).to_u64(),
     }, churn.Symbols.new())
-    // One buffer for both APKs: the allocator would keep the first one's memory instead of reusing it.
-    let buffer = std.bytes.Bytes.with_capacity(std.num.max(file_size(baseline), file_size(churned)) + 1)
-    scan_apk(baseline, false, mut buffer, mut diff)?
+    scan_apk(baseline, false, mut diff)?
     let map = try churn.decode_map(map_text, map_path, mut diff.symbols)
     if map is .Ok(m) { diff.use_map(m) }
-    scan_apk(churned, true, mut buffer, mut diff)?
+    scan_apk(churned, true, mut diff)?
     let _ = (move map)?
     let _ = (move listed)?
     let result = churn.HookDiff.finish(move diff)?
