@@ -169,7 +169,7 @@ priv fn class_def(d: [u8], i: u32, whole: bool) -> Class fails { Bad } {
 }
 
 priv fn fields(d: [u8], mut at: u64, size: u32) -> Vec<Field> fails { Bad } {
-    let out: Vec<Field> = []
+    let out: Vec<Field> = Vec.with_capacity<Field>(std.num.min(size.to_u64(), 64))
     let id: u32 = 0
     for _ in 0..size {
         id = id + get_uleb(d, mut at)?
@@ -179,7 +179,7 @@ priv fn fields(d: [u8], mut at: u64, size: u32) -> Vec<Field> fails { Bad } {
 }
 
 priv fn methods(d: [u8], mut at: u64, size: u32, whole: bool) -> Vec<Method> fails { Bad } {
-    let out: Vec<Method> = []
+    let out: Vec<Method> = Vec.with_capacity<Method>(std.num.min(size.to_u64(), 64))
     let id: u32 = 0
     for _ in 0..size {
         id = id + get_uleb(d, mut at)?
@@ -209,7 +209,9 @@ priv fn code_item(d: [u8], off: u64, whole: bool) -> Code fails { Bad } {
     let debug: Vec<u8> = []
     if debug_off != 0 {
         let p = debug_off
-        if whole { copy_debug(d, mut p, mut nowhere, mut debug)? } else { walk_debug(d, mut p, mut nowhere)? }
+        // Written again on output, so the bytes can stay as they are.
+        walk_debug(d, mut p, mut nowhere)?
+        if whole { debug = d[debug_off..p].to_vec() }
     }
     Code { registers, ins, outs, insns: move insns, tries: move tries, handlers: move handlers, debug: move debug }
 }
@@ -220,6 +222,7 @@ pub struct Tries { pub tries: Vec<Try>, pub handlers: Vec<Handler> }
 pub fn read_tries(d: [u8], at: u64, count: u64) -> Tries fails { Bad } {
     let out = Tries { tries: [], handlers: [] }
     if count == 0 { return out }
+    out.tries.reserve(count)
     let base = at + count * 8
     let p = base
     let offsets: Vec<u64> = []
@@ -249,7 +252,7 @@ pub fn read_tries(d: [u8], at: u64, count: u64) -> Tries fails { Bad } {
 priv fn handler(d: [u8], mut at: u64) -> Handler fails { Bad } {
     let size = get_sleb(d, mut at)?
     let count = if size < 0 { -size } else { size }
-    let catches: Vec<Catch> = []
+    let catches: Vec<Catch> = Vec.with_capacity<Catch>(std.num.min(count.to_u64(), 64))
     for _ in 0..count {
         let ty = get_uleb(d, mut at)?
         catches.push(Catch { ty, addr: get_uleb(d, mut at)? })
