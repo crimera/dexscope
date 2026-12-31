@@ -1,0 +1,177 @@
+namespace server
+
+/// An instruction as liveness sees it. `def` and `uses` are sorted register words. A wide value is
+/// also in `wide_pairs`, so naming either of its words means both. `successors` are instruction
+/// indices, unique and in insertion order.
+pub struct SoundInsn { pub def: Vec<u32>, pub uses: Vec<u32>, pub successors: Vec<u64>, pub wide_pairs: Vec<(u32, u32)> }
+
+/// The conservative control flow of a body, including exceptional flow, with the registers each
+/// instruction defines and uses. Fails with a message for malformed branches.
+pub fn to_sound_insns(b: Body, v: view.Dex) -> Vec<SoundInsn> fails { BadFlow } {
+    let out: Vec<SoundInsn> = []
+    for i in 0..b.len() {
+        let next = normal_successors(b, v, i)?
+        out.push(use_def(b, v, i, move next))
+    }
+    add_handlers(b, mut out)
+    out
+}
+
+/// A branch that goes nowhere, or liveness input that does.
+pub struct BadFlow { pub what: str }
+
+priv fn normal_successors(b: Body, v: view.Dex, i: u64) -> Vec<u64> fails { BadFlow } {
+    let out: Vec<u64> = []
+    let op = b.op(i)
+    if b.is_payload(i) || op_is_return(op) || op == 0x27 { return out }
+    if op_is_goto(op) || op_is_if(op) {
+        let to = target_offset(b, i, b.branch(i))?
+        let .Some(target) = b.index_at_offset(to) else { fail BadFlow { what: "No instruction at code-unit offset $to" } }
+        out.push(target)
+        if op_is_goto(op) { return out }
+    }
+    if next_executable(b, i) is .Some(next) { push_new(mut out, next) }
+    if op_is_switch(op) { switch_cases(b, v, i, mut out)? }
+    out
+}
+
+pub fn push_new(mut list: Vec<u64>, value: u64) { if !list.contains(value) { list.push(value) } }
+
+priv fn target_offset(b: Body, i: u64, relative: i32) -> i64 fails { BadFlow } {
+    let to = b.offsets[i].to_i64() + relative.to_i64()
+    if to < -2147483648 || to > 2147483647 { fail BadFlow { what: "integer overflow" } }
+    to
+}
+
+/// The next instruction that is not a payload.
+priv fn next_executable(b: Body, i: u64) -> Option<u64> {
+    let next = i + 1
+    while next < b.len() && b.is_payload(next) { next = next + 1 }
+    if next < b.len() { .Some(next) } else { .None }
+}
+
+priv fn switch_cases(b: Body, v: view.Dex, i: u64, mut out: Vec<u64>) -> () fails { BadFlow } {
+    let at = target_offset(b, i, b.branch(i))?
+    let .Some(payload) = b.index_at_offset(at) else { fail BadFlow { what: "No switch payload at code-unit offset $at" } }
+    let op = b.op(payload)
+    if op != 0x100 && op != 0x200 {
+        fail BadFlow { what: "Switch at index $i targets ${b.info(payload).smali()}, not a switch payload" }
+    }
+    let cases = switch_offsets(v.data, b.insns[payload]) catch { Failure { message, .. } => fail BadFlow { what: message } }
+    // A long table lists most targets many times.
+    let seen = Vec.filled<bool>(b.len(), false)
+    for n in out { seen[n] = true }
+    for case in cases {
+        let to = target_offset(b, i, case)?
+        let .Some(target) = b.index_at_offset(to) else { fail BadFlow { what: "No switch case at code-unit offset $to" } }
+        if b.is_payload(target) { fail BadFlow { what: "Switch case targets payload index $target" } }
+        if !seen[target] {
+            seen[target] = true
+            out.push(target)
+        }
+    }
+}
+
+/// Every instruction in a try range may continue at each of its handlers.
+priv fn add_handlers(b: Body, mut insns: Vec<SoundInsn>) {
+    for t in b.tries.tries {
+        let handlers: Vec<u64> = []
+        let h = b.tries.handlers[t.handler.to_u64()]
+        for c in h.catches { if b.index_at_offset(c.addr.to_i64()) is .Some(i) { handlers.push(i) } }
+        if h.catch_all != dex.NO_INDEX { if b.index_at_offset(h.catch_all.to_i64()) is .Some(i) { handlers.push(i) } }
+        let first = b.first_from(t.start.to_i64())
+        let last = b.first_from(t.start.to_i64() + t.count.to_i64())
+        for i in first..last { for to in handlers { push_new(mut insns[i].successors, to) } }
+    }
+}
+
+priv fn use_def(b: Body, v: view.Dex, i: u64, move successors: Vec<u64>) -> SoundInsn {
+    let op = b.op(i)
+    let registers = b.registers_of(i)
+    let out = SoundInsn { def: [], uses: [], successors: move successors, wide_pairs: [] }
+    let wide = op_sets_wide_register(op)
+    for r in registers { add_word(mut out.uses, r) }
+    if registers.len() > 0 && op_sets_register(op) {
+        let to = registers[0]
+        out.def.push(to)
+        if wide {
+            out.def.push(to + 1)
+            out.wide_pairs.push((to, to + 1))
+        }
+        out.uses.retain { r => !(r == to || (wide && r == to + 1)) }
+        if op_is_2addr(op) || op == 0x1f { add_word(mut out.uses, to) }
+    }
+    for start in wide_sources(b, v, i, registers) {
+        let pair = (start, start + 1)
+        let known = false
+        for p in out.wide_pairs { if p.0 == start { known = true } }
+        if !known { out.wide_pairs.push(pair) }
+        add_word(mut out.uses, start)
+        add_word(mut out.uses, start + 1)
+    }
+    out
+}
+
+/// Inserts into a sorted list without duplicates.
+priv fn add_word(mut words: Vec<u32>, word: u32) {
+    let at = words.len()
+    while at > 0 && words[at - 1] > word { at = at - 1 }
+    if at > 0 && words[at - 1] == word { return }
+    words.push(word)
+    let i = words.len() - 1
+    while i > at {
+        words.swap(i, i - 1)
+        i = i - 1
+    }
+}
+
+/// The first register of each wide value an instruction reads.
+pub fn wide_value_starts(b: Body, v: view.Dex, i: u64) -> Vec<u32> { wide_sources(b, v, i, b.registers_of(i)) }
+
+priv fn wide_sources(b: Body, v: view.Dex, i: u64, registers: [u32]) -> Vec<u32> {
+    let op = b.op(i)
+    let out: Vec<u32> = []
+    if op == 0x24 || op == 0x25 {
+        if b.ref_into(i, .Type) is .Some(ty) {
+            let name = v.type_bytes(ty)
+            if std.bytes.eq(name, "[J") || std.bytes.eq(name, "[D") {
+                for k in 0..registers.len() { if k % 2 == 0 { out.push(registers[k]) } }
+            }
+        }
+        return out
+    }
+    if op_is_invoke(op) {
+        if b.ref_into(i, .Method) is .Some(method) {
+            let cursor: u64 = if op_is_invoke_static(op) { 0 } else { 1 }
+            for ty in v.params(v.method(method).proto) {
+                let wide = is_wide_descriptor(v.type_bytes(ty))
+                if wide && cursor < registers.len() { out.push(registers[cursor]) }
+                cursor = cursor + if wide { 2 } else { 1 }
+            }
+        }
+        return out
+    }
+    let (first, second) = wide_operands(op)
+    if first && registers.len() > 0 { out.push(registers[0]) }
+    if second && registers.len() > 1 { out.push(registers[1]) }
+    if first || !second { return out }
+    if (op_in(op, 0x2f, 0x31) || op_in(op, 0x9b, 0xa2) || op_in(op, 0xab, 0xaf)) && registers.len() > 2 { out.push(registers[2]) }
+    out
+}
+
+/// Whether the first and the second operand are wide sources. A third one is wide when the second
+/// is, except for the shifts.
+priv fn wide_operands(op: u16) -> (bool, bool) {
+    match op {
+        // return-wide, aput-wide, iput-wide, sput-wide, and long shifts in two-address form
+        0x10 | 0x4c | 0x5a | 0x68 | 0xc3 | 0xc4 | 0xc5 => (true, false)
+        // move-wide, negations, and conversions from long and double
+        0x04 | 0x05 | 0x06 | 0x7d | 0x7e | 0x80 | 0x84 | 0x85 | 0x86 | 0x8a | 0x8b | 0x8c => (false, true)
+        0x2f | 0x30 | 0x31 => (false, true)
+        _ => {
+            if op_in(op, 0x9b, 0xa5) || op_in(op, 0xab, 0xaf) { return (false, true) }
+            if op_in(op, 0xbb, 0xc2) || op_in(op, 0xcb, 0xcf) { return (true, true) }
+            (false, false)
+        }
+    }
+}

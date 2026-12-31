@@ -1,0 +1,457 @@
+namespace server
+
+// Reads requests with the limits of the JVM daemon's JSON reader (Jackson). Errors about the end of
+// the input, limits, and trailing text use its words; other syntax errors use serde_json's, with the
+// position where serde_json notices them.
+
+priv const MAX_DEPTH: u64 = 32
+priv const MAX_FIELDS: u64 = 128
+priv const MAX_ITEMS: u64 = 256
+priv const MAX_CHARS: u64 = 16384
+priv const MAX_NUMBER: u64 = 128
+priv const REDACTED: str = "[Source: REDACTED (`StreamReadFeature.INCLUDE_SOURCE_IN_LOCATION` disabled); line: 1, column: "
+
+@derive(Copy, Eq)
+priv enum Limit { Syntax, Depth, Name, Text, Duplicate }
+
+/// `end` is how many bytes were read when the error was noticed.
+priv struct Unread { limit: Limit, what: str, end: u64 }
+
+priv fn unread(what: str, end: u64) -> Unread { Unread { limit: .Syntax, what: what.clone(), end } }
+
+priv fn invalid_json(detail: str) -> Failure {
+    failure("INVALID_JSON", "Request is not valid JSON: ${safe_message(detail)}", "Send exactly one JSON object per line.")
+}
+
+/// The 1-based column of byte `at`, in UTF-16 units. Inside a character it is the end of the line, as
+/// it always was.
+priv fn column(d: [u8], at: u64) -> u64 {
+    let end = if at < d.len() && d[at] & 0xc0 != 0x80 { at } else { d.len() }
+    utf16_units(d[0..end]) + 1
+}
+
+priv fn located(detail: str, column: u64) -> Failure { invalid_json("$detail\n at $REDACTED$column]") }
+
+pub fn parse_strict(line: str) -> std.json.Value fails { Failure } {
+    let d: [u8] = line
+    let at: u64 = 0
+    let root = value_at(d, mut at, 0) catch { bad => fail unread_failure(d, bad) }
+    skip_space(d, mut at)
+    if at < d.len() {
+        long_number(d, at)?
+        fail trailing(d, at)
+    }
+    long_number(d, d.len() + 1)?
+    check_counts(root, 0)?
+    root
+}
+
+priv fn too_deep() -> Failure {
+    failure(
+        "REQUEST_TOO_DEEP", "JSON nesting exceeds the maximum depth of $MAX_DEPTH.",
+        "Flatten the request and send no more than $MAX_DEPTH nested objects or arrays.",
+    )
+}
+
+/// Fails for the first number token over the length limit, when it starts before `limit`.
+priv fn long_number(d: [u8], limit: u64) -> () fails { Failure } {
+    let quoted = false
+    let i: u64 = 0
+    while i < d.len() {
+        let b = d[i]
+        if quoted {
+            if b == '\\' { i = i + 1 }
+            quoted = b != '"'
+            i = i + 1
+            continue
+        }
+        let from = i
+        while i < d.len() && is_number_byte(d[i]) { i = i + 1 }
+        if i - from > MAX_NUMBER {
+            if from >= limit { return }
+            fail invalid_json(
+                "Number value length (${i - from}) exceeds the maximum allowed ($MAX_NUMBER, from `StreamReadConstraints.getMaxNumberLength()`)",
+            )
+        }
+        if i == from {
+            quoted = b == '"'
+            i = i + 1
+        }
+    }
+}
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+priv fn is_number_byte(b: u8) -> bool { is_digit(b) || b == '+' || b == '-' || b == '.' || b == 'e' || b == 'E' }
+
+/// The offset of the innermost container still open at the end.
+priv fn innermost_open(d: [u8]) -> u64 {
+    let open: Vec<u64> = []
+    let quoted = false
+    let i: u64 = 0
+    while i < d.len() {
+        match d[i] {
+            '\\' if quoted => i = i + 1
+            '"' => quoted = !quoted
+            '{' | '[' if !quoted => open.push(i)
+            '}' | ']' if !quoted => { let _ = open.pop() ?? 0 }
+            _ => {}
+        }
+        i = i + 1
+    }
+    if open.len() > 0 { open[open.len() - 1] } else { 0 }
+}
+
+priv fn unread_failure(d: [u8], bad: Unread) -> Failure {
+    let at = std.num.min(if bad.end > 0 { bad.end - 1 } else { 0 }, d.len())
+    if (try long_number(d, at)) is .Err(f) { return f }
+    let shown = column(d, at + 1)
+    match bad.limit {
+        .Depth => too_deep()
+        .Name => failure(
+            "REQUEST_STRING_TOO_LARGE", "A JSON string exceeds the maximum of $MAX_CHARS characters.",
+            "Shorten request strings before retrying.",
+        )
+        .Text => invalid_json(
+            "String value length (${bad.what}) exceeds the maximum allowed ($MAX_CHARS, from `StreamReadConstraints.getMaxStringLength()`)",
+        )
+        .Duplicate => located("Duplicate field '${bad.what}'", shown)
+        .Syntax => match bad.what {
+            "EOF while parsing an object" | "EOF while parsing a list" => {
+                let kind = if bad.what.ends_with("object") { "Object" } else { "Array" }
+                located(
+                    "Unexpected end-of-input: expected close marker for $kind (start marker at $REDACTED${column(d, innermost_open(d))}])",
+                    column(d, d.len()),
+                )
+            }
+            "EOF while parsing a string" => located(
+                "Unexpected end-of-input: was expecting closing quote for a string value", column(d, d.len()),
+            )
+            _ => located(bad.what, shown)
+        }
+    }
+}
+
+priv fn trailing(d: [u8], at: u64) -> Failure {
+    let rest = d[at..d.len()]
+    let kind = match rest[0] {
+        '{' => "START_OBJECT"
+        '[' => "START_ARRAY"
+        '"' => "VALUE_STRING"
+        _ => ""
+    }
+    if rest[0] == '-' || is_digit(rest[0]) {
+        kind = "VALUE_NUMBER_INT"
+        for i in 0..rest.len() {
+            if !is_number_byte(rest[i]) { break }
+            if rest[i] == '.' || rest[i] == 'e' || rest[i] == 'E' { kind = "VALUE_NUMBER_FLOAT" }
+        }
+    }
+    if std.bytes.starts_with(rest, "true") { kind = "VALUE_TRUE" }
+    if std.bytes.starts_with(rest, "false") { kind = "VALUE_FALSE" }
+    if std.bytes.starts_with(rest, "null") { kind = "VALUE_NULL" }
+    if kind == "" { return located("Unexpected trailing characters", column(d, at)) }
+    located(
+        "Trailing token (of type $kind) found after value (bound as `com.fasterxml.jackson.databind.JsonNode`): not allowed as per `DeserializationFeature.FAIL_ON_TRAILING_TOKENS`",
+        column(d, at),
+    )
+}
+
+priv fn check_counts(v: std.json.Value, depth: u64) -> () fails { Failure } {
+    if depth > MAX_DEPTH { fail too_deep() }
+    match v {
+        .Object { values, .. } => {
+            if values.len() > MAX_FIELDS {
+                fail failure(
+                    "REQUEST_OBJECT_TOO_LARGE", "A JSON object contains more than $MAX_FIELDS fields.",
+                    "Send only supported command arguments.",
+                )
+            }
+            for i in 0..values.len() { check_counts(values[i], depth + 1)? }
+        }
+        .List { items } => {
+            if items.len() > MAX_ITEMS {
+                fail failure(
+                    "REQUEST_ARRAY_TOO_LARGE", "A JSON array contains more than $MAX_ITEMS items.", "Send fewer items per request.",
+                )
+            }
+            for i in 0..items.len() { check_counts(items[i], depth + 1)? }
+        }
+        _ => {}
+    }
+}
+
+priv fn skip_space(d: [u8], mut at: u64) {
+    while at < d.len() && (d[at] == ' ' || d[at] == '\t' || d[at] == '\r' || d[at] == '\n') { at = at + 1 }
+}
+
+/// The byte at `at` after any space, which fails with `ended` when there is none.
+priv fn token(d: [u8], mut at: u64, ended: str) -> u8 fails { Unread } {
+    skip_space(d, mut at)
+    if at == d.len() { fail unread(ended, at) }
+    d[at]
+}
+
+priv fn value_at(d: [u8], mut at: u64, depth: u64) -> std.json.Value fails { Unread } {
+    let b = token(d, mut at, "EOF while parsing a value")?
+    if b == '-' || is_digit(b) { return number_at(d, mut at)? }
+    at = at + 1
+    match b {
+        'n' => {
+            word(d, mut at, "ull")?
+            .Null
+        }
+        't' => {
+            word(d, mut at, "rue")?
+            .Bool { value: true }
+        }
+        'f' => {
+            word(d, mut at, "alse")?
+            .Bool { value: false }
+        }
+        '"' => {
+            let text = text_at(d, mut at)?
+            let length = utf16_units(text)
+            if length > MAX_CHARS { fail Unread { limit: .Text, what: "$length", end: at } }
+            .Str { value: text }
+        }
+        '[' => list_at(d, mut at, depth)?
+        '{' => object_at(d, mut at, depth)?
+        _ => fail unread("expected value", at)
+    }
+}
+
+priv fn word(d: [u8], mut at: u64, rest: str) -> () fails { Unread } {
+    for i in 0..rest.len() {
+        if at == d.len() { fail unread("EOF while parsing a value", at) }
+        at = at + 1
+        if d[at - 1] != rest.byte(i) { fail unread("expected ident", at) }
+    }
+}
+
+priv fn list_at(d: [u8], mut at: u64, depth: u64) -> std.json.Value fails { Unread } {
+    if depth >= MAX_DEPTH {
+        skip_space(d, mut at)
+        fail Unread { limit: .Depth, what: "", end: at }
+    }
+    let items: Vec<std.json.Value> = []
+    while true {
+        let b = token(d, mut at, "EOF while parsing a list")?
+        if b == ']' { break }
+        if items.len() > 0 {
+            if b != ',' { fail unread("expected `,` or `]`", at + 1) }
+            at = at + 1
+            if token(d, mut at, "EOF while parsing a value")? == ']' { fail unread("trailing comma", at + 1) }
+        }
+        items.push(value_at(d, mut at, depth + 1)?)
+    }
+    at = at + 1
+    .List { items: items.items }
+}
+
+priv fn object_at(d: [u8], mut at: u64, depth: u64) -> std.json.Value fails { Unread } {
+    if depth >= MAX_DEPTH {
+        skip_space(d, mut at)
+        fail Unread { limit: .Depth, what: "", end: at }
+    }
+    let keys: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    while true {
+        let b = token(d, mut at, "EOF while parsing an object")?
+        if b == '}' { break }
+        if keys.len() > 0 {
+            if b != ',' { fail unread("expected `,` or `}`", at + 1) }
+            at = at + 1
+            b = token(d, mut at, "EOF while parsing a value")?
+            if b == '}' { fail unread("trailing comma", at + 1) }
+        }
+        if b != '"' { fail unread("key must be a string", at + 1) }
+        at = at + 1
+        let key = text_at(d, mut at)?
+        let limit: Limit = if utf16_units(key) > MAX_CHARS { .Name } else if keys.contains(key) { .Duplicate } else { .Syntax }
+        if limit != .Syntax {
+            // serde_json reports a rejected key after it looked for the end of the object.
+            skip_space(d, mut at)
+            if at < d.len() && d[at] == '}' { at = at + 1 }
+            fail Unread { limit, what: key, end: at }
+        }
+        if token(d, mut at, "EOF while parsing an object")? != ':' { fail unread("expected `:`", at + 1) }
+        at = at + 1
+        let value = value_at(d, mut at, depth + 1)?
+        keys.push(key)
+        values.push(value)
+    }
+    at = at + 1
+    .Object { keys: keys.items, values: values.items }
+}
+
+/// The text up to the closing quote; `at` is after the opening one.
+priv fn text_at(d: [u8], mut at: u64) -> str fails { Unread } {
+    let out = std.bytes.Bytes.new()
+    while true {
+        let from = at
+        while at < d.len() && d[at] >= 0x20 && d[at] != '"' && d[at] != '\\' { at = at + 1 }
+        out.push_bytes(d[from..at])
+        let b = text_byte(d, mut at)?
+        if b == '"' { break }
+        if b != '\\' { fail unread("control character (\\u0000-\\u001F) found while parsing a string", at) }
+        let e = text_byte(d, mut at)?
+        match e {
+            '"' | '\\' | '/' => out.push_byte(e)
+            'b' => out.push_byte(8)
+            'f' => out.push_byte(12)
+            'n' => out.push_byte(10)
+            'r' => out.push_byte(13)
+            't' => out.push_byte(9)
+            'u' => {
+                let c = hex_at(d, mut at)?
+                if c >= 0xdc00 && c <= 0xdfff { fail unread("lone leading surrogate in hex escape", at) }
+                if c >= 0xd800 && c <= 0xdbff {
+                    if text_byte(d, mut at)? != '\\' { fail unread("unexpected end of hex escape", at) }
+                    if text_byte(d, mut at)? != 'u' { fail unread("unexpected end of hex escape", at) }
+                    let low = hex_at(d, mut at)?
+                    if low < 0xdc00 || low > 0xdfff { fail unread("lone leading surrogate in hex escape", at) }
+                    c = ((c - 0xd800) << 10 | (low - 0xdc00)) + 0x10000
+                }
+                push_scalar(mut out, c)
+            }
+            _ => fail unread("invalid escape", at)
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn text_byte(d: [u8], mut at: u64) -> u8 fails { Unread } {
+    if at == d.len() { fail unread("EOF while parsing a string", at) }
+    at = at + 1
+    d[at - 1]
+}
+
+priv fn hex_at(d: [u8], mut at: u64) -> u32 fails { Unread } {
+    if d.len() - at < 4 {
+        at = d.len()
+        fail unread("EOF while parsing a string", at)
+    }
+    at = at + 4
+    let n: u32 = 0
+    for i in at - 4..at {
+        let b = std.text.ascii_lower(d[i])
+        let digit = if is_digit(b) { b - '0' } else if b >= 'a' && b <= 'f' { b - 'a' + 10 } else { fail unread("invalid escape", at) }
+        n = n * 16 + digit.to_u32()
+    }
+    n
+}
+
+priv fn push_scalar(mut out: std.bytes.Bytes, c: u32) {
+    if c < 0x80 { return out.push_byte(c.to_u8()) }
+    if c < 0x800 {
+        out.push_byte((0xc0 | c >> 6).to_u8())
+    } else {
+        if c < 0x10000 {
+            out.push_byte((0xe0 | c >> 12).to_u8())
+        } else {
+            out.push_byte((0xf0 | c >> 18).to_u8())
+            out.push_byte((0x80 | (c >> 12 & 0x3f)).to_u8())
+        }
+        out.push_byte((0x80 | (c >> 6 & 0x3f)).to_u8())
+    }
+    out.push_byte((0x80 | (c & 0x3f)).to_u8())
+}
+
+/// A number, with the text serde_json would write for it, since responses echo numbers.
+priv fn number_at(d: [u8], mut at: u64) -> std.json.Value fails { Unread } {
+    let negative = d[at] == '-'
+    if negative { at = at + 1 }
+    if at == d.len() { fail unread("EOF while parsing a value", at) }
+    if !is_digit(d[at]) { fail unread("invalid number", at + 1) }
+    let m = Mantissa { digits: 0, exponent: 0, full: false }
+    if d[at] == '0' {
+        at = at + 1
+        if at < d.len() && is_digit(d[at]) { fail unread("invalid number", at + 1) }
+    } else {
+        while at < d.len() && is_digit(d[at]) {
+            if !m.push(d[at]) { m.exponent = m.exponent + 1 }
+            at = at + 1
+        }
+    }
+    let fraction = at < d.len() && d[at] == '.'
+    if fraction {
+        at = at + 1
+        let from = at
+        // Once a digit is dropped, the rest of a number's digits are too, also after the point.
+        while at < d.len() && is_digit(d[at]) {
+            if m.push(d[at]) { m.exponent = m.exponent - 1 }
+            at = at + 1
+        }
+        if at == from { fail unread(if at == d.len() { "EOF while parsing a value" } else { "invalid number" }, at + 1) }
+    }
+    let scaled = at < d.len() && (d[at] == 'e' || d[at] == 'E')
+    if scaled {
+        at = at + 1
+        let down = at < d.len() && d[at] == '-'
+        if at < d.len() && (d[at] == '-' || d[at] == '+') { at = at + 1 }
+        if at == d.len() { fail unread("EOF while parsing a value", at) }
+        if !is_digit(d[at]) { fail unread("invalid number", at + 1) }
+        let e: i64 = 0
+        while at < d.len() && is_digit(d[at]) {
+            e = e * 10 + (d[at] - '0').to_i64()
+            at = at + 1
+            if e > 0x7fffffff {
+                if m.digits != 0 && !down { fail unread("number out of range", at) }
+                while at < d.len() && is_digit(d[at]) { at = at + 1 }
+                return number(if negative { "-0.0" } else { "0.0" })
+            }
+        }
+        m.exponent = m.exponent + if down { -e } else { e }
+    }
+    if !fraction && !scaled && !m.full {
+        if !negative { return number("${m.digits}") }
+        if m.digits > 0 && m.digits <= 0x8000000000000000 { return number("-${m.digits}") }
+    }
+    let f = scale(m.digits, m.exponent) catch { std.Overflow { .. } => fail unread("number out of range", at) }
+    number(float_text(if negative { -f } else { f }))
+}
+
+priv fn number(text: str) -> std.json.Value { .Number { value: std.json.Number { text: text.clone() } } }
+
+/// The significant digits of a number while they fit in 64 bits.
+priv struct Mantissa { digits: u64, exponent: i64, full: bool }
+
+priv fn Mantissa.push(mut m: Mantissa, byte: u8) -> bool {
+    let digit = (byte - '0').to_u64()
+    if m.full || m.digits > (std.u64.MAX - digit) / 10 {
+        m.full = true
+        return false
+    }
+    m.digits = m.digits * 10 + digit
+    true
+}
+
+/// `digits * 10^exponent` as serde_json computes it: one rounding for the digits and one per step.
+priv fn scale(digits: u64, exponent: i64) -> f64 fails { std.Overflow } {
+    let f = digits.to_f64()
+    let e = exponent
+    while e < -308 && f != 0.0 {
+        f = f / 1.0e308
+        e = e + 308
+    }
+    if f == 0.0 { return f }
+    if e > 308 { fail std.Overflow {} }
+    let power = std.num.parse_f64("1e${std.i64.abs(e)}") ?? 1.0
+    let out = if e >= 0 { f * power } else { f / power }
+    if std.f64.is_infinite(out) { fail std.Overflow {} }
+    out
+}
+
+/// The shortest text that reads back as `x`, always with a point or an exponent, as serde_json writes it.
+pub fn float_text(x: f64) -> str {
+    let raw = ""
+    std.text.push_f64_shortest(mut raw, x)
+    let e = raw.find("e") catch { NotFound {} => return raw }
+    if raw[e + 1..raw.len()] == "-5" {
+        // The only exponent that is written out as digits here: 1.25e-5 is 0.0000125.
+        let sign = if raw.starts_with("-") { "-" } else { "" }
+        let digits = raw[sign.len()..e].clone().replace(".", "")
+        return "${sign}0.0000$digits"
+    }
+    if raw.byte(e + 1) == '-' { raw } else { raw.replace("e", "e+") }
+}

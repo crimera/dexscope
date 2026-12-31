@@ -1,0 +1,18 @@
+namespace server
+
+priv fn label_in(literal: str) -> str { data_label(dex.mutf8(literal)) ?? "none" }
+
+test "labels have one of three shapes" {
+    assert label_in("Gaia(accountName=") == "accountName"
+    assert label_in(", end=") == "end"
+    assert label_in(",\u{a0}\t end=") == "end"
+    assert label_in(",nonce=") == "nonce"
+    assert label_in("flag=") == "flag"
+    assert label_in("A_b$$1(x_1=") == "x_1"
+}
+
+test "other literals have no label" {
+    for literal in ["PerformanceSpan{type=", "=value", "Name(=x", "no equals", ", =", "a b=", "(", "", ","] {
+        assert label_in(literal) == "none"
+    }
+}

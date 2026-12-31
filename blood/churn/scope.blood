@@ -1,0 +1,36 @@
+namespace churn
+
+/// A request that cannot be carried out, with the code the JSON output reports.
+@derive(Eq, Show)
+pub struct Failure { pub code: str, pub message: str }
+
+pub fn invalid(message: str) -> Failure { Failure { code: "INVALID_ARGUMENT", message: message.clone() } }
+
+/// What a churn run may change, in input names. `touched` narrows the descriptor `prefixes`: modes
+/// that rename follow its classes, and modes that edit code follow its methods.
+pub struct Scope { pub prefixes: Vec<Vec<u8>>, pub touched: Option<Touched> }
+
+pub struct Touched { pub classes: Set<u32>, pub methods: Set<MethodKey> }
+
+pub fn Scope.has_type(s: Scope, symbols: Symbols, ty: u32) -> bool {
+    if s.touched is .Some(t) { if !t.classes.contains(ty) { return false } }
+    for p in s.prefixes { if std.bytes.starts_with(symbols.bytes(ty), p) { return true } }
+    false
+}
+
+pub fn Scope.has_method(s: Scope, symbols: Symbols, m: MethodKey) -> bool {
+    if s.touched is .Some(t) { if !t.methods.contains(m) { return false } }
+    s.has_type(symbols, m.class)
+}
+
+/// Accepts `Lcom/x/`, `com/x/`, and `com.x.`; the result is a descriptor prefix.
+pub fn normalize_scope(value: str) -> str fails { Failure } {
+    let path = value.trim().replace(".", "/")
+    if path == "" { fail invalid("A churn scope must not be empty.") }
+    if path.starts_with("L") && (path.len() == 1 || path.contains("/")) { path } else { "L$path" }
+}
+
+pub fn normalize_package(value: str) -> str fails { Failure } {
+    let path = normalize_scope(value)?
+    if path == "L" || path.ends_with("/") { path } else { "$path/" }
+}

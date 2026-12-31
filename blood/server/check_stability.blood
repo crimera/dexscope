@@ -1,0 +1,204 @@
+namespace server
+
+priv const MAX_STABILITY_APKS: u64 = 10
+priv const MAX_AMBIGUOUS_TARGETS: u64 = 3
+priv const MAX_DIAGNOSTIC_VALUE: u64 = 256
+
+/// The distinct methods an anchor matches in one APK, and the first few of them.
+priv struct StabilityResult { apk: str, count: u64, targets: Vec<AnchorTarget>, diagnostics: Option<(str, str)> }
+
+priv fn StabilityResult.status(r: StabilityResult) -> str {
+    match r.count {
+        0 => "NOT_FOUND"
+        1 => "STABLE"
+        _ => "AMBIGUOUS"
+    }
+}
+
+/// Finds one anchor in several versions of an app and says whether it names the same method in each.
+pub fn check_anchor_stability(ctx: Ctx, args: Args) -> Answer needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+    let apks = stability_apks(args)?
+    let kind = parse_stability_kind(args.required_string(["kind"])?)?
+    let anchor = args.required_string(["anchor", "query"])?
+    let filter = args.optional_string(["package_filter"])?
+    validate_stability_apks(apks)?
+    let package = normalize_package_filter(filter)?
+    let results: Vec<StabilityResult> = []
+    for apk in apks {
+        let (count, targets) = ctx.repo.with_apk(apk) { a => try {
+            search_anchor(a, kind, anchor, package)?.distinct_targets(a, MAX_AMBIGUOUS_TARGETS)
+        } }?
+        results.push(StabilityResult {
+            apk: apk.clone(), count, targets: move targets, diagnostics: stability_diagnostics(apk, count, diagnostic_value(anchor), filter),
+        })
+        // One open APK at a time, since several versions of a large app do not fit in memory together.
+        if apks.len() > 1 { ctx.repo.clear() }
+    }
+
+    let stable: Vec<AnchorTarget> = []
+    let matched: u64 = 0
+    for r in results {
+        if r.count == 1 { stable.push(r.targets[0].clone()) }
+        if r.count > 0 { matched = matched + 1 }
+    }
+    let overall = overall_status(results)
+    let classes: Vec<str> = []
+    let methods: Vec<str> = []
+    for t in stable {
+        classes.push(t.class_descriptor.clone())
+        methods.push(t.method_signature.clone())
+    }
+    let class_stability = determine_stability(classes, methods)
+    let method_stability = determine_stability(methods, classes)
+    let o = Obj.new()
+    o.text("overall_status", overall)
+    o.int("total_apks", apks.len().to_i64())
+    o.int("stable_apks", stable.len().to_i64())
+    o.int("matched_apks", matched.to_i64())
+    o.text("class_stability", class_stability)
+    o.text("method_stability", method_stability)
+    let items: Vec<str> = []
+    let text = "overall_status=$overall total_apks=${apks.len()} stable_apks=${stable.len()} matched_apks=$matched class_stability=$class_stability method_stability=$method_stability"
+    for r in results {
+        items.push(stability_json(r))
+        text.push("\n${r.apk} ${r.status()}")
+        if r.count == 1 { text.push(" target=${target_text(r.targets[0])}") }
+        text.push(" matches=${r.count}")
+    }
+    o.json("results", array(items))
+    answer(o.done(), text)
+}
+
+priv fn stability_apks(args: Args) -> Vec<str> needs { std.sys.Fs } fails { Failure } {
+    let listed = args.string_list("apks")?
+    if listed.len() == 0 { listed.push(args.required_string(["apk"])?) }
+    let out: Vec<str> = []
+    for apk in listed { out.push(normalize(apk)?) }
+    out
+}
+
+priv fn validate_stability_apks(apks: [str]) -> () fails { Failure } {
+    if apks.len() > MAX_STABILITY_APKS {
+        fail failure(
+            "INVALID_ARGUMENT", "apks contains ${apks.len()} APKs, exceeding the maximum of $MAX_STABILITY_APKS.",
+            "Provide at most $MAX_STABILITY_APKS APK paths in one request.",
+        )
+    }
+    for i in 0..apks.len() {
+        for k in i + 1..apks.len() {
+            if apks[i] == apks[k] {
+                fail failure(
+                    "INVALID_ARGUMENT", "apks contains duplicate path '${diagnostic_value(apks[i])}'.",
+                    "Provide each APK path only once after normalization.",
+                )
+            }
+        }
+    }
+}
+
+priv fn normalize_package_filter(filter: Option<str>) -> Option<str> fails { Failure } {
+    let .Some(f) = filter else { return .None }
+    let out = strip_package_l(f)
+    while out.ends_with("/") { out = out[0..out.len() - 1].clone() }
+    if trim_space(out) == "" {
+        fail failure(
+            "INVALID_ARGUMENT", "package_filter must identify a non-empty package prefix.",
+            "Omit package_filter or provide a package such as com/example/.",
+        )
+    }
+    .Some(out)
+}
+
+/// Unlike `search_anchors`, this does not take `id`.
+priv fn parse_stability_kind(raw: str) -> AnchorKind fails { Failure } {
+    match std.text.upper(raw) {
+        "STRING" => .String
+        "TYPE" => .Type
+        "METHOD" => .Method
+        "INTEGER" | "RESOURCE_ID" => .Integer
+        _ => fail failure("INVALID_ARGUMENT", "kind '$raw' is invalid.", "Use STRING, TYPE, METHOD, INTEGER, or resource_id.")
+    }
+}
+
+/// The reason and recovery to report unless the anchor names one method.
+priv fn stability_diagnostics(apk: str, count: u64, anchor: str, filter: Option<str>) -> Option<(str, str)> {
+    if count == 1 { return .None }
+    if count > 1 {
+        return .Some((
+            "Anchor '$anchor' matches $count distinct methods in APK '$apk', violating 1:1 cardinality.",
+            "Narrow the search with package_filter or use a more specific anchor and fingerprint filters.",
+        ))
+    }
+    let recovery = "Verify the anchor for this APK version, or resolve the current resource ID with resolve_resource if this is an integer/resource anchor."
+    if filter is .Some(f) {
+        recovery = "Anchor was not found within package_filter '${diagnostic_value(f)}'. Try omitting package_filter to search all packages."
+    }
+    .Some(("Anchor '$anchor' was not found in APK '$apk'.", recovery))
+}
+
+priv fn overall_status(results: [StabilityResult]) -> str {
+    let stable: u64 = 0
+    let missing: u64 = 0
+    for r in results {
+        if r.count == 1 { stable = stable + 1 }
+        if r.count == 0 { missing = missing + 1 }
+    }
+    if stable == results.len() { return "ALL_STABLE" }
+    if missing == results.len() { return "NOT_FOUND" }
+    if stable + missing < results.len() { "AMBIGUOUS" } else { "PARTIAL_MATCH" }
+}
+
+/// Whether one half of the targets stays the same across APKs, and if not, whether the other does.
+priv fn determine_stability(own: [str], other: [str]) -> str {
+    if own.len() < 2 { return "N_A" }
+    if all_equal(own) { return "IDENTICAL" }
+    if all_equal(other) { "SHIFTED" } else { "DIVERGENT" }
+}
+
+priv fn all_equal(values: [str]) -> bool {
+    for v in values { if v != values[0] { return false } }
+    true
+}
+
+priv fn target_json(t: AnchorTarget) -> str {
+    let o = Obj.new()
+    o.text("class_descriptor", t.class_descriptor)
+    o.text("method_signature", t.method_signature)
+    o.int("code_offset", t.code_offset.to_i64())
+    o.text("opcode", t.opcode)
+    o.done()
+}
+
+priv fn target_text(t: AnchorTarget) -> str {
+    "{class_descriptor=${t.class_descriptor}, method_signature=${t.method_signature}, code_offset=${t.code_offset}, opcode=${t.opcode}}"
+}
+
+priv fn stability_json(r: StabilityResult) -> str {
+    let o = Obj.new()
+    o.text("apk", r.apk)
+    o.text("status", r.status())
+    o.int("match_count", r.count.to_i64())
+    if r.count == 1 { o.json("target", target_json(r.targets[0])) } else { o.null("target") }
+    if r.count > 1 {
+        let targets: Vec<str> = []
+        for t in r.targets { targets.push(target_json(t)) }
+        o.json("ambiguous_targets", array(targets))
+    } else {
+        o.null("ambiguous_targets")
+    }
+    if r.diagnostics is .Some(pair) {
+        let d = Obj.new()
+        d.text("reason", pair.0)
+        d.text("recovery", pair.1)
+        o.json("diagnostics", d.done())
+    } else {
+        o.null("diagnostics")
+    }
+    o.done()
+}
+
+/// At most 256 UTF-16 units, with an ellipsis when cut.
+priv fn diagnostic_value(value: str) -> str {
+    if utf16_len(value) <= MAX_DIAGNOSTIC_VALUE { return value.clone() }
+    "${take_utf16(value, MAX_DIAGNOSTIC_VALUE)}…"
+}

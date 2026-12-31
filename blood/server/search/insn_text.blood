@@ -1,0 +1,126 @@
+namespace server
+
+priv const MAX_INSTRUCTION_TEXT: u64 = 500
+
+/// The opcode of an instruction in a body that was listed without problems.
+priv fn insn_info(d: [u8], at: u64) -> OpcodeInfo {
+    dexlib2_opcode_info(if d[at] == 0 { std.bytes.load_u16_le(d, at) } else { d[at].to_u16() }) ?? opcode_at(0)
+}
+
+/// The pool an instruction's index operand points into.
+priv fn insn_pool(d: [u8], at: u64, info: OpcodeInfo) -> ReferenceKind {
+    if info.format != .F20bc { return info.reference }
+    // `throw-verification-error` names the kind of member in the top bits of its operand.
+    match d[at + 1] >> 6 {
+        0 => .Type
+        1 => .Field
+        2 => .Method
+        _ => .MethodProto
+    }
+}
+
+priv fn insn_index(d: [u8], at: u64, info: OpcodeInfo) -> u32 {
+    if info.format == .F31c { std.bytes.load_u32_le(d, at + 2) } else { std.bytes.load_u16_le(d, at + 2).to_u32() }
+}
+
+/// What an instruction refers to, or none when the index is outside its pool or cannot be shown.
+priv fn insn_reference(v: view.Dex, at: u64, info: OpcodeInfo) -> Option<str> {
+    let i = insn_index(v.data, at, info)
+    match insn_pool(v.data, at, info) {
+        .String => if i < v.string_count { .Some("\"${v.string(i)}\"") } else { .None }
+        .Type => if i < v.type_count { .Some(v.type_text(i)) } else { .None }
+        .Field => if i < v.field_count { .Some(v.field_text(i)) } else { .None }
+        .Method => if i < v.method_count { .Some(v.method_text(i)) } else { .None }
+        .MethodProto => if i < v.proto_count { .Some(v.proto_text(i)) } else { .None }
+        .MethodHandle => {
+            if i >= v.handle_count { return .None }
+            .Some(method_handle_text(v, i) catch { BadReference { .. } => return .None })
+        }
+        .CallSite => {
+            if i >= v.call_site_count { return .None }
+            .Some(call_site_text(v, i) catch { BadReference { .. } => return .None })
+        }
+        .None => .None
+    }
+}
+
+priv fn has_index(info: OpcodeInfo) -> bool {
+    match info.format {
+        .F20bc | .F21c | .F22c | .F35c | .F3rc | .F45cc | .F4rcc | .F31c => true
+        _ => false
+    }
+}
+
+/// Whether `insn_text` can show an instruction.
+priv fn can_render(v: view.Dex, at: u64) -> bool {
+    let info = insn_info(v.data, at)
+    if !has_index(info) { return true }
+    let i = insn_index(v.data, at, info)
+    match insn_pool(v.data, at, info) {
+        .String => i < v.string_count
+        .Type => i < v.type_count
+        .Field => i < v.field_count
+        .Method => i < v.method_count
+        .MethodProto => i < v.proto_count
+        _ => insn_reference(v, at, info).is_some()
+    }
+}
+
+/// The mnemonic, registers, and literal or reference of an instruction, at most 500 UTF-16 units.
+priv fn insn_text(v: view.Dex, at: u64) -> str {
+    let d = v.data.view_of()
+    let info = insn_info(d, at)
+    let parts: Vec<str> = []
+    let aa = d[at + 1].to_u32()
+    match info.format {
+        .F11x | .F21c | .F21ih | .F21lh | .F21s | .F21t | .F31c | .F31i | .F31t | .F51l => parts.push("v$aa")
+        .F11n => parts.push("v${aa & 0xf}")
+        .F12x | .F22c | .F22cs | .F22s | .F22t => {
+            parts.push("v${aa & 0xf}")
+            parts.push("v${aa >> 4}")
+        }
+        .F22b => {
+            parts.push("v$aa")
+            parts.push("v${d[at + 2]}")
+        }
+        .F22x => {
+            parts.push("v$aa")
+            parts.push("v${insn_unit(d, at, 1)}")
+        }
+        .F23x => {
+            parts.push("v$aa")
+            parts.push("v${d[at + 2]}")
+            parts.push("v${d[at + 3]}")
+        }
+        .F32x => {
+            parts.push("v${insn_unit(d, at, 1)}")
+            parts.push("v${insn_unit(d, at, 2)}")
+        }
+        .F35c | .F35mi | .F35ms | .F45cc => {
+            let packed = insn_unit(d, at, 2)
+            let registers = [packed & 0xf, (packed >> 4) & 0xf, (packed >> 8) & 0xf, packed >> 12, aa & 0xf]
+            for i in 0..std.num.min(aa >> 4, 5).to_u64() { parts.push("v${registers[i]}") }
+        }
+        .F3rc | .F3rmi | .F3rms | .F4rcc => {
+            let first = insn_unit(d, at, 2)
+            parts.push("{v$first .. v${first.to_i64() + aa.to_i64() - 1}}")
+        }
+        _ => {}
+    }
+    if d[at] != 0 && op_has_literal(d[at]) {
+        let value = literal_at(d, at)
+        let out = std.bytes.Bytes.new()
+        out.push_str("0x")
+        if value >= -2147483648 && value <= 0xffffffff {
+            out.push_hex(value.to_u64() & 0xffffffff, 8, .Lower)
+        } else {
+            out.push_hex(value.to_u64(), 16, .Lower)
+        }
+        parts.push(std.bytes.Bytes.into_str_lossy(move out))
+    }
+    if has_index(info) { if insn_reference(v, at, info) is .Some(text) { parts.push(text) } }
+    let name = info.smali()
+    take_utf16(if parts.len() == 0 { name } else { "$name ${std.text.join(parts, ", ")}" }, MAX_INSTRUCTION_TEXT)
+}
+
+priv fn insn_unit(d: [u8], at: u64, i: u64) -> u32 { std.bytes.load_u16_le(d, at + i * 2).to_u32() }

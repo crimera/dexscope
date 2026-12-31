@@ -1,0 +1,1097 @@
+namespace server
+
+/// Longest reference or string shown, in UTF-16 units.
+const MAX_REFERENCE_LENGTH: u64 = 4096
+/// Payload elements shown before `... (N more)`.
+const MAX_PAYLOAD_ELEMENTS: u64 = 32
+/// Enum case names used per switch when it is cut to that many elements.
+const MAX_ENUM_CASE_NAMES: u64 = 512
+
+const ACC_STATIC: u32 = 0x8
+
+const METHOD_FLAG_NAMES: [str; 14] = [
+    "PUBLIC", "PRIVATE", "PROTECTED", "STATIC", "FINAL", "SYNCHRONIZED", "BRIDGE", "VARARGS", "NATIVE", "ABSTRACT",
+    "STRICTFP", "SYNTHETIC", "CONSTRUCTOR", "DECLARED_SYNCHRONIZED",
+]
+const METHOD_FLAG_BITS: [u32; 14] = [0x1, 0x2, 0x4, 0x8, 0x10, 0x20, 0x40, 0x80, 0x100, 0x400, 0x800, 0x1000, 0x10000, 0x20000]
+
+/// dexlib2's names of the method flags that are set.
+pub fn method_access_flag_names(flags: u32) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..METHOD_FLAG_BITS.len() { if (flags & METHOD_FLAG_BITS[i]) != 0 { out.push(METHOD_FLAG_NAMES[i].clone()) } }
+    out
+}
+
+// Method lookup.
+
+/// The one class `descriptor` names. `apk` is the name for messages.
+pub fn resolve_class(a: Apk, descriptor: str, apk: str) -> ClassRef fails { Failure } {
+    let found = a.find(descriptor)
+    if found.len() == 0 {
+        fail failure(
+            "CLASS_NOT_FOUND", "Class '$descriptor' was not found in APK '$apk'.",
+            "Use the exact class value returned by search_anchors.",
+        )
+    }
+    if found.len() > 1 {
+        fail failure(
+            "CLASS_AMBIGUOUS", "Class '$descriptor' appears in multiple DEX entries in APK '$apk'.",
+            "Use an APK with one definition for the requested class.",
+        )
+    }
+    found[0]
+}
+
+/// The methods of a class, direct ones first.
+pub fn class_methods(v: view.Dex, index: u32) -> Vec<MethodSlot> fails { Failure } {
+    let class = v.class(index)
+    let members = v.members(class) catch {
+        dex.Bad { what, .. } => fail failure(
+            "INSPECTION_FAILED", "Could not resolve a method in '${v.type_text(class.ty)}': ${safe_message(what)}",
+            "Replace or re-obtain the APK, then retry inspection.",
+        )
+    }
+    let out: Vec<MethodSlot> = []
+    for m in members.direct_methods { out.push(MethodSlot { method: m.id, flags: m.flags, code: m.code }) }
+    for m in members.virtual_methods { out.push(MethodSlot { method: m.id, flags: m.flags, code: m.code }) }
+    out
+}
+
+/// The method that `wanted` names, a bare name or `name(params)return`.
+pub fn resolve_method(v: view.Dex, index: u32, class: str, wanted: str) -> MethodSlot fails { Failure } {
+    let full = wanted.contains("(")
+    let found: Vec<MethodSlot> = []
+    let candidates: Vec<str> = []
+    for m in class_methods(v, index)? {
+        let hit = if full { v.signature(m.method) == wanted } else { v.string(v.method(m.method).name) == wanted }
+        if !hit { continue }
+        found.push(m)
+        candidates.push("$class->${v.signature(m.method)}")
+    }
+    if found.len() == 1 { return found[0] }
+    if found.len() == 0 {
+        fail failure(
+            "METHOD_NOT_FOUND", "Method '$wanted' was not found in class '$class'.",
+            "Use the exact class and method values returned by search_anchors.",
+        )
+    }
+    if full {
+        fail failure(
+            "METHOD_AMBIGUOUS", "Multiple methods with signature '$wanted' were found in class '$class'.",
+            "Use a well-formed APK with unique method signatures.",
+        )
+    }
+    candidates.sort_by { (x: str, y: str) -> std.Ordering => cmp_utf16(x, y) }
+    let details = Obj.new()
+    details.texts("candidate_signatures", candidates)
+    fail failure(
+        "OVERLOADED_METHOD",
+        "Method '$wanted' in '$class' is overloaded with ${found.len()} candidates. Specify the exact signature:\n  ${std.text.join(candidates, "\n  ")}",
+        "Use one of the candidate signatures listed above.",
+    ).with_diagnostics(details.done())
+}
+
+// Descriptors.
+
+/// The end of the type descriptor at `start`, which must be inside `value[..limit]`.
+priv fn descriptor_end(value: str, start: u64, limit: u64, allow_void: bool) -> Option<u64> {
+    let at = start
+    while at < limit && value.byte(at) == '[' { at = at + 1 }
+    if at >= limit { return .None }
+    match value.byte(at) {
+        'V' => if allow_void && at == start { .Some(at + 1) } else { .None }
+        'Z' | 'B' | 'S' | 'C' | 'I' | 'J' | 'F' | 'D' => .Some(at + 1)
+        'L' => {
+            let end = std.text.find_byte_in(value, at + 1, limit, ';')
+            if end == limit || end == at + 1 || !is_plain_name(value[at + 1..end], "[]") { return .None }
+            .Some(end + 1)
+        }
+        _ => .None
+    }
+}
+
+/// Whether `text` has no white space and none of the ASCII characters in `without`.
+priv fn is_plain_name(text: str, without: str) -> bool {
+    let at: u64 = 0
+    while at < text.len() {
+        let d = std.text.decode_char(text, at)
+        if std.text.is_whitespace(d.c) { return false }
+        for i in 0..without.len() { if d.c == without.byte(i).to_u32() { return false } }
+        at = at + d.len
+    }
+    true
+}
+
+pub fn is_valid_type_descriptor(descriptor: str, allow_void: bool) -> bool {
+    (descriptor_end(descriptor, 0, descriptor.len(), allow_void) ?? 0) == descriptor.len() && descriptor != ""
+}
+
+pub fn is_valid_class_descriptor(descriptor: str) -> bool {
+    descriptor.starts_with("L") && is_valid_type_descriptor(descriptor, false)
+}
+
+/// Whether `signature` is a method name, or `name(params)return` with valid descriptors.
+pub fn is_valid_method_signature(signature: str) -> bool {
+    if signature.contains("(") { return is_full_method_signature(signature) }
+    signature != "" && is_plain_name(signature, ";[])")
+}
+
+/// Whether `signature` is `name(params)return` with valid descriptors.
+pub fn is_full_method_signature(signature: str) -> bool {
+    let len = signature.len()
+    let open = std.text.find_byte_in(signature, 0, len, '(')
+    if open == 0 || open == len { return false }
+    let close = std.text.find_byte_in(signature, open + 1, len, ')')
+    if close + 1 >= len || std.text.find_byte_in(signature, open + 1, len, '(') != len { return false }
+    if !is_plain_name(signature[0..open], ";[") { return false }
+    let at = open + 1
+    while at < close {
+        let .Some(end) = descriptor_end(signature, at, close, false) else { return false }
+        at = end
+    }
+    (descriptor_end(signature, close + 1, len, true) ?? 0) == len
+}
+
+/// Accepts `Lpkg/Cls;`, `Lpkg.Cls;`, `Lpkg/Cls`, `pkg.Cls`, and `pkg/Cls;`.
+pub fn normalize_class_descriptor(value: str) -> str { as_class_descriptor(kotlin_trimmed(value)) }
+
+/// Without the leading and trailing characters that are white space for Kotlin.
+pub fn kotlin_trimmed(s: str) -> str {
+    let from: u64 = 0
+    while from < s.len() {
+        let d = std.text.decode_char(s, from)
+        if !kotlin_is_whitespace(d.c) { break }
+        from = from + d.len
+    }
+    let to = s.len()
+    while to > from {
+        let at = std.text.char_start_before(s, to)
+        if !kotlin_is_whitespace(std.text.decode_char(s, at).c) { break }
+        to = at
+    }
+    s[from..to].clone()
+}
+
+/// The class descriptor and the method signature a request names. The class comes from
+/// `class_descriptor` or `class`, or is part of the method, as in `Lclass;->name(args)ret` and
+/// `pkg.Class.name(args)ret`.
+pub fn split_method_arguments(args: Args, default_method: Option<str>, method_keys: [str]) -> (str, str) fails { Failure } {
+    let syntax = "Provide class_descriptor or use Lclass;->method or Lclass;->method(args)return syntax."
+    let class = args.optional_string(["class_descriptor", "class"])?
+    let given = args.optional_string(method_keys)?
+    if given is .None { given = default_method.clone() }
+    let .Some(raw) = given else {
+        fail failure(
+            "INVALID_ARGUMENT", "method_signature or method must be provided.",
+            "Provide a method name or a full Lclass;->method(args)return descriptor.",
+        )
+    }
+    let arrow = raw.find("->") catch { NotFound {} => raw.len() }
+    if arrow == raw.len() {
+        if class is .Some(name) { return (normalize_class_descriptor(name), raw) }
+        let open = std.text.find_byte_in(raw, 0, raw.len(), '(')
+        let dot = if open == raw.len() { 0 } else { raw[0..open].rfind(".") catch { NotFound {} => 0 } }
+        if dot == 0 {
+            fail failure("INVALID_ARGUMENT", "class_descriptor is required when method is not fully qualified.", syntax)
+        }
+        return (normalize_class_descriptor(raw[0..dot]), raw[dot + 1..].clone())
+    }
+    let method = raw[arrow + 2..].clone()
+    if arrow == 0 {
+        let .Some(name) = class else {
+            fail failure("INVALID_ARGUMENT", "class_descriptor is required for a ->method signature.", syntax)
+        }
+        return (normalize_class_descriptor(name), method)
+    }
+    let embedded = normalize_class_descriptor(raw[0..arrow])
+    if class is .Some(name) {
+        if normalize_class_descriptor(name) != embedded {
+            fail failure(
+                "INVALID_ARGUMENT", "class_descriptor and method's defining class disagree.", "Use one consistent class descriptor.",
+            )
+        }
+    }
+    (embedded, method)
+}
+
+// Registers.
+
+/// A declared parameter. `alias` is the number in its `p` name.
+pub struct ParameterInfo { pub descriptor: str, pub register: u32, pub alias: u32, pub width: u32 }
+
+/// The registers of a method. `receiver` is the register of `p0` in an instance method.
+pub struct RegisterLayout {
+    pub register_count: u32,
+    pub parameter_register_count: u32,
+    pub receiver: Option<u32>,
+    pub parameters: Vec<ParameterInfo>,
+}
+
+/// `p0 (v3)`.
+pub fn RegisterLayout.compact_receiver(l: RegisterLayout) -> Option<str> {
+    if l.receiver is .Some(r) { .Some("p0 (v$r)") } else { .None }
+}
+
+/// `p1 (v4): I` for each parameter.
+pub fn RegisterLayout.compact_params(l: RegisterLayout) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in l.parameters {
+        let last = p.width - 1
+        let alias = if last == 0 { "p${p.alias}" } else { "p${p.alias}..p${p.alias + last}" }
+        let physical = if last == 0 { "v${p.register}" } else { "v${p.register}..v${p.register + last}" }
+        out.push("$alias ($physical): ${p.descriptor}")
+    }
+    out
+}
+
+pub fn register_layout(v: view.Dex, m: MethodSlot, class: str, signature: str, register_count: u32) -> RegisterLayout fails { Failure } {
+    let is_static = (m.flags & ACC_STATIC) != 0
+    let alias: u32 = if is_static { 0 } else { 1 }
+    let parameters: Vec<ParameterInfo> = []
+    for ty in v.params(v.method(m.method).proto) {
+        let descriptor = v.type_text(ty)
+        if !is_valid_type_descriptor(descriptor, false) {
+            fail ambiguous_registers(class, signature, "Invalid parameter descriptor '$descriptor'.")
+        }
+        let width = type_words(descriptor)
+        parameters.push(ParameterInfo { descriptor, register: 0, alias, width })
+        alias = alias + width
+    }
+    if alias > register_count {
+        fail ambiguous_registers(
+            class, signature, "Parameter registers ($alias) exceed the method register count ($register_count).",
+        )
+    }
+    let first = register_count - alias
+    for i in 0..parameters.len() { parameters[i].register = first + parameters[i].alias }
+    RegisterLayout {
+        register_count, parameter_register_count: alias, receiver: if is_static { .None } else { .Some(first) },
+        parameters: move parameters,
+    }
+}
+
+priv fn ambiguous_registers(class: str, signature: str, detail: str) -> Failure {
+    failure(
+        "REGISTER_LAYOUT_AMBIGUOUS", "Could not verify registers for '$class->$signature': $detail",
+        "Use a readable APK with a valid DEX register layout, then retry inspection.",
+    )
+}
+
+// Decoding.
+
+priv fn unreadable_method(class: str, signature: str, offset: u64, detail: str) -> Failure {
+    failure(
+        "INSPECTION_FAILED", "Could not inspect '$class->$signature' at code offset $offset: $detail",
+        "Replace or re-obtain the APK, then retry inspection.",
+    )
+}
+
+const TRUNCATED_CODE: str = "Could not walk the instruction stream: the code item is truncated or reads past the end of the DEX file."
+
+/// The instructions of a method, without checking that their registers exist.
+pub fn decode_lenient(v: view.Dex, class: str, m: MethodSlot) -> Vec<VInsn> fails { Failure } {
+    read_insns(v, m.code, 0xffffffff, class, v.signature(m.method))?
+}
+
+priv fn read_insns(v: view.Dex, off: u32, registers: u32, class: str, signature: str) -> Vec<VInsn> fails { Failure } {
+    let d = v.data.view_of()
+    let start = off.to_u64() + 16
+    if start > d.len() { fail unreadable_method(class, signature, 0, TRUNCATED_CODE) }
+    let end = start + std.bytes.load_u32_le(d, start - 4).to_u64() * 2
+    let out: Vec<VInsn> = []
+    let at = start
+    while at < end {
+        let offset = (at - start) / 2
+        let i = decode_one(d, at) catch { _ => fail unreadable_method(class, signature, offset, TRUNCATED_CODE) }
+        if insn_problem(d, i, registers) is .Some(why) { fail unreadable_method(class, signature, offset, why) }
+        out.push(i)
+        at = at + i.units.to_u64() * 2
+        if (at - start) / 2 > 0xffffffff {
+            fail unreadable_method(class, signature, offset, "Instruction offset or ordinal overflowed.")
+        }
+    }
+    out
+}
+
+/// What makes an instruction unusable, if anything.
+priv fn insn_problem(d: [u8], i: VInsn, registers: u32) -> Option<str> {
+    if i.unknown { return .Some("dexlib2 reported an unknown opcode.") }
+    if i.bad_index is .Some(at) {
+        return .Some("Could not walk the instruction stream: pool index ${std.bytes.load_u32_le(d, at)} exceeds the signed 32-bit range.")
+    }
+    if i.is_payload() {
+        let left = d.len() - i.position
+        if i.op == 0x300 {
+            let width = std.bytes.load_u16_le(d, i.position + 2)
+            if width != 1 && width != 2 && width != 4 && width != 8 {
+                return .Some(if left < 8 { TRUNCATED_CODE } else { "Array payload element width $width is invalid." })
+            }
+            let count = std.bytes.load_u32_le(d, i.position + 4)
+            if count > 0x7fffffff {
+                return .Some("Could not walk the instruction stream: array payload element count $count exceeds the signed 32-bit range.")
+            }
+            if left - 8 < count.to_u64() * width.to_u64() { return .Some(TRUNCATED_CODE) }
+        } else if left < i.units.to_u64() * 2 {
+            return .Some(TRUNCATED_CODE)
+        }
+        return .None
+    }
+    if i.shape == .Range {
+        let end = i.regs[0] + i.count
+        if end <= registers { return .None }
+        return .Some("Register range v${i.regs[0]}..v${end.to_i64() - 1} exceeds register count $registers.")
+    }
+    if i.shape == .Five && i.count > 5 { return .Some("Five-register instruction reported invalid register count ${i.count}.") }
+    for k in 0..i.register_count() {
+        if i.regs[k] >= registers {
+            return .Some("Instruction references v${i.regs[k]} outside register count $registers.")
+        }
+    }
+    .None
+}
+
+/// Whether the literal is a 64-bit one, which is written differently.
+pub fn VInsn.is_wide_literal(i: VInsn) -> bool { i.info.format == .F21lh || i.info.format == .F51l }
+
+/// The prototype index of `invoke-polymorphic`.
+pub fn VInsn.second_reference(i: VInsn, v: view.Dex) -> Option<u32> {
+    if i.info.format != .F45cc && i.info.format != .F4rcc { return .None }
+    .Some(std.bytes.load_u16_le(v.data, i.position + 6).to_u32())
+}
+
+/// The operand only optimized code has: its name in JSON, its prefix in text, and its value.
+pub fn VInsn.odex_operand(i: VInsn, v: view.Dex) -> Option<(str, str, u32)> {
+    let at = i.position
+    let value = std.bytes.load_u16_le(v.data, at + (if i.info.format == .F20bc { 0 } else { 2 })).to_u32()
+    match i.info.format {
+        .F20bc => .Some(("verification_error", "", (value >> 8) & 0x3f))
+        .F22cs => .Some(("field_offset", "field@", value))
+        .F35mi | .F3rmi => .Some(("inline_index", "inline@", value))
+        .F35ms | .F3rms => .Some(("vtable_index", "vtable@", value))
+        _ => .None
+    }
+}
+
+/// Elements of a payload. The size of an array payload is its element width.
+pub fn VInsn.element_count(i: VInsn, v: view.Dex) -> u64 {
+    if i.op == 0x300 { std.bytes.load_u32_le(v.data, i.position + 4).to_u64() } else { i.size.to_u64() }
+}
+
+/// An element of an array payload, sign-extended.
+pub fn VInsn.array_element(i: VInsn, v: view.Dex, k: u64) -> i64 {
+    let width = i.size.to_u64()
+    let at = i.position + 8 + k * width
+    let bits: u64 = 0
+    for b in 0..width { bits = bits | (v.data[at + b].to_u64() << (b * 8)) }
+    if width < 8 && (bits >> (width * 8 - 1)) == 1 { bits = bits | (std.u64.MAX << (width * 8)) }
+    bits.to_i64()
+}
+
+/// The key and the relative target of a switch payload's element.
+pub fn VInsn.switch_element(i: VInsn, v: view.Dex, k: u64) -> (i32, i32) {
+    let d = v.data.view_of()
+    let at = i.position + 4
+    if i.op == 0x100 {
+        let key = (std.bytes.load_u32_le(d, at).to_u64() + k) & 0xffffffff
+        return (key.to_u32().to_i32(), std.bytes.load_u32_le(d, at + 4 + k * 4).to_i32())
+    }
+    (std.bytes.load_u32_le(d, at + k * 4).to_i32(), std.bytes.load_u32_le(d, at + (i.size.to_u64() + k) * 4).to_i32())
+}
+
+// A method ready to render.
+
+pub struct CaseName { pub key: i32, pub name: str }
+
+priv struct SwitchNames { payload: u32, names: Vec<CaseName> }
+
+/// A decoded method. `view.Dex` arguments of its methods are the file it was read from.
+pub struct Disassembly {
+    pub class: str,
+    pub signature: str,
+    pub layout: RegisterLayout,
+    pub insns: Vec<VInsn>,
+    /// Where each instruction starts, in code units.
+    pub offsets: Vec<u32>,
+    /// The label at each instruction, or nothing.
+    priv labels: Vec<str>,
+    /// For each switch payload, the offset of its switch.
+    priv switch_of: Vec<Option<u32>>,
+    priv full_payload: bool,
+    priv enum_names: Vec<SwitchNames>,
+}
+
+/// Decodes a method that has bytecode. `full_payload` shows all elements of switch payloads.
+pub fn Disassembly.new(v: view.Dex, class: str, m: MethodSlot, full_payload: bool) -> Disassembly fails { Failure } {
+    let signature = v.signature(m.method)
+    let off = m.code.to_u64()
+    if off + 2 > v.data.len() { fail unreadable_method(class, signature, 0, TRUNCATED_CODE) }
+    let registers = std.bytes.load_u16_le(v.data, off).to_u32()
+    let layout = register_layout(v, m, class, signature, registers)?
+    let insns = read_insns(v, m.code, registers, class, signature)?
+    let offsets: Vec<u32> = Vec.with_capacity<u32>(insns.len())
+    let labels: Vec<str> = Vec.with_capacity<str>(insns.len())
+    let switch_of: Vec<Option<u32>> = Vec.with_capacity<Option<u32>>(insns.len())
+    let offset: u32 = 0
+    for i in insns {
+        offsets.push(offset)
+        labels.push("")
+        switch_of.push(.None)
+        offset = offset + i.units.to_u32()
+    }
+    let out = Disassembly {
+        class: class.clone(), signature, layout: move layout, insns: move insns, offsets: move offsets, labels: move labels,
+        switch_of: move switch_of, full_payload, enum_names: [],
+    }
+    add_labels(mut out, v)?
+    out
+}
+
+pub fn Disassembly.len(d: Disassembly) -> u64 { d.insns.len() }
+
+/// The instruction that starts at a code offset.
+pub fn Disassembly.index_at(d: Disassembly, offset: i64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = d.offsets.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if d.offsets[mid].to_i64() < offset { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < d.offsets.len() && d.offsets[lo].to_i64() == offset { .Some(lo) } else { .None }
+}
+
+pub fn Disassembly.failure_at(d: Disassembly, offset: u32, detail: str) -> Failure {
+    unreadable_method(d.class, d.signature, offset.to_u64(), detail)
+}
+
+pub fn Disassembly.has_switch(d: Disassembly) -> bool {
+    for s in d.switch_of { if s.is_some() { return true } }
+    false
+}
+
+/// The offsets of each switch payload and of its switch.
+pub fn Disassembly.switch_sources(d: Disassembly) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    for i in 0..d.insns.len() { if d.switch_of[i] is .Some(from) { out.push((d.offsets[i], from)) } }
+    out
+}
+
+/// Names the cases of a switch payload in the text.
+pub fn Disassembly.set_enum_names(mut d: Disassembly, payload: u32, move names: Vec<CaseName>) {
+    if names.len() > 0 { d.enum_names.push(SwitchNames { payload, names: move names }) }
+}
+
+/// A branch target as a code offset. `what` names it in messages.
+priv fn Disassembly.target_of(d: Disassembly, base: u32, relative: i32, what: str) -> i64 fails { Failure } {
+    let target = base.to_i64() + relative.to_i64()
+    if target > 0x7fffffff || target < -0x80000000 { fail d.failure_at(base, "$what overflowed.") }
+    target
+}
+
+priv const LABEL_PREFIXES: [str; 8] =
+    ["cond", "goto", "pswitch_data", "sswitch_data", "array_data", "branch", "pswitch", "sswitch"]
+
+priv fn label_kind(op: u16) -> u64 {
+    if op_is_if(op) { return 0 }
+    if op_is_goto(op) { return 1 }
+    match op {
+        0x2b => 2
+        0x2c => 3
+        0x26 => 4
+        _ => 5
+    }
+}
+
+/// Numbers the labels in the order that branches, and then switch cases, first reach them.
+priv fn add_labels(mut d: Disassembly, v: view.Dex) -> () fails { Failure } {
+    let counters: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    let edges: Vec<(u64, u64)> = []
+    for i in 0..d.insns.len() {
+        let insn = d.insns[i]
+        let .Some(branch) = insn.branch else { continue }
+        let offset = d.offsets[i]
+        let target = d.target_of(offset, branch, "Branch target")?
+        let .Some(to) = d.index_at(target) else {
+            fail d.failure_at(offset, "Branch target $target is not an instruction boundary.")
+        }
+        let found = d.insns[to].op
+        if insn.op == 0x26 && found != 0x300 {
+            fail d.failure_at(offset, "fill-array-data target $target is not an array payload.")
+        }
+        if insn.op == 0x2b && found != 0x100 {
+            fail d.failure_at(offset, "Packed-switch target $target is not a packed-switch payload.")
+        }
+        if insn.op == 0x2c && found != 0x200 {
+            fail d.failure_at(offset, "Sparse-switch target $target is not a sparse-switch payload.")
+        }
+        if op_is_switch(insn.op) {
+            if d.switch_of[to] is .Some(previous) {
+                fail d.failure_at(
+                    offset, "Switch payload $target is referenced by multiple switch instructions ($previous and $offset).",
+                )
+            }
+            d.switch_of[to] = .Some(offset)
+        }
+        edges.push((to, label_kind(insn.op)))
+    }
+    for i in 0..d.insns.len() {
+        let insn = d.insns[i]
+        if insn.op != 0x100 && insn.op != 0x200 { continue }
+        let offset = d.offsets[i]
+        let packed = insn.op == 0x100
+        let kind = switch_kind(insn)
+        let .Some(from) = d.switch_of[i] else {
+            fail d.failure_at(
+                offset, "$kind payload is not referenced by a uniquely resolved ${std.text.lower(kind)} instruction.",
+            )
+        }
+        for k in 0..insn.size.to_u64() {
+            let target = d.target_of(from, insn.switch_element(v, k).1, "$kind target")?
+            let .Some(to) = d.index_at(target) else {
+                fail d.failure_at(offset, "$kind target $target is not an instruction boundary.")
+            }
+            edges.push((to, if packed { 6 } else { 7 }))
+        }
+    }
+    for e in edges {
+        if d.labels[e.0] != "" { continue }
+        d.labels[e.0] = ":${LABEL_PREFIXES[e.1]}_${counters[e.1]}"
+        counters[e.1] = counters[e.1] + 1
+    }
+}
+
+priv fn switch_kind(payload: VInsn) -> str { if payload.op == 0x100 { "Packed-switch" } else { "Sparse-switch" } }
+
+// Text.
+
+/// The instruction as `[offset] (index) opcode operands`, after its label on a line of its own.
+/// `focused` marks it with an arrow.
+pub fn Disassembly.text(d: Disassembly, v: view.Dex, i: u64, focused: bool) -> str fails { Failure } {
+    let out = ""
+    d.text_into(v, i, focused, mut out)?
+    out
+}
+
+/// Replaces `out` with the text, so that a scan can reuse one buffer.
+pub fn Disassembly.text_into(d: Disassembly, v: view.Dex, i: u64, focused: bool, mut out: str) -> () fails { Failure } {
+    std.text.clear(mut out)
+    if d.labels[i] != "" {
+        out.push(d.labels[i])
+        out.push("\n")
+    }
+    out.push("[")
+    std.text.push_hex_u64(mut out, d.offsets[i].to_u64(), 4)
+    out.push(if i < 10 { "] (0" } else { "] (" })
+    std.text.push_u64(mut out, i)
+    out.push(if focused { ") --> " } else { ") " })
+    out.push(d.insns[i].info.smali())
+    if d.insns[i].info.format == .F10x { return }
+    out.push(" ")
+    d.push_operands(v, i, mut out)?
+}
+
+/// Whether the pattern matches the opcode or the operands. `scratch` is reused between calls.
+pub fn Disassembly.matches(d: Disassembly, v: view.Dex, i: u64, pattern: CompatRegex, mut scratch: str) -> bool fails { Failure } {
+    std.text.clear(mut scratch)
+    d.push_operands(v, i, mut scratch)?
+    pattern.is_match(d.insns[i].info.smali()) || pattern.is_match(scratch)
+}
+
+priv fn Disassembly.push_register(d: Disassembly, mut out: str, register: u32) {
+    let first = d.layout.register_count - d.layout.parameter_register_count
+    out.push(if register >= first { "p" } else { "v" })
+    std.text.push_u64(mut out, (if register >= first { register - first } else { register }).to_u64())
+}
+
+priv fn Disassembly.push_operands(d: Disassembly, v: view.Dex, i: u64, mut out: str) -> () fails { Failure } {
+    let insn = d.insns[i]
+    let offset = d.offsets[i]
+    let start = out.len()
+    if insn.shape == .Range {
+        out.push("{")
+        if insn.count > 0 { d.push_register(mut out, insn.regs[0]) }
+        if insn.count > 1 {
+            out.push(" .. ")
+            d.push_register(mut out, insn.regs[0] + insn.count - 1)
+        }
+        out.push("}")
+    } else {
+        for k in 0..insn.register_count() {
+            if k > 0 { out.push(", ") }
+            d.push_register(mut out, insn.regs[k])
+        }
+        // An empty list still counts as an operand, and is never the last one.
+        if insn.shape == .Five && insn.count == 0 { out.push(", ") }
+    }
+    if insn.literal is .Some(value) {
+        separate_operand(mut out, start)
+        out.push(if insn.is_wide_literal() { wide_literal_text(value) } else { narrow_literal_text(value) })
+    }
+    if insn.reference != .None {
+        separate_operand(mut out, start)
+        d.push_reference(v, insn.reference, insn.index, offset, mut out)?
+        if insn.second_reference(v) is .Some(proto) {
+            out.push(", ")
+            d.push_reference(v, .MethodProto, proto, offset, mut out)?
+        }
+    }
+    if insn.branch is .Some(branch) {
+        separate_operand(mut out, start)
+        let target = d.target_of(offset, branch, "Branch target")?
+        let .Some(to) = d.index_at(target) else {
+            fail d.failure_at(offset, "Branch target $target is not an instruction boundary.")
+        }
+        out.push(d.labels[to])
+    }
+    if insn.odex_operand(v) is .Some(extra) {
+        separate_operand(mut out, start)
+        out.push(extra.1)
+        out.push("0x")
+        std.text.push_hex_u64(mut out, extra.2.to_u64(), 1)
+    }
+    if insn.is_payload() {
+        separate_operand(mut out, start)
+        if insn.op == 0x300 { push_array_text(mut out, v, insn) } else { d.push_switch_text(v, i, mut out)? }
+    }
+}
+
+/// Between two operands. An empty register list is separated where it is written.
+priv fn separate_operand(mut out: str, start: u64) { if out.len() > start && !out.ends_with(", ") { out.push(", ") } }
+
+/// Decimal up to 8, then hexadecimal. Resource ids have all their digits.
+pub fn narrow_literal_text(value: i64) -> str {
+    if value >= -8 && value <= 8 { return "$value" }
+    let out = if value < 0 { "-0x" } else { "0x" }
+    let magnitude = (if value < 0 { -value } else { value }).to_u64()
+    std.text.push_hex_u64(mut out, magnitude, if value >= 0x7f000000 { 8 } else { 1 })
+    out
+}
+
+pub fn wide_literal_text(value: i64) -> str {
+    if value >= -8 && value <= 8 { return "$value" }
+    let out = if value < 0 { "-0x" } else { "0x" }
+    std.text.push_hex_u64(mut out, magnitude_of(value), 16)
+    out.push("L")
+    out
+}
+
+priv fn magnitude_of(value: i64) -> u64 { if value < 0 { (-(value + 1)).to_u64() + 1 } else { value.to_u64() } }
+
+priv fn payload_element_text(value: i64, width: u32) -> str {
+    let out = if value < 0 { "-0x" } else { "0x" }
+    std.text.push_hex_u64(mut out, magnitude_of(value), width.to_u64() * 2)
+    out
+}
+
+priv fn push_array_text(mut out: str, v: view.Dex, insn: VInsn) {
+    let count = insn.element_count(v)
+    let shown = std.num.min(count, MAX_PAYLOAD_ELEMENTS)
+    out.push("array-payload (width: ${insn.size}, count: $count) [")
+    for k in 0..shown {
+        if k > 0 { out.push(", ") }
+        out.push(payload_element_text(insn.array_element(v, k), insn.size))
+    }
+    if count > shown { out.push(", ... (${count - shown} more)") }
+    out.push("]")
+}
+
+priv fn Disassembly.push_switch_text(d: Disassembly, v: view.Dex, i: u64, mut out: str) -> () fails { Failure } {
+    let insn = d.insns[i]
+    let kind = switch_kind(insn)
+    let .Some(from) = d.switch_of[i] else {
+        fail d.failure_at(d.offsets[i], "$kind payload has no uniquely resolved ${std.text.lower(kind)} branch.")
+    }
+    let names: Vec<CaseName> = []
+    for s in d.enum_names { if s.payload == d.offsets[i] { names = s.names.clone() } }
+    let selected = d.selected_elements(v, insn, names)
+    out.push(std.text.lower(kind))
+    out.push("-payload { ")
+    for n in 0..selected.len() {
+        if n > 0 { out.push(", ") }
+        let (key, relative) = insn.switch_element(v, selected[n])
+        if insn.op == 0x100 {
+            std.text.push_i64(mut out, key.to_i64())
+        } else {
+            out.push("0x")
+            std.text.push_hex_u64(mut out, key.to_i64().to_u64() & 0xffffffff, 1)
+        }
+        for c in names {
+            if c.key == key {
+                out.push(" (${c.name})")
+                break
+            }
+        }
+        out.push(" -> ")
+        out.push(d.label_of(from, relative, "$kind target")?)
+    }
+    let total = insn.size.to_u64()
+    if !d.full_payload && total > selected.len() { out.push(", ... (${total - selected.len()} more)") }
+    out.push(" }")
+}
+
+priv fn Disassembly.label_of(d: Disassembly, base: u32, relative: i32, what: str) -> str fails { Failure } {
+    let target = d.target_of(base, relative, what)?
+    let .Some(to) = d.index_at(target) else { fail d.failure_at(base, "$what $target has no assigned label.") }
+    d.labels[to].clone()
+}
+
+/// The elements shown: all of them, or the first ones and those with an enum name.
+priv fn Disassembly.selected_elements(d: Disassembly, v: view.Dex, insn: VInsn, names: [CaseName]) -> Vec<u64> {
+    let total = insn.size.to_u64()
+    let first = if d.full_payload { total } else { std.num.min(total, MAX_PAYLOAD_ELEMENTS) }
+    let out: Vec<u64> = []
+    if names.len() == 0 || first == total {
+        for k in 0..first { out.push(k) }
+        return out
+    }
+    let keys = Set.new<i32>()
+    for k in 0..first { let _ = keys.insert(insn.switch_element(v, k).0) }
+    for n in 0..std.num.min(names.len(), MAX_ENUM_CASE_NAMES) { let _ = keys.insert(names[n].key) }
+    for k in 0..total { if keys.contains(insn.switch_element(v, k).0) { out.push(k) } }
+    out
+}
+
+// References.
+
+/// Adds the text of a pool entry, cut to `MAX_REFERENCE_LENGTH`.
+priv fn Disassembly.push_reference(
+    d: Disassembly, v: view.Dex, kind: ReferenceKind, index: u32, offset: u32, mut out: str,
+) -> () fails { Failure } {
+    if kind == .String {
+        if index >= v.string_count { fail d.bad_reference(offset) }
+        out.push("\"")
+        push_java_escaped(mut out, v.string_bytes(index), MAX_REFERENCE_LENGTH)
+        out.push("\"")
+        return
+    }
+    let start = out.len()
+    d.push_descriptor(v, kind, index, offset, mut out)?
+    if out.len() - start <= MAX_REFERENCE_LENGTH { return }
+    let whole = out[start..].clone()
+    let kept = take_utf16(whole, MAX_REFERENCE_LENGTH)
+    if kept.len() == whole.len() { return }
+    out = out[0..start + kept.len()].clone()
+    out.push("...")
+}
+
+priv fn Disassembly.bad_reference(d: Disassembly, offset: u32) -> Failure {
+    d.failure_at(offset, "Reference validation failed: Invalid reference")
+}
+
+/// Adds the full descriptor of anything but a string.
+priv fn Disassembly.push_descriptor(
+    d: Disassembly, v: view.Dex, kind: ReferenceKind, index: u32, offset: u32, mut out: str,
+) -> () fails { Failure } {
+    let count = match kind {
+        .Type => v.type_count
+        .Field => v.field_count
+        .Method => v.method_count
+        .MethodProto => v.proto_count
+        .CallSite => v.call_site_count
+        .MethodHandle => v.handle_count
+        _ => fail d.failure_at(offset, "Unsupported dexlib2 reference type none.")
+    }
+    if index >= count { fail d.bad_reference(offset) }
+    match kind {
+        .Type => push_type_text(mut out, v, index)
+        .Field => push_field_text(mut out, v, index)
+        .Method => push_method_text(mut out, v, index)
+        .MethodProto => push_proto_text(mut out, v, index)
+        _ => {
+            let text = try { if kind == .CallSite { call_site_text(v, index)? } else { method_handle_text(v, index)? } } catch {
+                BadReference { what } => fail d.failure_at(offset, "Could not format reference: ${safe_message(what)}")
+            }
+            out.push(text)
+        }
+    }
+}
+
+/// Adds MUTF-8 text from the file.
+priv fn push_mutf8(mut out: str, bytes: [u8]) {
+    std.text.push_utf8(mut out, bytes) catch { std.Malformed { .. } => out.push(view.text(bytes)) }
+}
+
+priv fn push_type_text(mut out: str, v: view.Dex, index: u32) { push_mutf8(mut out, v.type_bytes(index)) }
+
+priv fn push_proto_text(mut out: str, v: view.Dex, index: u32) {
+    out.push("(")
+    for p in v.params(index) { push_type_text(mut out, v, p) }
+    out.push(")")
+    push_type_text(mut out, v, v.proto(index).ret)
+}
+
+priv fn push_field_text(mut out: str, v: view.Dex, index: u32) {
+    let f = v.field(index)
+    push_type_text(mut out, v, f.class)
+    out.push("->")
+    push_mutf8(mut out, v.string_bytes(f.name))
+    out.push(":")
+    push_type_text(mut out, v, f.ty)
+}
+
+priv fn push_method_text(mut out: str, v: view.Dex, index: u32) {
+    let m = v.method(index)
+    push_type_text(mut out, v, m.class)
+    out.push("->")
+    push_mutf8(mut out, v.string_bytes(m.name))
+    push_proto_text(mut out, v, m.proto)
+}
+
+/// Adds MUTF-8 text with everything but printable ASCII escaped, up to `max` UTF-16 units.
+pub fn push_java_escaped(mut out: str, text: [u8], max: u64) {
+    let at: u64 = 0
+    let from: u64 = 0
+    let units: u64 = 0
+    while at < text.len() {
+        let b = text[at]
+        if b >= 0x20 && b <= 0x7e && b != '"' && b != '\\' && units < max {
+            at = at + 1
+            units = units + 1
+            continue
+        }
+        push_mutf8(mut out, text[from..at])
+        if units == max {
+            out.push("...")
+            return
+        }
+        let unit = dex.utf16_unit(text, mut at)
+        from = at
+        units = units + 1
+        match unit {
+            0x08 => out.push("\\b")
+            0x09 => out.push("\\t")
+            0x0a => out.push("\\n")
+            0x0c => out.push("\\f")
+            0x0d => out.push("\\r")
+            0x22 => out.push("\\\"")
+            0x5c => out.push("\\\\")
+            _ => {
+                out.push("\\u")
+                std.text.push_hex_u64(mut out, unit.to_u64(), 4)
+            }
+        }
+    }
+    push_mutf8(mut out, text[from..at])
+}
+
+/// A method handle or call site that cannot be written.
+pub struct BadReference { pub what: str }
+
+const HANDLE_KINDS: [str; 9] = [
+    "static-put", "static-get", "instance-put", "instance-get", "invoke-static", "invoke-instance", "invoke-constructor",
+    "invoke-direct", "invoke-interface",
+]
+
+/// `invoke-static@Lowner;->name(params)ret`.
+pub fn method_handle_text(v: view.Dex, index: u32) -> str fails { BadReference } {
+    let h = v.handle(index)
+    if h.kind > 8 { fail BadReference { what: "invalid method handle type ${h.kind}" } }
+    let member = if h.kind < 4 { v.field_text(h.member) } else { v.method_text(h.member) }
+    "${HANDLE_KINDS[h.kind.to_u64()]}@$member"
+}
+
+/// `call_site_0("name",(params)ret,extra)@Lbootstrap;->method(params)ret`.
+pub fn call_site_text(v: view.Dex, index: u32) -> str fails { BadReference } {
+    let site = v.call_site(index) catch { dex.Bad { what, .. } => fail BadReference { what } }
+    if site.len() < 3 { fail BadReference { what: "malformed call site" } }
+    let .MethodHandle { index: linker } = site[0] else { fail BadReference { what: "malformed call site" } }
+    let .String { index: name } = site[1] else { fail BadReference { what: "malformed call site" } }
+    let .MethodType { proto } = site[2] else { fail BadReference { what: "malformed call site" } }
+    let out = "call_site_$index(\""
+    push_java_escaped(mut out, v.string_bytes(name), std.u64.MAX)
+    out.push("\",")
+    push_proto_text(mut out, v, proto)
+    for i in 3..site.len() {
+        out.push(",")
+        push_value_text(mut out, v, site[i])?
+    }
+    out.push(")@")
+    let h = v.handle(linker)
+    if h.kind != 4 { fail BadReference { what: "The linker method handle for a call site must be of type invoke-static" } }
+    push_method_text(mut out, v, h.member)
+    out
+}
+
+/// Adds a value as dexlib2 writes it in a call site.
+priv fn push_value_text(mut out: str, v: view.Dex, value: view.Value) -> () fails { BadReference } {
+    match value {
+        .Null => out.push("null")
+        .Boolean { value } => out.push(if value { "true" } else { "false" })
+        .Byte { value } | .Short { value } | .Int { value } | .Long { value } => std.text.push_i64(mut out, value)
+        .Char { value } => std.text.push_u64(mut out, value.to_u64())
+        .Float { value } => out.push(float_to_string(value))
+        .Double { value } => out.push(double_to_string(value))
+        .String { index } => {
+            out.push("\"")
+            push_java_escaped(mut out, v.string_bytes(index), std.u64.MAX)
+            out.push("\"")
+        }
+        .Type { index } => push_type_text(mut out, v, index)
+        .Field { index } => push_field_text(mut out, v, index)
+        .Enum { field } => push_field_text(mut out, v, field)
+        .Method { index } => push_method_text(mut out, v, index)
+        .MethodType { proto } => push_proto_text(mut out, v, proto)
+        .MethodHandle { index } => out.push(method_handle_text(v, index)?)
+        .Array { items } => {
+            out.push("Array[")
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                push_value_text(mut out, v, items[i])?
+            }
+            out.push("]")
+        }
+        .Annotation { annotation } => {
+            out.push("Annotation[")
+            push_type_text(mut out, v, annotation.ty)
+            for i in 0..annotation.elements.len() {
+                out.push(",")
+                push_mutf8(mut out, v.string_bytes(annotation.elements[i].name))
+                out.push("=")
+                push_value_text(mut out, v, annotation.elements[i].value)?
+            }
+            out.push("]")
+        }
+    }
+}
+
+/// How many UTF-16 units `text` has.
+pub fn utf16_len(text: str) -> u64 {
+    let n: u64 = 0
+    let b: [u8] = text
+    // Every character starts with one byte that is not a continuation, and four-byte ones are two units.
+    for x in b { if x < 0x80 || x >= 0xf0 { n = n + (if x >= 0xf0 { 2 } else { 1 }) } else if x >= 0xc0 { n = n + 1 } }
+    n
+}
+
+/// The start of `text`, up to `max` UTF-16 units. Does not cut a surrogate pair in half.
+pub fn take_utf16(text: str, max: u64) -> str {
+    if text.len() <= max { return text.clone() }
+    let at: u64 = 0
+    let used: u64 = 0
+    while at < text.len() {
+        let len = std.text.decode_char(text, at).len
+        let width: u64 = if len == 4 { 2 } else { 1 }
+        if used + width > max { break }
+        used = used + width
+        at = at + len
+    }
+    text[0..at].clone()
+}
+
+// JSON.
+
+/// One instruction with its operands, for the JSON format.
+pub fn Disassembly.detail(d: Disassembly, v: view.Dex, i: u64) -> str fails { Failure } {
+    let insn = d.insns[i]
+    let offset = d.offsets[i]
+    let operands = Obj.new()
+    if insn.shape == .Range {
+        operands.json("register_range", "{\"start\":${insn.regs[0]},\"count\":${insn.count}}")
+    } else if insn.shape != .None {
+        let list = "["
+        for k in 0..insn.register_count() {
+            if k > 0 { list.push(",") }
+            std.text.push_u64(mut list, insn.regs[k].to_u64())
+        }
+        list.push("]")
+        operands.json("registers", list)
+    }
+    if insn.literal is .Some(value) { operands.int(if insn.is_wide_literal() { "wide_literal" } else { "narrow_literal" }, value) }
+    if insn.reference != .None {
+        operands.json("reference", d.reference_detail(v, insn.reference, insn.index, offset)?)
+        if insn.second_reference(v) is .Some(proto) {
+            operands.json("reference2", d.reference_detail(v, .MethodProto, proto, offset)?)
+        }
+    }
+    if insn.branch is .Some(branch) {
+        operands.int("branch_offset", branch.to_i64())
+        operands.int("branch_target", d.target_of(offset, branch, "Branch target")?)
+    }
+    if insn.odex_operand(v) is .Some(extra) { operands.int(extra.0, extra.2.to_i64()) }
+    if insn.is_payload() { operands.json("payload", d.payload_detail(v, i)?) }
+    let o = Obj.new()
+    o.int("index", i.to_i64())
+    o.int("code_offset", offset.to_i64())
+    o.text("opcode", normalize_opcode_name(insn.info.smali()))
+    o.int("code_units", insn.units.to_i64())
+    o.json("operands", operands.done())
+    o.done()
+}
+
+priv fn Disassembly.reference_detail(
+    d: Disassembly, v: view.Dex, kind: ReferenceKind, index: u32, offset: u32,
+) -> str fails { Failure } {
+    let value = ""
+    let name = match kind {
+        .String => {
+            if index >= v.string_count { fail d.bad_reference(offset) }
+            push_mutf8(mut value, v.string_bytes(index))
+            "string"
+        }
+        .Type => "type"
+        .Field => "field"
+        .Method => "method"
+        .MethodProto => "method_proto"
+        .MethodHandle => "method_handle"
+        .CallSite => "call_site"
+        .None => ""
+    }
+    if kind != .String { d.push_descriptor(v, kind, index, offset, mut value)? }
+    let o = Obj.new()
+    o.text("kind", name)
+    o.text("value", take_utf16(value, MAX_REFERENCE_LENGTH))
+    let length = utf16_len(value)
+    if length > MAX_REFERENCE_LENGTH {
+        o.bool("truncated", true)
+        o.int("length", length.to_i64())
+    }
+    o.done()
+}
+
+priv fn Disassembly.payload_detail(d: Disassembly, v: view.Dex, i: u64) -> str fails { Failure } {
+    let insn = d.insns[i]
+    let count = insn.element_count(v)
+    let o = Obj.new()
+    if insn.op == 0x300 {
+        let elements: Vec<str> = []
+        for k in 0..std.num.min(count, MAX_PAYLOAD_ELEMENTS) { elements.push("${insn.array_element(v, k)}") }
+        o.text("kind", "array")
+        o.int("element_width", insn.size.to_i64())
+        o.int("element_count", count.to_i64())
+        o.json("elements", array(elements))
+        if count > MAX_PAYLOAD_ELEMENTS { o.bool("truncated", true) }
+        return o.done()
+    }
+    let .Some(from) = d.switch_of[i] else { fail internal_error("no switch instruction") }
+    // Every element with the same key gets the label of the last one.
+    let labels: Vec<str> = []
+    let keys: Vec<i32> = []
+    let position = Map.new<i32, u64>()
+    for k in 0..count {
+        let (key, relative) = insn.switch_element(v, k)
+        let label = d.label_of(from, relative, "Switch target")?
+        if position.lookup(key) is .Some(at) {
+            labels[at] = label
+        } else {
+            position.insert(key, labels.len())
+            labels.push(label)
+            keys.push(key)
+        }
+    }
+    let elements: Vec<str> = []
+    for k in 0..count {
+        let (key, relative) = insn.switch_element(v, k)
+        let e = Obj.new()
+        e.int("key", key.to_i64())
+        e.int("offset", relative.to_i64())
+        e.int("code_offset", from.to_i64() + relative.to_i64())
+        e.text("label", labels[position.lookup(key) ?? 0])
+        elements.push(e.done())
+    }
+    let by_key = Obj.new()
+    for k in 0..keys.len() { by_key.text("${keys[k]}", labels[k]) }
+    o.text("kind", if insn.op == 0x100 { "packed_switch" } else { "sparse_switch" })
+    o.int("element_count", count.to_i64())
+    o.json("elements", array(elements))
+    o.json("key_to_label", by_key.done())
+    o.done()
+}

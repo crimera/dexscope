@@ -1,0 +1,126 @@
+namespace server
+
+priv struct Expectation { pattern: str, regex: CompatRegex }
+
+/// `verify_hook`: whether a patched method has the instructions that patterns describe.
+pub fn verify_hook(ctx: Ctx, args: Args) -> Answer needs { std.sys.Fs } fails { Failure } {
+    let (class, method) = split_method_arguments(args, .None, ["method_signature", "method"])?
+    let apk = args.required_string(["apk"])?
+    let patterns = args.string_list("expect")?
+    let at_index = args.optional_int("at_index")?
+
+    if patterns.len() == 0 { fail bad_hook("At least one --expect pattern is required.") }
+    if (at_index ?? 0) < 0 { fail bad_hook("at_index must be non-negative.") }
+    let expected: Vec<Expectation> = []
+    for pattern in patterns {
+        let regex = CompatRegex.new(pattern, false) catch {
+            BadPattern { message } => fail bad_hook(
+                "--expect '$pattern' is not a valid regular expression: ${java_syntax_message(pattern) ?? message}",
+            )
+        }
+        expected.push(Expectation { pattern: pattern.clone(), regex: move regex })
+    }
+    check_method_name(class, method)?
+    ctx.repo.with_apk(apk) { a => try hook_answer(a, apk, class, method, expected, at_index) }?
+}
+
+priv fn bad_hook(message: str) -> Failure { failure("INVALID_ARGUMENT", message, "Correct the verify-hook arguments and retry.") }
+
+priv fn hook_answer(
+    a: Apk, apk: str, class: str, method: str, expected: [Expectation], at_index: Option<i32>,
+) -> Answer fails { Failure } {
+    let (c, slot) = locate_method(a, apk, class, method)?
+    let v = a.dex(c)
+    let d = Disassembly.new(v, class, slot, true)?
+    let items: Vec<Vec<str>> = []
+    let lines: Vec<str> = []
+    for _ in expected {
+        items.push([])
+        lines.push("")
+    }
+    for i in 0..d.len() {
+        if at_index is .Some(wanted) { if wanted.to_u64() != i { continue } }
+        let shown = d.text(v, i, false)?
+        for k in 0..expected.len() {
+            if !expected[k].regex.is_match(shown) { continue }
+            let hit = Obj.new()
+            hit.int("index", i.to_i64())
+            hit.text("instruction", shown)
+            items[k].push(hit.done())
+            lines[k].push("\n    [$i] $shown")
+        }
+    }
+
+    let passed = true
+    let results: Vec<str> = []
+    let found = ""
+    for k in 0..expected.len() {
+        let count = items[k].len()
+        if count == 0 { passed = false }
+        found.push("\n  expect /${expected[k].pattern}/: ${if count == 0 { "NO MATCH" } else { "$count match(es)" }}")
+        found.push(lines[k])
+        let e = Obj.new()
+        e.text("pattern", expected[k].pattern)
+        e.bool("matched", count > 0)
+        e.json("matches", array(items[k]))
+        results.push(e.done())
+    }
+    let name = "$class->${d.signature}"
+    let status = if passed { "PASS" } else { "FAIL" }
+    let o = Obj.new()
+    o.text("class", class)
+    o.text("method", name)
+    o.text("status", status)
+    o.bool("passed", passed)
+    if at_index is .Some(i) { o.int("at_index", i.to_i64()) } else { o.null("at_index") }
+    o.json("expectations", array(results))
+    answer(o.done(), "$status $name$found")
+}
+
+/// Java's message for the most common mistakes in a pattern: a group or character class that is not
+/// closed, a `)` too many, and a repeat of nothing. Positions count characters.
+priv fn java_syntax_message(pattern: str) -> Option<str> {
+    let chars: Vec<u32> = []
+    for c in pattern.chars() {
+        let scalar: u32 = c
+        chars.push(scalar)
+    }
+    let count = chars.len()
+    let depth: u64 = 0
+    let in_class = false
+    let at: u64 = 0
+    while at < count {
+        let c = chars[at]
+        if c == '\\' {
+            at = at + 2
+            continue
+        }
+        if in_class {
+            in_class = c != ']'
+        } else if c == '[' {
+            in_class = true
+        } else if c == '(' {
+            depth = depth + 1
+        } else if c == ')' {
+            if depth == 0 { return .Some(java_message(pattern, count, "Unmatched closing ')'", at.to_i64() - 1)) }
+            depth = depth - 1
+        } else if c == '*' || c == '+' || c == '?' {
+            let before: u32 = if at == 0 { '|' } else { chars[at - 1] }
+            if before == '|' || (before == '(' && c != '?') {
+                return .Some(java_message(pattern, count, "Dangling meta character '${std.text.from_scalar(c)}'", at.to_i64()))
+            }
+        }
+        at = at + 1
+    }
+    if in_class { return .Some(java_message(pattern, count, "Unclosed character class", count.to_i64() - 1)) }
+    if depth > 0 { return .Some(java_message(pattern, count, "Unclosed group", count.to_i64())) }
+    .None
+}
+
+priv fn java_message(pattern: str, count: u64, what: str, index: i64) -> str {
+    let out = what.clone()
+    if index >= 0 { out.push(" near index $index") }
+    out.push("\n$pattern")
+    if index >= 0 && index < count.to_i64() { out.push("\n${std.text.repeat(" ", index.to_u64())}^") }
+    out
+}

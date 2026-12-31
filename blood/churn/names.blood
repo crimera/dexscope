@@ -1,0 +1,672 @@
+namespace churn
+
+/// Input symbol to output symbol, sorted by input text.
+pub struct Rename { pub from: u32, pub to: u32 }
+
+/// Renamed field or static method names of one class, sorted by input name.
+pub struct MemberRenames { pub class: u32, pub names: Vec<Rename> }
+
+pub struct Members { pub fields: Vec<MemberRenames>, pub methods: Vec<MemberRenames> }
+pub struct Repackage { pub classes: Vec<Rename>, pub illegal: u64 }
+
+/// `imitated` maps each decoy to the class it copies, in creation order.
+pub struct Decoys { pub units: Vec<Unit>, pub imitated: Vec<Rename> }
+
+priv const STUB_LOCALS: u32 = 2
+priv const MAX_DECOY_MEMBERS: u64 = 40000
+
+priv fn is_public(flags: u32) -> bool { (flags & 1) != 0 }
+
+/// True for the names R8 assigns: `a`, `b0`, `xyz`.
+pub fn is_short(name: [u8]) -> bool {
+    if name.len() == 0 || name.len() > 3 { return false }
+    for i in 0..name.len() {
+        let c = name[i]
+        let lower = c >= 'a' && c <= 'z'
+        let digit = c >= '0' && c <= '9'
+        let upper = c >= 'A' && c <= 'Z'
+        if name.len() == 3 {
+            if i == 0 {
+                if !lower { return false }
+            } else if !(lower || digit) {
+                return false
+            }
+        } else if !(lower || upper || digit) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_minified(desc: [u8]) -> bool {
+    if desc.len() == 0 { return false }
+    let start: u64 = 0
+    if std.bytes.rfind_byte(desc, '/') is .Some(at) { start = at + 1 }
+    let end = desc.len() - 1
+    if start > end { return false }
+    is_short(desc[start..end])
+}
+
+priv fn sort_syms(mut v: Vec<u32>, s: Symbols) {
+    v.sort_by { (a: u32, b: u32) -> std.Ordering => dex.cmp_mutf8(s.bytes(a), s.bytes(b)) }
+}
+
+priv fn sort_renames(mut v: Vec<Rename>, s: Symbols) {
+    v.sort_by { (a: Rename, b: Rename) -> std.Ordering => dex.cmp_mutf8(s.bytes(a.from), s.bytes(b.from)) }
+}
+
+priv fn sorted_renames(m: Map<u32, u32>, s: Symbols) -> Vec<Rename> {
+    let out: Vec<Rename> = []
+    for from in m.keys_view() {
+        if m.get_view(from) is .Some(to) { out.push(Rename { from, to }) }
+    }
+    sort_renames(mut out, s)
+    out
+}
+
+/// 0 is `a`, 25 is `z`, 26 is `aa`.
+priv fn letters(number: u64) -> Vec<u8> {
+    let rev: Vec<u8> = []
+    let n = number
+    while true {
+        rev.push((0x61 + (n % 26)).to_u8())
+        if n < 26 { break }
+        n = n / 26 - 1
+    }
+    let out: Vec<u8> = []
+    for i in 0..rev.len() { out.push(rev[rev.len() - 1 - i]) }
+    out
+}
+
+priv fn minified_types(a: App, scope: Scope) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for ty in a.index.homes.keys_view() {
+        if is_minified(a.symbols.bytes(ty)) && scope.has_type(a.symbols, ty) { out.push(ty) }
+    }
+    sort_syms(mut out, a.symbols)
+    out
+}
+
+priv fn rotate(names: [u32], mut r: Random, mut into: Map<u32, u32>) {
+    if names.len() < 2 { return }
+    let distance = 1 + r.below(names.len() - 1)
+    for i in 0..names.len() {
+        into.insert(names[i], names[(i + distance) % names.len()])
+    }
+}
+
+priv fn rename_list(names: [u32], mut r: Random) -> Option<Vec<Rename>> {
+    if names.len() < 2 { return .None }
+    let distance = 1 + r.below(names.len() - 1)
+    let out: Vec<Rename> = []
+    for i in 0..names.len() {
+        out.push(Rename { from: names[i], to: names[(i + distance) % names.len()] })
+    }
+    .Some(move out)
+}
+
+pub fn shuffle_classes(mut a: App, scope: Scope, seed: i64) -> Vec<Rename> {
+    let minified = minified_types(a, scope)
+    let r = Random.new(seed)
+    let pkg_index = Map.new<Vec<u8>, u64>()
+    let pkg_keys: Vec<Vec<u8>> = []
+    let groups: Vec<Vec<u32>> = []
+    for ty in minified {
+        let pkg = package_of(a.symbols.bytes(ty)).to_vec()
+        if pkg_index.get_view(pkg) is .Some(at) {
+            groups[at].push(ty)
+        } else {
+            let at = groups.len()
+            pkg_keys.push(pkg.clone())
+            let g: Vec<u32> = [ty]
+            groups.push(move g)
+            pkg_index.insert(pkg, at)
+        }
+    }
+    let order: Vec<u64> = []
+    for i in 0..pkg_keys.len() { order.push(i) }
+    order.sort_by { (x: u64, y: u64) -> std.Ordering => dex.cmp_mutf8(pkg_keys[x], pkg_keys[y]) }
+    let result = Map.new<u32, u32>()
+    for oi in order {
+        let names = groups[oi].view_of()
+        if names.len() >= 2 {
+            rotate(names, mut r, mut result)
+        }
+    }
+    if scope.touched is .Some(_) {
+        let alone_index = Map.new<Vec<u8>, u64>()
+        let alone_keys: Vec<Vec<u8>> = []
+        let alone_types: Vec<u32> = []
+        for oi in order {
+            if groups[oi].len() == 1 {
+                let pkg = pkg_keys[oi].clone()
+                let at = alone_keys.len()
+                alone_keys.push(pkg.clone())
+                alone_types.push(groups[oi][0])
+                alone_index.insert(pkg, at)
+            }
+        }
+        let minified_set = Set.new<u32>()
+        for ty in minified { minified_set.insert(ty) }
+        let neighbors: Vec<u32> = []
+        for ty in a.index.homes.keys_view() {
+            if !is_minified(a.symbols.bytes(ty)) { continue }
+            if minified_set.contains(ty) { continue }
+            let pkg = package_of(a.symbols.bytes(ty)).to_vec()
+            if alone_index.contains(pkg) { neighbors.push(ty) }
+        }
+        sort_syms(mut neighbors, a.symbols)
+        let neighbor_index = Map.new<Vec<u8>, u64>()
+        let neighbor_lists: Vec<Vec<u32>> = []
+        for ty in neighbors {
+            let pkg = package_of(a.symbols.bytes(ty)).to_vec()
+            if neighbor_index.get_view(pkg) is .Some(at) {
+                neighbor_lists[at].push(ty)
+            } else {
+                let at = neighbor_lists.len()
+                let g: Vec<u32> = [ty]
+                neighbor_lists.push(move g)
+                neighbor_index.insert(pkg, at)
+            }
+        }
+        for ai in 0..alone_keys.len() {
+            let home = alone_keys[ai].view_of()
+            let ty = alone_types[ai]
+            let has = false
+            let ni: u64 = 0
+            if neighbor_index.get_view(alone_keys[ai]) is .Some(at) {
+                has = neighbor_lists[at].len() > 0
+                ni = at
+            }
+            if has {
+                let others = neighbor_lists[ni].view_of()
+                let other = others[r.below(others.len())]
+                rotate([ty, other], mut r, mut result)
+            } else {
+                let n: u64 = 0
+                while true {
+                    let buf: Vec<u8> = []
+                    buf.push_bytes(home)
+                    buf.push_bytes(letters(n).view_of())
+                    buf.push(';')
+                    let sym = a.symbols.of(buf.view_of())
+                    if a.home(sym).is_none() {
+                        result.insert(ty, sym)
+                        break
+                    }
+                    n = n + 1
+                }
+            }
+        }
+    }
+    sorted_renames(result, a.symbols)
+}
+
+pub fn shuffle_members(a: App, scope: Scope, seed: i64) -> Members {
+    let extended = Set.new<u32>()
+    for h in a.index.homes.values_view() {
+        if a.super_of(h) is .Some(sup) { extended.insert(sup) }
+    }
+    let classes: Vec<u32> = []
+    for ty in a.index.homes.keys_view() {
+        if scope.has_type(a.symbols, ty) && !extended.contains(ty) { classes.push(ty) }
+    }
+    sort_syms(mut classes, a.symbols)
+    let r = Random.new(seed)
+    let fields_out: Vec<MemberRenames> = []
+    let methods_out: Vec<MemberRenames> = []
+    for ty in classes {
+        let home = a.home(ty).unwrap_or(Home { unit: 0, class: 0 })
+        let c = a.class(home)
+        let super_in_index = if a.super_of(home) is .Some(sup) { a.home(sup).is_some() } else { false }
+        if !super_in_index {
+            let names_set = Set.new<u32>()
+            for at in 0..field_count(c) {
+                let f = a.units[home.unit].fields[field_at(c, at).id.to_u64()]
+                if is_short(a.symbols.bytes(f.name)) { names_set.insert(f.name) }
+            }
+            let names: Vec<u32> = []
+            for n in names_set.items_view() { names.push(n) }
+            sort_syms(mut names, a.symbols)
+            if rename_list(names.view_of(), mut r) is .Some(list) {
+                fields_out.push(MemberRenames { class: ty, names: move list })
+            }
+        }
+        let movable = Set.new<u32>()
+        let fixed = Set.new<u32>()
+        for at in 0..method_count(c) {
+            let method = method_at(c, at)
+            let m = a.units[home.unit].methods[method.id.to_u64()]
+            let ok = is_static(method.flags) && method.code.is_some() && is_short(a.symbols.bytes(m.name))
+            if ok { movable.insert(m.name) } else { fixed.insert(m.name) }
+        }
+        let names: Vec<u32> = []
+        for n in movable.items_view() {
+            if !fixed.contains(n) { names.push(n) }
+        }
+        sort_syms(mut names, a.symbols)
+        if rename_list(names.view_of(), mut r) is .Some(list) {
+            methods_out.push(MemberRenames { class: ty, names: move list })
+        }
+    }
+    Members { fields: move fields_out, methods: move methods_out }
+}
+
+priv fn add_neighbor(mut bound: Map<u32, Vec<u32>>, first: u32, second: u32) {
+    let at = bound.ensure(first, Vec.new<u32>())
+    let vals = bound.values_view_mut()
+    vals[at].push(second)
+}
+
+priv fn bind(mut bound: Map<u32, Vec<u32>>, first: u32, second: u32) {
+    add_neighbor(mut bound, first, second)
+    add_neighbor(mut bound, second, first)
+}
+
+priv fn same_pkg(a: App, x: u32, pkg: [u8]) -> bool {
+    std.bytes.eq(package_of(a.symbols.bytes(x)), pkg)
+}
+
+priv fn check_type_ref(mut bound: Map<u32, Vec<u32>>, a: App, user: u32, pkg: [u8], desc: [u8]) {
+    let element = element_type(desc)
+    let elem_id = a.symbols.find(element)
+    if elem_id is .Some(used) {
+        let used_home = a.home(used)
+        if used_home is .Some(h) {
+            let used_ty = a.units[h.unit].types[a.class(h).ty.to_u64()]
+            if used_ty != user && !is_public(a.class(h).flags) && same_pkg(a, used_ty, pkg) {
+                bind(mut bound, user, used_ty)
+            }
+        }
+    }
+}
+
+priv fn check_member(mut bound: Map<u32, Vec<u32>>, a: App, user: u32, pkg: [u8], owner: u32, flags: u32) {
+    if owner != user && !is_public(flags) && same_pkg(a, owner, pkg) {
+        bind(mut bound, user, owner)
+    }
+}
+
+priv fn legal_moves(a: App, wanted: Vec<u32>) -> Vec<u32> {
+    let bound = Map.new<u32, Vec<u32>>()
+    for home in a.index.homes.values_view() {
+        let c = a.class(home)
+        let user = a.units[home.unit].types[c.ty.to_u64()]
+        let pkg = package_of(a.symbols.bytes(user)).to_vec()
+        if a.super_of(home) is .Some(sup) {
+            check_type_ref(mut bound, a, user, pkg.view_of(), a.symbols.bytes(sup))
+        }
+        for iface in c.interfaces {
+            let desc = a.units[home.unit].types[iface.to_u64()]
+            check_type_ref(mut bound, a, user, pkg.view_of(), a.symbols.bytes(desc))
+        }
+        for at in 0..method_count(c) {
+            let method = method_at(c, at)
+            if method.code is .Some(code) {
+                let insns = code.insns.view_of()
+                let starts = try { dex.starts(insns)? } catch { _ => Vec.new<u64>() }
+                for st in starts {
+                    let op = (insns[st] & 0xff).to_u8()
+                    let kind = dex.ref_of(op)
+                    let idx = dex.index_of(insns, st)
+                    if kind == .Type || kind == .Field || kind == .Method || kind == .MethodAndProto {
+                        if idx is .Some(i) {
+                            if kind == .Type {
+                                let desc = a.units[home.unit].types[i.to_u64()]
+                                check_type_ref(mut bound, a, user, pkg.view_of(), a.symbols.bytes(desc))
+                            } else if kind == .Field {
+                                let fk = a.units[home.unit].fields[i.to_u64()]
+                                check_type_ref(mut bound, a, user, pkg.view_of(), a.symbols.bytes(fk.class))
+                                if a.resolve_field(fk) is .Found(m) {
+                                    let owner = a.units[m.home.unit].types[a.class(m.home).ty.to_u64()]
+                                    let flags = field_at(a.class(m.home), m.at).flags
+                                    check_member(mut bound, a, user, pkg.view_of(), owner, flags)
+                                }
+                            } else {
+                                let mk = a.units[home.unit].methods[i.to_u64()]
+                                check_type_ref(mut bound, a, user, pkg.view_of(), a.symbols.bytes(mk.class))
+                                if a.resolve_method(mk) is .Found(m) {
+                                    let owner = a.units[m.home.unit].types[a.class(m.home).ty.to_u64()]
+                                    let flags = method_at(a.class(m.home), m.at).flags
+                                    check_member(mut bound, a, user, pkg.view_of(), owner, flags)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let wanted_set = Set.new<u32>()
+    for w in wanted { wanted_set.insert(w) }
+    let legal = Set.new<u32>()
+    for w in wanted { legal.insert(w) }
+    let pinned = Set.new<u32>()
+    let queue: Vec<u32> = []
+    for key in bound.keys_view() {
+        if !wanted_set.contains(key) {
+            if pinned.insert(key) { queue.push(key) }
+        }
+    }
+    let head: u64 = 0
+    while head < queue.len() {
+        let key = queue[head]
+        head = head + 1
+        if bound.get_view(key) is .Some(xs) {
+            for v in xs.view_of() {
+                if legal.remove(v) {
+                    if pinned.insert(v) { queue.push(v) }
+                }
+            }
+        }
+    }
+    let out: Vec<u32> = []
+    for w in wanted { if legal.contains(w) { out.push(w) } }
+    out
+}
+
+priv fn build_desc(prefix: [u8], middle: [u8]) -> Vec<u8> {
+    let buf: Vec<u8> = []
+    buf.push_bytes(prefix)
+    buf.push_bytes(middle)
+    buf.push(';')
+    buf
+}
+
+pub fn repackage(mut a: App, scope: Scope, seed: i64, target: [u8]) -> Repackage {
+    let minified = minified_types(a, scope)
+    let movable = legal_moves(a, minified.clone())
+    let movable_len = movable.len()
+    let r = Random.new(seed)
+    r.shuffle(mut movable)
+    let used = Set.new<u32>()
+    for ty in a.index.homes.keys_view() { used.insert(ty) }
+    let next: u64 = 0
+    let result = Map.new<u32, u32>()
+    for ty in movable {
+        while true {
+            let cand = build_desc(target, letters(next).view_of())
+            next = next + 1
+            let to = a.symbols.of(cand.view_of())
+            if used.insert(to) {
+                result.insert(ty, to)
+                break
+            }
+        }
+    }
+    let out = sorted_renames(result, a.symbols)
+    Repackage { classes: move out, illegal: minified.len() - movable_len }
+}
+
+priv fn field_key_cmp(s: Symbols, a: FieldKey, b: FieldKey) -> std.Ordering {
+    let c = s.cmp(a.class, b.class)
+    if c != .Equal { return c }
+    let n = s.cmp(a.name, b.name)
+    if n != .Equal { return n }
+    s.cmp(a.ty, b.ty)
+}
+
+priv fn method_key_cmp(s: Symbols, a: MethodKey, b: MethodKey) -> std.Ordering {
+    let c = s.cmp(a.class, b.class)
+    if c != .Equal { return c }
+    let n = s.cmp(a.name, b.name)
+    if n != .Equal { return n }
+    let ar = s.protos[a.proto.to_u64()].ret
+    let br = s.protos[b.proto.to_u64()].ret
+    let ret = s.cmp(ar, br)
+    if ret != .Equal { return ret }
+    let ap = s.protos[a.proto.to_u64()].params
+    let bp = s.protos[b.proto.to_u64()].params
+    let m = std.num.min(ap.len(), bp.len())
+    for i in 0..m {
+        let x = s.cmp(ap[i], bp[i])
+        if x != .Equal { return x }
+    }
+    ap.len().cmp(bp.len())
+}
+
+priv fn eligible(a: App, ty: u32) -> bool {
+    let home = a.home(ty).unwrap_or(Home { unit: 0, class: 0 })
+    let c = a.class(home)
+    if (c.flags & 0x600) != 0 { return false }
+    if a.super_of(home) is .None { return false }
+    if !std.bytes.eq(a.symbols.bytes(a.super_of(home).unwrap_or(0)), b"Ljava/lang/Object;") { return false }
+    c.interfaces.len() > 0
+}
+
+priv fn group_key(a: App, ty: u32) -> Vec<u8> {
+    let home = a.home(ty).unwrap_or(Home { unit: 0, class: 0 })
+    let c = a.class(home)
+    let buf: Vec<u8> = []
+    buf.push_bytes(package_of(a.symbols.bytes(ty)))
+    for i in c.interfaces {
+        let desc = a.units[home.unit].types[i.to_u64()]
+        buf.push_bytes(a.symbols.bytes(desc))
+    }
+    buf
+}
+
+priv fn model_counts(a: App, home: Home) -> u64 {
+    let c = a.class(home)
+    let n: u64 = 0
+    for at in 0..field_count(c) {
+        if !is_static(field_at(c, at).flags) { n = n + 1 }
+    }
+    for at in 0..method_count(c) {
+        if !is_static(method_at(c, at).flags) { n = n + 1 }
+    }
+    n
+}
+
+priv fn stub_code(a: App, model_key: MethodKey, model_flags: u32, object_ctor: MethodKey, mut unit_mut: Unit) -> dex.Code {
+    let ret = a.symbols.protos[model_key.proto.to_u64()].ret
+    let params = a.symbols.protos[model_key.proto.to_u64()].params.clone()
+    let incoming: u32 = if is_static(model_flags) { 0 } else { 1 }
+    for p in params { incoming = incoming + width(a.symbols.bytes(p)) }
+    let insns: Vec<u16> = []
+    let ctor = std.bytes.eq(a.symbols.bytes(model_key.name), b"<init>")
+    if ctor {
+        let idx = unit_mut.method(a.symbols, object_ctor)
+        insns.push(0x0176)
+        insns.push(idx.to_u16())
+        insns.push(STUB_LOCALS.to_u16())
+    }
+    let ret_bytes = a.symbols.bytes(ret)
+    if std.bytes.eq(ret_bytes, b"V") {
+        insns.push(0x000e)
+    } else if width(ret_bytes) == 2 {
+        insns.push(0x0016)
+        insns.push(0x0000)
+        insns.push(0x0010)
+    } else {
+        insns.push(0x0012)
+        let reference = ret_bytes[0] == 'L' || ret_bytes[0] == '['
+        insns.push(if reference { 0x0011 } else { 0x000f })
+    }
+    dex.Code {
+        registers: (STUB_LOCALS + incoming).to_u16(),
+        ins: incoming.to_u16(),
+        outs: if ctor { 1 } else { 0 },
+        insns: move insns,
+        tries: [], handlers: [], debug: [],
+    }
+}
+
+priv fn build_decoy(mut u: Unit, a: App, decoy: u32, model_home: Home, object_ctor: MethodKey) {
+    let mc = a.class(model_home)
+    let decoy_ty_idx = u.ty(a.symbols, decoy)
+    let object_idx = u.ty(a.symbols, object_ctor.class)
+    let interfaces: Vec<u32> = []
+    for i in mc.interfaces {
+        let desc = a.units[model_home.unit].types[i.to_u64()]
+        interfaces.push(u.ty(a.symbols, desc))
+    }
+    let fields: Vec<(FieldKey, dex.Field)> = []
+    for at in 0..field_count(mc) {
+        let mf = field_at(mc, at)
+        if is_static(mf.flags) { continue }
+        let fk = a.units[model_home.unit].fields[mf.id.to_u64()]
+        let nk = FieldKey { class: decoy, name: fk.name, ty: fk.ty }
+        let idx = u.field(a.symbols, nk)
+        fields.push((nk, dex.Field { id: idx, flags: mf.flags & 0xffffffef, value: [], annotations: [] }))
+    }
+    fields.sort_by { (x: (FieldKey, dex.Field), y: (FieldKey, dex.Field)) -> std.Ordering =>
+        field_key_cmp(a.symbols, x.0, y.0)
+    }
+    let instance_fields: Vec<dex.Field> = []
+    for p in move fields { let (_, f) = p; instance_fields.push(move f) }
+    let direct: Vec<(MethodKey, dex.Method)> = []
+    let virtuals: Vec<(MethodKey, dex.Method)> = []
+    for at in 0..method_count(mc) {
+        let mm = method_at(mc, at)
+        if is_static(mm.flags) { continue }
+        let mk = a.units[model_home.unit].methods[mm.id.to_u64()]
+        let nk = MethodKey { class: decoy, name: mk.name, proto: mk.proto }
+        let idx = u.method(a.symbols, nk)
+        let code = stub_code(a, mk, mm.flags, object_ctor, mut u)
+        let dm = dex.Method {
+            id: idx, flags: mm.flags & 0xfffffedf, code: .Some(code), annotations: [], param_annotations: [],
+        }
+        if at < mc.direct_methods.len() { direct.push((nk, move dm)) } else { virtuals.push((nk, move dm)) }
+    }
+    direct.sort_by { (x: (MethodKey, dex.Method), y: (MethodKey, dex.Method)) -> std.Ordering =>
+        method_key_cmp(a.symbols, x.0, y.0)
+    }
+    virtuals.sort_by { (x: (MethodKey, dex.Method), y: (MethodKey, dex.Method)) -> std.Ordering =>
+        method_key_cmp(a.symbols, x.0, y.0)
+    }
+    let direct_methods: Vec<dex.Method> = []
+    for p in move direct { let (_, m) = p; direct_methods.push(move m) }
+    let virtual_methods: Vec<dex.Method> = []
+    for p in move virtuals { let (_, m) = p; virtual_methods.push(move m) }
+    u.dex.classes.push(dex.Class {
+        ty: decoy_ty_idx, flags: mc.flags, super: object_idx, interfaces: move interfaces, source: dex.NO_INDEX, annotations: [],
+        static_fields: [], instance_fields: move instance_fields, direct_methods: move direct_methods, virtual_methods: move virtual_methods,
+    })
+}
+
+priv fn new_unit(a: App, number: u64) -> Unit {
+    let name = if number == 1 { "classes.dex" } else { "classes$number.dex" }
+    let version = if a.units.len() > 0 { a.units[0].dex.version } else { 35 }
+    Unit.empty(name, version)
+}
+
+pub fn decoys(mut a: App, scope: Scope, seed: i64) -> Decoys {
+    let r = Random.new(seed)
+    let minified = minified_types(a, scope)
+    let obj_ty = a.symbols.of(b"Ljava/lang/Object;")
+    let init_name = a.symbols.of(b"<init>")
+    let void_ty = a.symbols.of(b"V")
+    let no_params: Vec<u32> = []
+    let init_proto = a.symbols.proto(void_ty, no_params.view_of())
+    let object_ctor = MethodKey { class: obj_ty, name: init_name, proto: init_proto }
+    let used = Set.new<u32>()
+    for ty in a.index.homes.keys_view() { used.insert(ty) }
+    let group_index = Map.new<Vec<u8>, u64>()
+    let group_keys: Vec<Vec<u8>> = []
+    let group_lists: Vec<Vec<u32>> = []
+    for ty in minified {
+        if !eligible(a, ty) { continue }
+        let key = group_key(a, ty)
+        if group_index.get_view(key) is .Some(at) {
+            group_lists[at].push(ty)
+        } else {
+            let at = group_lists.len()
+            group_keys.push(key.clone())
+            let g: Vec<u32> = [ty]
+            group_lists.push(move g)
+            group_index.insert(key, at)
+        }
+    }
+    let order: Vec<u64> = []
+    for i in 0..group_keys.len() { order.push(i) }
+    order.sort_by { (x: u64, y: u64) -> std.Ordering => dex.cmp_mutf8(group_keys[x], group_keys[y]) }
+    let counters = Map.new<Vec<u8>, u64>()
+    let units: Vec<Unit> = []
+    let imitated: Vec<Rename> = []
+    let base_units = a.units.len()
+    let current_members: u64 = 0
+    for oi in order {
+        let siblings = group_lists[oi].view_of()
+        let model_ty = siblings[r.below(siblings.len())]
+        let model_home = a.home(model_ty).unwrap_or(Home { unit: 0, class: 0 })
+        let home_pkg = package_of(a.symbols.bytes(model_ty)).to_vec()
+        let decoy: u32 = 0
+        while true {
+            let old = if counters.get_view(home_pkg) is .Some(v) { v } else { 0 }
+            counters.insert(home_pkg.clone(), old + 1)
+            let mid: Vec<u8> = []
+            mid.push_bytes(b"zz")
+            mid.push_bytes(letters(old).view_of())
+            let cand = build_desc(home_pkg.view_of(), mid.view_of())
+            let sym = a.symbols.of(cand.view_of())
+            if used.insert(sym) {
+                decoy = sym
+                break
+            }
+        }
+        let size = model_counts(a, model_home) + 1
+        if units.len() == 0 || current_members + size > MAX_DECOY_MEMBERS {
+            units.push(new_unit(a, base_units + units.len() + 1))
+            current_members = 0
+        }
+        let ui = units.len() - 1
+        build_decoy(mut units[ui], a, decoy, model_home, object_ctor)
+        current_members = current_members + size
+        imitated.push(Rename { from: decoy, to: model_ty })
+    }
+    Decoys { units: move units, imitated: move imitated }
+}
+
+/// Applies the renames in `map` to every reference and marks the files that change.
+pub fn apply_renames(mut a: App, map: ChurnMap) {
+    for ui in 0..a.units.len() {
+        let decoy_file = a.units[ui].raw.len() == 0
+        let types_len = a.units[ui].dex.types.len()
+        let renames_apply = decoy_file
+        for ti in 0..types_len {
+            let sidx = a.units[ui].dex.types[ti]
+            let desc = a.units[ui].dex.strings[sidx.to_u64()].clone()
+            let dims: u64 = 0
+            while dims < desc.len() && desc[dims] == '[' { dims = dims + 1 }
+            let element = desc[dims..desc.len()]
+            let elem_sym = a.symbols.find(element)
+            if elem_sym is .Some(es) {
+                if map.classes.contains(es) || map.fields.contains(es) || map.methods.contains(es) { renames_apply = true }
+                if map.classes.get_view(es) is .Some(to) {
+                    let target = a.symbols.bytes(to).to_vec()
+                    let buf: Vec<u8> = []
+                    for i in 0..dims { buf.push(desc[i]) }
+                    buf.push_bytes(target.view_of())
+                    let nsidx = a.units[ui].string(buf.view_of())
+                    a.units[ui].dex.types[ti] = nsidx
+                }
+            }
+        }
+        let fcount = a.units[ui].dex.fields.len()
+        for fi in 0..fcount {
+            let key = a.units[ui].fields[fi]
+            let renamed: Option<u32> = if map.fields.get_view(key.class) is .Some(inner) {
+                if inner.get_view(key.name) is .Some(v) { .Some(v) } else { .None }
+            } else { .None }
+            if renamed is .Some(name_sym) {
+                let bytes = a.symbols.bytes(name_sym).to_vec()
+                let nsidx = a.units[ui].string(bytes.view_of())
+                a.units[ui].dex.fields[fi].name = nsidx
+            }
+        }
+        let mcount = a.units[ui].dex.methods.len()
+        for mi in 0..mcount {
+            let key = a.units[ui].methods[mi]
+            let renamed: Option<u32> = if map.methods.get_view(key.class) is .Some(inner) {
+                if inner.get_view(key.name) is .Some(v) { .Some(v) } else { .None }
+            } else { .None }
+            if renamed is .Some(name_sym) {
+                let bytes = a.symbols.bytes(name_sym).to_vec()
+                let nsidx = a.units[ui].string(bytes.view_of())
+                a.units[ui].dex.methods[mi].name = nsidx
+            }
+        }
+        if renames_apply { a.units[ui].changed = true }
+    }
+}

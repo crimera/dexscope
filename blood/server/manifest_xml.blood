@@ -1,0 +1,290 @@
+namespace server
+
+// The text of a decoded manifest: a single-quoted declaration, two-space indentation, one attribute
+// on the tag's line and the rest aligned below it, `\r\n` line breaks, and no line break at the end.
+//
+// The namespaces of the file are not kept. An attribute's prefix follows from the resource id of its
+// name: `android` for a framework id, the last part of the package name for an app id, and none
+// without an id. A namespace is declared, on the root, only when an attribute uses it.
+
+priv const APP_NS: str = "http://schemas.android.com/apk/res-auto"
+
+/// The APK's resource names, or why its table cannot be read.
+priv struct NameTable { table: Option<ResTable>, problem: Option<ResBad> }
+
+/// The line of `lines` that starts with the ids `key`, by binary search. The lines are in order of
+/// their first eight characters. The first one wins.
+priv fn line_at(lines: str, key: u32) -> Option<u64> {
+    let b: [u8] = lines
+    let lo: u64 = 0
+    let hi = b.len()
+    // Both ends are always at the start of a line.
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        while mid > lo && b[mid - 1] != '\n' { mid = mid - 1 }
+        if name_hex(b, mid, 8) < key { lo = std.bytes.find_byte(b, mid, b.len(), '\n') + 1 } else { hi = mid }
+        lo = std.num.min(lo, b.len())
+    }
+    if lo < b.len() && name_hex(b, lo, 8) == key { .Some(lo) } else { .None }
+}
+
+priv fn name_hex(b: [u8], at: u64, digits: u64) -> u32 {
+    let out: u32 = 0
+    for i in at..at + digits {
+        let c = b[i]
+        out = (out << 4) | (if c <= '9' { c - '0' } else { c - 'a' + 10 }).to_u32()
+    }
+    out
+}
+
+/// `type/name` of a public framework resource.
+priv fn android_name(id: u32) -> Option<str> {
+    let .Some(at) = line_at(ANDROID_NAMES, id) else { return .None }
+    let b: [u8] = ANDROID_NAMES
+    .Some(ANDROID_NAMES[at + 8..std.bytes.find_byte(b, at, b.len(), '\n')].clone())
+}
+
+priv struct AttrSymbol { name: str, value: u32, flag: bool }
+
+/// The enum or flag names of a framework attribute, in name order.
+priv fn attribute_symbols(id: u32) -> Vec<AttrSymbol> {
+    let out: Vec<AttrSymbol> = []
+    let .Some(from) = line_at(ANDROID_SYMBOLS, id) else { return out }
+    let b: [u8] = ANDROID_SYMBOLS
+    let at = from
+    while at < b.len() && name_hex(b, at, 8) == id {
+        let end = std.bytes.find_byte(b, at, b.len(), '\n')
+        out.push(AttrSymbol { name: ANDROID_SYMBOLS[at + 17..end].clone(), value: name_hex(b, at + 9, 8), flag: b[at + 8] == 'F' })
+        at = end + 1
+    }
+    out
+}
+
+/// The name an enum attribute gives `value`, or the flag names that make it up exactly, widest first.
+priv fn symbol_text(symbols: [AttrSymbol], value: u32) -> Option<str> {
+    for i in 0..symbols.len() { if symbols[i].value == value { return .Some(symbols[i].name.clone()) } }
+    if symbols.len() == 0 || !symbols[0].flag { return .None }
+    let covered: u32 = 0
+    let out = ""
+    // A stable order: by number of bits, then by name, which is the order they are in.
+    for less in 0..32u32 {
+        for i in 0..symbols.len() {
+            let bits = symbols[i].value
+            if bits == 0 || (value & bits) != bits || bits.popcount() != 32 - less || (covered & bits) == bits { continue }
+            covered = covered | bits
+            if out != "" { out.push("|") }
+            out.push(symbols[i].name)
+        }
+    }
+    if covered == value && out != "" { .Some(out) } else { .None }
+}
+
+/// `@type/name` or `?type/name`, with `android:` for the framework's, else the id.
+priv fn reference_text(sigil: str, id: u32, names: NameTable) -> str {
+    if id >> 24 == 1 { return if android_name(id) is .Some(name) { "${sigil}android:$name" } else { "$sigil${hex_id(id)}" } }
+    if app_name(id, names) is .Some(n) { "$sigil${n.kind}/${n.name}" } else { "$sigil${hex_id(id)}" }
+}
+
+priv fn app_name(id: u32, names: NameTable) -> Option<ResName> {
+    if names.table is .Some(table) { table.name(id) catch { ResBad { .. } => .None } } else { .None }
+}
+
+/// The text of a typed value of the attribute with id `attr`. `string` is the text of a string value.
+priv fn value_text(value: ResValue, attr: u32, string: str, names: NameTable) -> str fails { ResBad } {
+    let data = value.data
+    match value.kind {
+        0 => if data == 0 { "@null" } else { "@empty" }
+        1 => if data == 0 { "@null" } else { reference_text("@", data, names) }
+        2 => if data == 0 { "?null" } else { reference_text("?", data, names) }
+        3 => string.clone()
+        4 => shortest_float(std.f32.from_bits(data))
+        5 => "${shortest_float(complex_value(data).to_f32())}${unit_name(data & 15, "px dp sp pt in mm")}"
+        6 => "${shortest_float(complex_value(data).to_f32() * 100.0)}${unit_name(data & 15, "% %p")}"
+        7 | 8 => "?${hex_id(data)}"
+        0x10 => symbol_text(attribute_symbols(attr), data) ?? "${data.to_i32()}"
+        0x11 => {
+            let symbols = attribute_symbols(attr)
+            let text = symbol_text(symbols, data)
+            // A flag set that names nothing prints the attribute's zero flag, when it has one.
+            if text.is_none() && data != 0 && symbols.len() > 0 && symbols[0].flag { text = symbol_text(symbols, 0) }
+            text ?? hex_id(data)
+        }
+        0x12 => if data != 0 { "true" } else { "false" }
+        0x1c => "#${hex_text(data.to_u64(), 8)}"
+        0x1d => "#${hex_text((data & 0xffffff).to_u64(), 6)}"
+        // The short forms keep the low half of each byte.
+        0x1e => "#${nibbles(data, 4)}"
+        0x1f => "#${nibbles(data, 3)}"
+        _ => fail ResBad {
+            what: if value.kind == 0x13 || value.kind == 0x15 || value.kind >= 0x20 {
+                "Cannot invoke \"String.indexOf(int)\" because \"value\" is null"
+            } else { "NullPointerException" },
+        }
+    }
+}
+
+priv fn nibbles(data: u32, count: u32) -> str {
+    let out = ""
+    let i = count
+    while i > 0 {
+        i = i - 1
+        out.push(hex_text(((data >> (i * 8)) & 15).to_u64(), 1))
+    }
+    out
+}
+
+priv fn unit_name(unit: u32, names: str) -> str {
+    let all = names.split(" ")
+    if unit.to_u64() < all.len() { all[unit.to_u64()].clone() } else { "null" }
+}
+
+/// A complex dimension or fraction: the mantissa scaled by its radix, then rounded to two decimals
+/// for each radix step.
+priv fn complex_value(data: u32) -> f64 {
+    let radix = ((data >> 4) & 3).to_u64()
+    let scales: [f64; 4] = [1.0, 0.0078125, 0.000030517578125, 0.00000011920928955078125]
+    let raw = (data.to_i32() >> 8).to_f64() * scales[radix]
+    if radix == 0 { return raw }
+    let factors: [f64; 4] = [1.0, 100.0, 10000.0, 1000000.0]
+    std.f64.round(raw * factors[radix]) / factors[radix]
+}
+
+/// The shortest digits that read back as the same float, laid out as Java does.
+priv fn shortest_float(value: f32) -> str {
+    let wide = value.to_f64()
+    if javafmt_special(wide) is .Some(text) { return text.clone() }
+    javafmt_layout(wide < 0.0, javafmt_digits("${std.f32.abs(value)}"))
+}
+
+/// Escapes text. A quote is escaped only inside single quotes.
+priv fn push_escaped(mut out: str, text: str, single: bool) {
+    let b: [u8] = text
+    let from: u64 = 0
+    for i in 0..b.len() {
+        let c = b[i]
+        if c >= 0x20 && c != '&' && c != '<' && c != '>' && !(c == '\'' && single) { continue }
+        out.push(text[from..i])
+        from = i + 1
+        out.push(match c {
+            '&' => "&amp;"
+            '<' => "&lt;"
+            '>' => "&gt;"
+            '\'' => "&apos;"
+            _ => "&#$c;"
+        })
+    }
+    out.push(text[from..])
+}
+
+/// `text` in double quotes, or in single quotes when it holds a double quote.
+priv fn push_attribute_value(mut out: str, text: str) {
+    let single = text.contains("\"")
+    out.push(if single { "'" } else { "\"" })
+    push_escaped(mut out, text, single)
+    out.push(if single { "'" } else { "\"" })
+}
+
+/// The prefix of the app's own attributes.
+priv fn app_prefix(id: u32, names: NameTable) -> str {
+    let .Some(table) = names.table else { return "" }
+    if table.packages.len() == 0 { return "" }
+    let chosen: u64 = 0
+    for i in 0..table.packages.len() {
+        if table.packages[i].id == id >> 24 {
+            chosen = i
+            break
+        }
+    }
+    let parts = table.packages[chosen].name.split(".")
+    parts[parts.len() - 1].clone()
+}
+
+/// `prefix:name` of an attribute.
+priv fn attribute_label(x: Xml, a: XmlAttribute, names: NameTable) -> str {
+    let id = x.id_of(a.name)
+    if id >> 24 == 0 { return x.text(a.name) }
+    if id >> 24 == 1 {
+        let .Some(name) = android_name(id) else { return "android:${x.text(a.name)}" }
+        return "android:${name[(name.find("/") catch { NotFound {} => 0 }) + 1..]}"
+    }
+    let name = if app_name(id, names) is .Some(n) { n.name.clone() } else { "r${hex_id(id)}" }
+    let prefix = app_prefix(id, names)
+    if prefix == "" { name } else { "$prefix:$name" }
+}
+
+/// Declares the namespaces some attribute uses, Android's first.
+priv fn push_declarations(mut out: str, x: Xml, names: NameTable) {
+    let android = false
+    let app: Option<str> = .None
+    for event in x.events {
+        for a in x.attributes(event) {
+            let id = x.id_of(a.name)
+            if id >> 24 == 1 { android = true } else if id >> 24 != 0 && app.is_none() { app = .Some(app_prefix(id, names)) }
+        }
+    }
+    if android {
+        out.push(" xmlns:android=")
+        push_attribute_value(mut out, ANDROID_NS)
+    }
+    if app is .Some(prefix) {
+        out.push(" xmlns:$prefix=")
+        push_attribute_value(mut out, APP_NS)
+    }
+}
+
+priv fn push_line(mut out: str, spaces: u64) {
+    out.push("\r\n")
+    out.push(std.text.repeat(" ", spaces))
+}
+
+priv fn xml_text(x: Xml, names: NameTable) -> str fails { ResBad } {
+    let out = "<?xml version='1.0' encoding='utf-8' ?>"
+    let depth: u64 = 0
+    // Whether the last tag still lacks its closing bracket, and whether text came last.
+    let open = false
+    let after_text = false
+    let first = true
+    for event in x.events {
+        match event {
+            .StartElement { name, .. } => {
+                if open { out.push(">") }
+                push_line(mut out, depth * 2)
+                let tag = x.text(name)
+                out.push("<$tag")
+                let printed: u64 = 0
+                for a in x.attributes(event) {
+                    let text = x.attribute_text(a)
+                    if a.value.kind == VALUE_STRING && text.is_none() { continue }
+                    if printed == 0 { out.push(" ") } else { push_line(mut out, depth * 2 + tag.len() + 2) }
+                    printed = printed + 1
+                    out.push("${attribute_label(x, a, names)}=")
+                    push_attribute_value(mut out, value_text(a.value, x.id_of(a.name), text ?? "", names)?)
+                }
+                if first { push_declarations(mut out, x, names) }
+                first = false
+                open = true
+                after_text = false
+                depth = depth + 1
+            }
+            .Text { text } => {
+                if open { out.push(">") }
+                open = false
+                push_escaped(mut out, x.text(text), false)
+                after_text = true
+            }
+            .EndElement { name, .. } => {
+                if depth > 0 { depth = depth - 1 }
+                if open {
+                    out.push(" />")
+                } else {
+                    if !after_text { push_line(mut out, depth * 2) }
+                    out.push("</${x.text(name)}>")
+                }
+                open = false
+                after_text = false
+            }
+            _ => {}
+        }
+    }
+    out
+}

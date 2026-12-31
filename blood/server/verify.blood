@@ -1,0 +1,455 @@
+namespace server
+
+const DEFAULT_VERIFY_MILLIS: i32 = 30000
+const MAX_VERIFY_MILLIS: i32 = 120000
+const MAX_DIFF_METHODS: u64 = 10000
+const MAX_CLASS_METHODS: u64 = 256
+/// How many results of each kind a comparison lists.
+const MAX_LISTED_METHODS: u64 = 64
+
+/// `verify_method`: checks the bytecode of one method, conservatively.
+pub fn verify_method(ctx: Ctx, args: Args) -> Answer needs { std.sys.Clock, std.sys.Fs } fails { Failure } {
+    let (class, signature) = split_method_arguments(args, .None, ["method_signature", "method"])?
+    let apk = args.required_string(["apk"])?
+    let millis = args.strict_int("timeout_millis", DEFAULT_VERIFY_MILLIS)?
+    check_class_name(class)?
+    if trim_space(signature) == "" {
+        fail failure("INVALID_ARGUMENT", "method_signature must be non-empty.", "Provide a complete method signature.")
+    }
+    check_timeout(millis)?
+    let deadline = Deadline.after(millis.to_i64())
+    let t = TimeLimit { apk, class, method: .Some(signature.clone()), millis, deadline }
+    ctx.repo.with_apk(t.apk) { a => try verify_one_in_time(a, t, signature) }?
+}
+
+/// The time a request may take, with what its failure reports when that runs out.
+priv struct TimeLimit { apk: str, class: str, method: Option<str>, millis: i32, deadline: Deadline }
+
+priv fn TimeLimit.failure(t: TimeLimit, stage: str) -> Failure {
+    let d = Obj.new()
+    d.text("apk", t.apk)
+    d.text("class", t.class)
+    d.opt_text("method", t.method)
+    d.int("timeout_millis", t.millis.to_i64())
+    Failure {
+        retryable: true,
+        ..failure(
+            "VERIFIER_TIMEOUT", "Verification exceeded its bounded timeout while $stage.",
+            "Use a larger bounded timeout or verify a narrower method request.",
+        )
+    }.with_diagnostics(d.done())
+}
+
+priv fn verify_one_in_time(a: Apk, t: TimeLimit, signature: str) -> Answer needs { std.sys.Clock } fails { Failure } {
+    verify_one(a, t.apk, t.class, signature, t.deadline) catch { TimedOut { stage } => fail t.failure(stage), _ => ? }
+}
+
+priv fn verify_one(
+    a: Apk, apk: str, class: str, signature: str, deadline: Deadline,
+) -> Answer needs { std.sys.Clock } fails { TimedOut, Failure } {
+    deadline.check("loading APK")?
+    let c = verified_class(a, class)?
+    let slot = verified_method(a, c, class, signature)?
+    let r = verify_body(a.dex(c), class, a.class(c).ty, slot, deadline)?
+    let text = "$class->${r.signature}: ${r.status.name()}"
+    if r.diagnostics.len() > 0 {
+        text.push("\n")
+        for d in r.diagnostics { text.push("  ${severity(d)}: ${d.message}${offset_suffix(d)}\n") }
+    }
+    answer(method_json(apk, r), trim_newline(text))
+}
+
+/// `verify_class`: the same for every method of a class.
+pub fn verify_class(ctx: Ctx, args: Args) -> Answer needs { std.sys.Clock, std.sys.Fs } fails { Failure } {
+    let class = class_descriptor_argument(args)?
+    let apk = args.required_string(["apk"])?
+    let millis = args.strict_int("timeout_millis", DEFAULT_VERIFY_MILLIS)?
+    check_class_name(class)?
+    check_timeout(millis)?
+    let deadline = Deadline.after(millis.to_i64())
+    let t = TimeLimit { apk, class, method: .None, millis, deadline }
+    ctx.repo.with_apk(t.apk) { a => try verify_all_in_time(a, t) }?
+}
+
+priv fn verify_all_in_time(a: Apk, t: TimeLimit) -> Answer needs { std.sys.Clock } fails { Failure } {
+    verify_all(a, t.apk, t.class, t.deadline) catch { TimedOut { stage } => fail t.failure(stage), _ => ? }
+}
+
+priv struct NamedSlot { signature: str, slot: MethodSlot }
+
+priv fn verify_all(a: Apk, apk: str, class: str, deadline: Deadline) -> Answer needs { std.sys.Clock } fails { TimedOut, Failure } {
+    deadline.check("loading APK")?
+    let c = verified_class(a, class)?
+    let v = a.dex(c)
+    let ordered: Vec<NamedSlot> = []
+    for slot in class_methods(a.dex(c), c.index)? { ordered.push(NamedSlot { signature: v.signature(slot.method), slot }) }
+    ordered.sort_by { (x: NamedSlot, y: NamedSlot) -> std.Ordering => cmp_utf16(x.signature, y.signature) }
+
+    let results: Vec<MethodResult> = []
+    let skipped: u64 = 0
+    for i in 0..ordered.len() {
+        if i >= MAX_CLASS_METHODS {
+            skipped = skipped + ordered.len() - i
+            break
+        }
+        if !ordered[i].slot.has_bytecode() {
+            skipped = skipped + 1
+            continue
+        }
+        let r = verify_or_time_out(v, class, a.class(c).ty, ordered[i].slot, deadline, "resolving class methods")?
+        let late = r.late
+        results.push(move r.result)
+        if late { break }
+    }
+    let invalid: u64 = 0
+    let inconclusive: u64 = 0
+    let methods: Vec<str> = []
+    for r in results {
+        if r.status == .Invalid { invalid = invalid + 1 }
+        if r.status == .Inconclusive { inconclusive = inconclusive + 1 }
+        methods.push(method_json(apk, r))
+    }
+    let status = overall(invalid, inconclusive + skipped)
+    deadline.check("finalizing class verification")?
+
+    let o = Obj.new()
+    o.text("apk", apk)
+    o.text("class", class)
+    o.text("status", status.name())
+    o.bool("valid", status == .Valid)
+    o.int("method_count", results.len().to_i64())
+    o.int("skipped_methods", skipped.to_i64())
+    o.int("invalid_methods", invalid.to_i64())
+    o.int("inconclusive_methods", inconclusive.to_i64())
+    o.json("methods", array(methods))
+
+    let text = "$class: ${status.name()} methods=${results.len()}"
+    for r in results {
+        text.push("\n  ${r.signature}: ${r.status.name()}")
+        // Errors come first.
+        if r.diagnostics.len() > 0 { text.push(" — ${r.diagnostics[0].code}: ${r.diagnostics[0].message}") }
+    }
+    if skipped > 0 { text.push("\n  skipped=$skipped") }
+    answer(o.done(), trim_newline(text))
+}
+
+priv struct Verified { result: MethodResult, late: bool }
+
+/// Verifies a method of a larger request, which ends with this method's result once time is up.
+priv fn verify_or_time_out(
+    v: view.Dex, class: str, ty: u32, slot: MethodSlot, deadline: Deadline, before: str,
+) -> Verified needs { std.sys.Clock } fails { Failure } {
+    let result = try {
+        deadline.check(before)?
+        verify_body(v, class, ty, slot, deadline)?
+    } catch {
+        TimedOut { stage } => return Verified { result: timeout_result(class, v.signature(slot.method), stage, 0, 0), late: true }
+        _ => ?
+    }
+    Verified { result, late: false }
+}
+
+priv fn overall(invalid: u64, inconclusive: u64) -> VerifyStatus {
+    if invalid > 0 { .Invalid } else if inconclusive > 0 { .Inconclusive } else { .Valid }
+}
+
+priv fn check_class_name(class: str) -> () fails { Failure } {
+    if !class.starts_with("L") || !class.ends_with(";") {
+        fail failure("INVALID_ARGUMENT", "class_descriptor must be a class descriptor.", "Use Lcom/example/Class;.")
+    }
+}
+
+priv fn check_timeout(millis: i32) -> () fails { Failure } {
+    if millis < 1 || millis > MAX_VERIFY_MILLIS {
+        fail failure("INVALID_ARGUMENT", "timeout_millis must be between 1 and $MAX_VERIFY_MILLIS.", "Use a bounded positive timeout.")
+    }
+}
+
+priv fn verified_class(a: Apk, class: str) -> ClassRef fails { Failure } {
+    let found = a.find(class)
+    if found.len() == 0 {
+        fail failure("CLASS_NOT_FOUND", "Class '$class' was not found in the APK.", "Use an exact class descriptor from search-classes.")
+    }
+    if found.len() > 1 {
+        fail failure("CLASS_AMBIGUOUS", "Class '$class' appears more than once in the APK.", "Use an APK with one class definition.")
+    }
+    found[0]
+}
+
+priv fn verified_method(a: Apk, c: ClassRef, class: str, signature: str) -> MethodSlot fails { Failure } {
+    let v = a.dex(c)
+    let full = signature.contains("(")
+    let found: Vec<MethodSlot> = []
+    for slot in class_methods(a.dex(c), c.index)? {
+        let name = if full { v.signature(slot.method) } else { v.string(v.method(slot.method).name) }
+        if name == signature { found.push(slot) }
+    }
+    if found.len() == 0 {
+        fail failure(
+            "METHOD_NOT_FOUND", "Method '$signature' was not found in '$class'.", "Use an exact method signature from inspect-class.",
+        )
+    }
+    if found.len() > 1 {
+        fail failure(
+            "METHOD_AMBIGUOUS", "Method '$signature' is overloaded in '$class'.",
+            "Use the complete name(parameters)return signature.",
+        )
+    }
+    found[0]
+}
+
+priv fn severity(d: Diagnostic) -> str { if d.error { "error" } else { "warning" } }
+
+priv fn offset_suffix(d: Diagnostic) -> str {
+    let .Some(offset) = d.offset else { return "" }
+    " @ offset 0x${flow_hex(offset.to_u64())}"
+}
+
+priv fn method_json(apk: str, r: MethodResult) -> str {
+    let diagnostics: Vec<str> = []
+    for d in r.diagnostics {
+        let o = Obj.new()
+        o.text("code", d.code)
+        o.text("severity", severity(d))
+        o.opt_int("instruction_index", d.index)
+        o.opt_int("code_offset", d.offset)
+        o.opt_int("register", d.register)
+        o.text("message", d.message)
+        diagnostics.push(o.done())
+    }
+    let checks = Obj.new()
+    checks.bool("instruction_widths", r.checked)
+    checks.bool("register_bounds", r.checked)
+    checks.bool("branch_targets", r.checked)
+    checks.bool("reference_indices", r.checked)
+    checks.bool("register_type_flow", r.flow_checked)
+    let o = Obj.new()
+    o.text("apk", apk)
+    o.text("class", r.class)
+    o.text("method", r.signature)
+    o.text("status", r.status.name())
+    o.bool("valid", r.status == .Valid)
+    o.int("instruction_count", r.instructions.to_i64())
+    o.int("register_count", r.registers.to_i64())
+    o.json("diagnostics", array(diagnostics))
+    o.json("checks", checks.done())
+    o.done()
+}
+
+/// `verify_diff`: verifies the methods whose code differs between two APKs.
+pub fn verify_diff(ctx: Ctx, args: Args) -> Answer needs { std.sys.Clock, std.sys.Fs } fails { Failure } {
+    let source = normalize(apk_named(args, ["source_apk", "sourceApk", "apk1", "original_apk"])?)?
+    let target = normalize(apk_named(args, ["target_apk", "targetApk", "apk2", "patched_apk", "apk"])?)?
+    let millis = args.strict_int("timeout_millis", DEFAULT_VERIFY_MILLIS)?
+    check_timeout(millis)?
+    let deadline = Deadline.after(millis.to_i64())
+    let t = TimeLimit { apk: target, class: "<diff>", method: .None, millis, deadline }
+    ctx.repo.with_apk(source) { a => try ctx.repo.with_apk(t.apk) { b => try verify_changes_in_time(a, source, b, t) } }?
+}
+
+priv fn verify_changes_in_time(a: Apk, source: str, b: Apk, t: TimeLimit) -> Answer needs { std.sys.Clock } fails { Failure } {
+    verify_changes(a, source, b, t.apk, t.deadline) catch { TimedOut { stage } => fail t.failure(stage), _ => ? }
+}
+
+/// The first of several arguments that is present, which must then be a string.
+priv fn apk_named(args: Args, names: [str]) -> str fails { Failure } {
+    for name in names {
+        let .Some(value) = args.get(name) else { continue }
+        if value is .Null { continue }
+        if value is .Str { value: path } { return path.clone() }
+        break
+    }
+    fail failure("INVALID_ARGUMENT", "${names[0]} must be provided.", "Provide source and target APKs.")
+}
+
+priv struct Changed { class: ClassRef, slot: MethodSlot }
+
+priv fn verify_changes(
+    a: Apk, source: str, b: Apk, target: str, deadline: Deadline,
+) -> Answer needs { std.sys.Clock } fails { TimedOut, Failure } {
+    deadline.check("comparing classes across APKs")?
+    let changed: Vec<Changed> = []
+    let count: u64 = 0
+    for c in b.classes() {
+        deadline.check_every(count, "scanning target classes")?
+        let v = b.dex(c)
+        let olds: Vec<MethodSlot> = []
+        let before = a.lower_bound(b.descriptor_bytes(c))
+        // The last definition counts.
+        let old_class: Option<ClassRef> = .None
+        while before < a.sorted.len() {
+            if !std.bytes.eq(a.descriptor_bytes(a.sorted[before]), b.descriptor_bytes(c)) { break }
+            old_class = .Some(a.sorted[before])
+            before = before + 1
+        }
+        let slots = class_methods(b.dex(c), c.index)?
+        if old_class is .Some(old) { olds = class_methods(a.dex(old), old.index)? }
+        for k in 0..slots.len() {
+            let slot = slots[k]
+            if !slot.has_bytecode() { continue }
+            if old_class is .Some(old) {
+                if old_method(a.dex(old), olds, v, slot, k) is .Some(m) {
+                    let same = source == target && old == c
+                    if !code_differs(a.dex(old), olds[m].code, v, slot, same, b.descriptor_bytes(c))? { continue }
+                }
+            }
+            if changed.len() < MAX_DIFF_METHODS { changed.push(Changed { class: c, slot }) }
+            count = count + 1
+        }
+    }
+
+    let invalid: Vec<MethodResult> = []
+    let sample: Vec<MethodResult> = []
+    let totals: [u64; 3] = [0, 0, 0]
+    for x in changed {
+        let class = b.descriptor(x.class)
+        let ty = b.class(x.class).ty
+        let r = verify_or_time_out(b.dex(x.class), class, ty, x.slot, deadline, "verifying modified method")?
+        let kind = match r.result.status { .Invalid => 0u64, .Inconclusive => 1, .Valid => 2 }
+        totals[kind] = totals[kind] + 1
+        if sample.len() < MAX_LISTED_METHODS { sample.push(r.result.clone()) }
+        if kind == 0 && invalid.len() < MAX_LISTED_METHODS { invalid.push(r.result.clone()) }
+        if r.late { break }
+    }
+    let status = overall(totals[0], totals[1])
+    let o = Obj.new()
+    o.text("source_apk", source)
+    o.text("target_apk", target)
+    o.text("status", status.name())
+    o.bool("valid", status == .Valid)
+    o.int("modified_methods_count", count.to_i64())
+    o.int("invalid_methods_count", totals[0].to_i64())
+    o.int("inconclusive_methods_count", totals[1].to_i64())
+    o.int("valid_methods_count", totals[2].to_i64())
+    let listed: Vec<str> = []
+    for r in invalid { listed.push(method_json(target, r)) }
+    o.json("invalid_methods", array(listed))
+    listed.clear()
+    for r in sample { listed.push(method_json(target, r)) }
+    o.json("sample_methods", array(listed))
+    answer(o.done(), trim_newline(diff_text("$source -> $target", count, totals, invalid, sample)))
+}
+
+priv fn diff_text(apks: str, count: u64, totals: [u64; 3], invalid: [MethodResult], sample: [MethodResult]) -> str {
+    let (bad, unsure, good) = (totals[0], totals[1], totals[2])
+    if bad > 0 {
+        let out = "FAILED: $bad invalid method(s) found across $apks ($count modified methods: $bad invalid, $unsure inconclusive, $good valid):\n"
+        for i in 0..std.num.min(invalid.len(), 32) {
+            let r = invalid[i]
+            out.push("  ${r.class}->${r.signature}: INVALID\n")
+            for k in 0..std.num.min(r.diagnostics.len(), 5) {
+                let d = r.diagnostics[k]
+                out.push("    ${severity(d)}: ${d.message}${offset_suffix(d)}\n")
+            }
+        }
+        if bad > 32 { out.push("  ... and ${bad - 32} more invalid method(s)\n") }
+        return out
+    }
+    let status = overall(bad, unsure).name()
+    let out = "Verified $count modified method(s) across $apks: $status ($good valid, $unsure inconclusive, 0 invalid)"
+    let shown: u64 = 0
+    for r in sample {
+        if r.status != .Inconclusive || shown == 10 { continue }
+        if shown == 0 { out.push("\n") }
+        shown = shown + 1
+        out.push("  ${r.class}->${r.signature}: INCONCLUSIVE")
+        if r.diagnostics.len() > 0 { out.push(" — ${r.diagnostics[0].code}: ${r.diagnostics[0].message}") }
+        out.push("\n")
+    }
+    if shown > 0 && unsure > 10 { out.push("  ... and ${unsure - 10} more inconclusive methods\n") }
+    out
+}
+
+/// The one of `olds` with the name and types of `slot`. That is usually the one in the same place.
+priv fn old_method(a: view.Dex, olds: [MethodSlot], b: view.Dex, slot: MethodSlot, place: u64) -> Option<u64> {
+    if place < olds.len() { if same_signature(a, olds[place].method, b, slot.method) { return .Some(place) } }
+    let i = olds.len()
+    while i > 0 {
+        i = i - 1
+        if same_signature(a, olds[i].method, b, slot.method) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn same_signature(a: view.Dex, x: u32, b: view.Dex, y: u32) -> bool {
+    let m = a.method(x)
+    let n = b.method(y)
+    if !std.bytes.eq(a.string_bytes(m.name), b.string_bytes(n.name)) { return false }
+    same_proto(a, m.proto, b, n.proto)
+}
+
+priv fn same_proto(a: view.Dex, x: u32, b: view.Dex, y: u32) -> bool {
+    if !std.bytes.eq(a.type_bytes(a.proto(x).ret), b.type_bytes(b.proto(y).ret)) { return false }
+    let p = a.params(x)
+    let q = b.params(y)
+    if p.len() != q.len() { return false }
+    for i in 0..p.len() { if !std.bytes.eq(a.type_bytes(p[i]), b.type_bytes(q[i])) { return false } }
+    true
+}
+
+/// Whether two bodies have different frames or instructions. References compare by what they name.
+/// `same` says that both are in the very same DEX file.
+priv fn code_differs(a: view.Dex, old: u32, b: view.Dex, slot: MethodSlot, same: bool, class: [u8]) -> bool fails { Failure } {
+    if old == 0 { return true }
+    let x = old.to_u64()
+    let y = slot.code.to_u64()
+    if read_u16(a.data, x)? != read_u16(b.data, y)? { return true }
+    let x_end = x + 16 + read_u32(a.data, x + 12)?.to_u64() * 2
+    let y_end = y + 16 + read_u32(b.data, y + 12)?.to_u64() * 2
+    x = x + 16
+    y = y + 16
+    while x < x_end && y < y_end {
+        let l = decode_one(a.data, x)?
+        check_walk(l, x, x_end, b, slot, class)?
+        let r = decode_one(b.data, y)?
+        check_walk(r, y, y_end, b, slot, class)?
+        if !same_instruction(a, l, b, r, same)? { return true }
+        x = x + l.units.to_u64() * 2
+        y = y + r.units.to_u64() * 2
+    }
+    x < x_end || y < y_end
+}
+
+priv fn check_walk(i: VInsn, at: u64, end: u64, v: view.Dex, slot: MethodSlot, class: [u8]) -> () fails { Failure } {
+    if i.walk_error() is .Some(message) { fail internal_error(message) }
+    if i.units <= 0 || at + i.units.to_u64() * 2 > end {
+        let name = "${view.text(class)}->${v.signature(slot.method)}"
+        fail internal_error(safe_message("The last instruction in method $name is truncated"))
+    }
+}
+
+priv fn same_instruction(a: view.Dex, l: VInsn, b: view.Dex, r: VInsn, same: bool) -> bool fails { Failure } {
+    if l.op != r.op || l.units != r.units || l.shape != r.shape || l.count != r.count { return false }
+    for k in 0..(if l.shape == .Range { 1u64 } else { l.register_count() }) { if l.regs[k] != r.regs[k] { return false } }
+    if l.literal != r.literal || l.branch != r.branch { return false }
+    if l.bad_index is .Some(at) { if r.reference != .None || r.bad_index.is_some() { fail small_uint_failure(at) } }
+    if r.bad_index is .Some(at) { if l.reference != .None { fail small_uint_failure(at) } }
+    if l.reference == .None || r.reference == .None { return true }
+    if l.reference != r.reference { return false }
+    if same && l.index == r.index { return true }
+    check_reference(a, l)?
+    check_reference(b, r)?
+    let (x, y) = (l.index, r.index)
+    match l.reference {
+        .String => std.bytes.eq(a.string_bytes(x), b.string_bytes(y))
+        .Type => std.bytes.eq(a.type_bytes(x), b.type_bytes(y))
+        .Field => {
+            let f = a.field(x)
+            let g = b.field(y)
+            std.bytes.eq(a.string_bytes(f.name), b.string_bytes(g.name)) && std.bytes.eq(a.type_bytes(f.class), b.type_bytes(g.class))
+                && std.bytes.eq(a.type_bytes(f.ty), b.type_bytes(g.ty))
+        }
+        .Method => std.bytes.eq(a.type_bytes(a.method(x).class), b.type_bytes(b.method(y).class)) && same_signature(a, x, b, y)
+        .MethodProto => same_proto(a, x, b, y)
+        _ => linked_text(a, l)? == linked_text(b, r)?
+    }
+}
+
+/// What a call site or a method handle links to.
+priv fn linked_text(v: view.Dex, i: VInsn) -> str fails { Failure } {
+    if i.reference == .CallSite {
+        call_site_text(v, i.index) catch { BadReference { what } => fail internal_error(what) }
+    } else {
+        method_handle_text(v, i.index) catch { BadReference { what } => fail internal_error(what) }
+    }
+}

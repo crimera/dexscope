@@ -1,0 +1,308 @@
+namespace dexscope
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try { run(std.os.args())? } catch {
+            Exit { code, message } => {
+                std.sys.Stdio.eprintln("dexscope: $message")
+                code
+            }
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("dexscope: cannot write output: ${kind.message()}")
+                1
+            }
+        }
+    }
+}
+
+priv struct Exit { code: u8, message: str }
+
+priv fn print(text: str) -> () needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out(text)? }
+
+priv fn run(raw: [str]) -> u8
+needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals,
+    std.sys.Stdio, std.sys.Unix, std.tasks.Tasks,
+} fails { Exit, std.sys.IoError } {
+    if raw.len() == 0 {
+        print(USAGE)?
+        return 0
+    }
+    if raw[0] == "server" { return serve(raw[1..raw.len()])? }
+    let json = false
+    let hints = (std.sys.Env.var("DEXSCOPE_HINTS") ?? "").trim() != "0"
+    let words: Vec<str> = []
+    for arg in with_handles(raw)? {
+        match arg {
+            "--json" => json = true,
+            "--no-hints" => hints = false,
+            "--version" | "-V" => {
+                print("dexscope $VERSION\n")?
+                return 0
+            }
+            "--help" | "-h" => {
+                print(USAGE)?
+                return 0
+            }
+            _ => words.push(arg.clone()),
+        }
+    }
+    if words.len() == 0 {
+        print(USAGE)?
+        return 0
+    }
+    let command = std.text.lower(words[0]).replace("_", "-")
+    if command == "dump-class" { command = "smali" }
+    let tokens = words.slice(1, words.len())
+    if command == "daemon" {
+        daemon(tokens, json) catch {
+            Fail { message } => fail Exit { code: 1, message }
+            std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+        }
+        return 0
+    }
+    let color = false
+    let output: Option<str> = .None
+    let request = try {
+        if command == "smali" { color = smali_color(tokens, json)? }
+        if command == "inspect-method" {
+            let split = output_file(tokens)?
+            output = split.path.clone()
+            tokens = split.rest.clone()
+            if output.is_some() && !listed(tokens, "--all") { tokens.push("--all") }
+        }
+        build(command, tokens, json)?
+    } catch { Fail { message } => fail Exit { code: 2, message } }
+    if hints && !json && output.is_none() && !listed(["smali", "jadx", "churn", "hook-diff"], command) {
+        request.allow_hints()
+    }
+    let long = command == "index" && tokens[0] == "prewarm"
+    let seconds: i64 = if long { 600 } else { parse_int(std.sys.Env.var("DEXSCOPE_REQUEST_TIMEOUT") ?? "", 10) ?? 120 }
+    let reply = if command == "churn" || command == "hook-diff" {
+        run_local(request)
+    } else {
+        execute(request, std.num.max(seconds, 0).to_u64() * 1000) catch { Fail { message } => fail Exit { code: 1, message } }
+    }
+    if !reply.ok {
+        if !json { fail Exit { code: 1, message: reply.detail.clone() } }
+        print("${reply.body}\n")?
+        return 1
+    }
+    if output is .Some(path) {
+        write_listing(path, reply.body) catch {
+            std.sys.IoError { kind, .. } => fail Exit { code: 1, message: "cannot write inspect-method output to $path: ${kind.message()}" }
+        }
+        std.sys.Stdio.eprintln("dexscope: wrote full inspect-method listing to $path")
+    } else {
+        if color { std.sys.Stdio.write_out(highlight(reply.body))? } else { print(reply.body)? }
+        if !reply.body.ends_with("\n") { print("\n")? }
+    }
+    if failed(command, reply.body, json) { 1 } else { 0 }
+}
+
+/// Writes in place, so an existing file keeps its links and mode.
+priv fn write_listing(path: str, body: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, body)?
+}
+
+/// Runs the daemon in this process, or the JVM one with `DEXSCOPE_JVM_SERVER=1`.
+priv fn serve(args: [str]) -> u8
+needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals,
+    std.sys.Stdio, std.sys.Unix, std.tasks.Tasks,
+} fails { Exit, std.sys.IoError } {
+    if listed(args, "--help") || listed(args, "-h") {
+        print(SERVER_USAGE)?
+        return 0
+    }
+    if (std.sys.Env.var("DEXSCOPE_JVM_SERVER") ?? "") != "1" { return server.run(args) }
+    let launcher = server.JvmHost.read().launcher()
+    if launcher.len() == 0 {
+        fail Exit {
+            code: 1, message: "cannot find dexscope server launcher (expected ~/.local/bin/dexscope-server or cached jar)",
+        }
+    }
+    let command = std.sys.command(launcher[0])
+    for i in 1..launcher.len() { command.args.push(launcher[i].clone()) }
+    command.args.push("server")
+    for a in args { command.args.push(a.clone()) }
+    command.stdout = .Inherit
+    command.stderr = .Inherit
+    let done = std.sys.Process.run_status(command) catch {
+        std.sys.IoError { kind, .. } => fail Exit { code: 1, message: "failed to run server: ${kind.message()}" }
+    }
+    if done.status is .Code(code) { code } else { 1 }
+}
+
+/// Replaces every `@N` argument with the descriptor the daemon stored under that number.
+priv fn with_handles(args: [str]) -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { Exit } {
+    let out: Vec<str> = []
+    for arg in args {
+        let digits = arg.len() > 1 && arg.starts_with("@")
+        for i in 1..std.num.max(arg.len(), 1) { if arg.byte(i) < '0' || arg.byte(i) > '9' { digits = false } }
+        if !digits {
+            out.push(arg.clone())
+            continue
+        }
+        let id = parse_int(arg[1..arg.len()].clone(), 10) ?? -1
+        let found = ""
+        for socket in socket_paths() {
+            if found != "" { break }
+            let table = std.sys.Fs.read_text("$socket.handles.tsv") catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+            for line in table.lines() { if line.starts_with("$id\t") { found = line["$id\t".len()..line.len()].clone() } }
+        }
+        if found == "" {
+            fail Exit { code: 2, message: "unknown handle $arg (handles come from earlier dexscope output on this daemon)" }
+        }
+        out.push(found)
+    }
+    out
+}
+
+priv fn smali_color(tokens: [str], json: bool) -> bool needs { std.sys.Stdio } fails { Fail } {
+    let values = parse_options(tokens, ["--apk", "--apks", "--color"], [])?.all("--color")
+    if values.len() > 1 { fail bad("option '--color' may only be provided once") }
+    match if values.len() == 1 { std.text.lower(values[0]) } else { "auto" } {
+        "auto" => !json && std.sys.Stdio.is_tty(1),
+        "never" => false,
+        "always" => {
+            if json { fail bad("--color always cannot be combined with --json") }
+            true
+        }
+        _ => fail bad("--color must be auto, always, or never")
+    }
+}
+
+priv struct OutputSplit { rest: Vec<str>, path: Option<str> }
+
+priv fn output_file(tokens: [str]) -> OutputSplit needs { std.sys.Fs } fails { Fail } {
+    let out = OutputSplit { rest: [], path: .None }
+    let i: u64 = 0
+    while i < tokens.len() {
+        let token = tokens[i].clone()
+        i = i + 1
+        if token != "--out" && !token.starts_with("--out=") {
+            out.rest.push(token)
+            continue
+        }
+        if out.path.is_some() { fail bad("option '--out' may only be provided once") }
+        let value = without_prefix(token, "--out=")
+        if token == "--out" {
+            if i == tokens.len() { fail bad("option '--out' requires a value") }
+            value = tokens[i].clone()
+            i = i + 1
+        }
+        let name = value.trim()
+        if name == "" || name == "." || name == ".." {
+            fail bad("output path must be a non-empty path other than '.' or '..'")
+        }
+        out.path = .Some(absolute(value)?)
+    }
+    out
+}
+
+/// Whether a successful reply reports a failed check, which must fail a CI gate.
+priv fn failed(command: str, body: str, json: bool) -> bool {
+    match command {
+        "verify-method" | "verify-class" | "verify-diff" => verification_failed(body, json),
+        "verify-hook" => hook_failed(body, json),
+        "churn" | "hook-diff" => churn_failed(body, json),
+        _ => false,
+    }
+}
+
+priv fn churn_failed(body: str, json: bool) -> bool {
+    if !json { return body.starts_with("FAILED:") }
+    // An unreadable result must not pass a CI gate.
+    let .Some(root) = json_of(body.trim()) else { return true }
+    let .Some(status) = json_at(root, ["result", "status"]) else { return true }
+    status.as_str() != .Some("OK")
+}
+
+priv fn verification_failed(body: str, json: bool) -> bool {
+    if json {
+        if json_of(body.trim()) is .Some(root) {
+            for key in ["invalid_methods", "invalid_methods_count"] {
+                if json_at(root, [key.clone()]) is .Some(v) { if (v.as_i64() ?? 0) > 0 { return true } }
+            }
+            if json_at(root, ["status"]) is .Some(status) { return status.as_str() == .Some("INVALID") }
+            return false
+        }
+    }
+    let first = body[0..index_of(body, "\n") ?? body.len()].clone()
+    body.starts_with("FAILED:") || body.contains(": INVALID") || first.contains("INVALID")
+}
+
+priv fn hook_failed(body: str, json: bool) -> bool {
+    if !json {
+        for line in body.lines() { if line.starts_with("FAIL ") || line.contains("\tFAIL\t") { return true } }
+        return false
+    }
+    let .Some(root) = json_of(body.trim()) else { return false }
+    let .Some(result) = json_at(root, ["result"]) else { return false }
+    for i in 0..result.len() {
+        if result.is_array() {
+            if result.at_view(i) is .Some(item) {
+                if json_at(item, ["result", "passed"]) is .Some(p) { if p.as_bool() == .Some(false) { return true } }
+            }
+        }
+    }
+    if json_at(result, ["passed"]) is .Some(p) { p.as_bool() == .Some(false) } else { false }
+}
+
+priv fn daemon(tokens: [str], json: bool) -> ()
+needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio, std.sys.Unix }
+fails { Fail, std.sys.IoError } {
+    if tokens.len() == 0 { fail bad("daemon requires one of: status, start, stop, restart, trim, logs") }
+    let action = std.text.lower(tokens[0]).replace("_", "-")
+    let o = parse_options(tokens[1..tokens.len()], ["--tail"], [])?
+    let stopped = if json { "{\"status\":\"stopped\"}\n" } else { "STOPPED\n" }
+    let running = if json { "{\"status\":\"running\"}\n" } else { "RUNNING\n" }
+    match action {
+        "logs" => {
+            let count = std.num.max(parse_int(o.value("--tail") ?? "", 10) ?? 200, 0).to_u64()
+            let path = "${home()}/.dexscope/daemon.log"
+            if !(std.sys.Fs.exists(path) ?? false) { return }
+            let text = std.sys.Fs.read_text(path) catch {
+                std.sys.IoError { kind, .. } => fail bad(kind.message())
+                std.Malformed { .. } => fail bad("stream did not contain valid UTF-8")
+            }
+            let lines = text.lines()
+            let tail = lines.slice(lines.len() - std.num.min(count, lines.len()), lines.len())
+            if json {
+                print("{\"log\":${std.json.encode<str>(std.text.join(tail, "\n"))}}\n")?
+            } else {
+                for line in tail { print("$line\n")? }
+            }
+        }
+        "status" => {
+            if !any_live() { return print(stopped)? }
+            let reply = ask(request("ping", [], Args.new(), json).encode(), 1000)
+            if reply is .Some(r) { if r.ok { return print(if json { "${r.body}\n" } else { running })? } }
+            print(stopped)?
+        }
+        "stop" => {
+            // With no daemon there is nothing to stop, so none is started for this.
+            let _ = ask(request("shutdown", [], Args.new(), json).encode(), 1000)
+            print(stopped)?
+        }
+        "start" => {
+            if !any_live() { spawn_daemon()? }
+            print(running)?
+        }
+        "restart" => {
+            let _ = ask(request("shutdown", [], Args.new(), json).encode(), 1000)
+            std.sys.Clock.sleep(std.time.millis(200))
+            spawn_daemon()?
+            print(running)?
+        }
+        "trim" | "clear-cache" => {
+            let reply = execute(request("trim_cache", [], Args.new(), json), 1000)?
+            if !reply.ok { fail Fail { message: reply.detail.clone() } }
+            print(if json { "{\"status\":\"cache_cleared\"}\n" } else { "CACHE_CLEARED\n" })?
+        }
+        _ => fail bad("unknown daemon action '$action'")
+    }
+}

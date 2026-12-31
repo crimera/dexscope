@@ -1,0 +1,49 @@
+namespace server
+
+test "doubles print as in Java" {
+    assert double_to_string(1.0) == "1.0"
+    assert double_to_string(1e7) == "1.0E7"
+    assert double_to_string(1234567.0) == "1234567.0"
+    assert double_to_string(9999999.999) == "9999999.999"
+    assert double_to_string(0.001) == "0.001"
+    assert double_to_string(0.0001) == "1.0E-4"
+    assert double_to_string(-2.5) == "-2.5"
+    assert double_to_string(-0.0) == "-0.0"
+    assert double_to_string(1.0e23) == "1.0E23"
+    assert double_to_string(2.0e23) == "2.0E23"
+    assert double_to_string(123456789.0) == "1.23456789E8"
+    assert double_to_string(std.f64.MAX) == "1.7976931348623157E308"
+    assert double_to_string(std.f64.NEG_INFINITY) == "-Infinity"
+    assert double_to_string(std.f64.NAN) == "NaN"
+}
+
+test "subnormals keep two digits when one reads back" {
+    assert double_to_string(std.f64.from_bits(1)) == "4.9E-324"
+    assert double_to_string(std.f64.from_bits(2)) == "9.9E-324"
+    assert double_to_string(std.f64.MIN_POSITIVE) == "2.2250738585072014E-308"
+    assert float_to_string(std.f32.from_bits(1)) == "1.4E-45"
+    assert float_to_string(std.f32.from_bits(2)) == "2.8E-45"
+}
+
+test "floats print as in Java" {
+    assert float_to_string(0.1) == "0.1"
+    assert float_to_string(100.0) == "100.0"
+    assert float_to_string(3.14) == "3.14"
+    assert float_to_string(123456.78) == "123456.78"
+    assert float_to_string(9999999.0) == "9999999.0"
+    assert float_to_string(1.0e10) == "1.0E10"
+    assert float_to_string(std.f32.MAX) == "3.4028235E38"
+    // Exactly between two shortest decimals: the even one.
+    assert float_to_string(2097152.25) == "2097152.2"
+    assert float_to_string(2097152.75) == "2097152.8"
+}
+
+test "literals that look like floats" {
+    assert is_likely_float(0x3f800000)
+    assert !is_likely_float(1)
+    assert !is_likely_float(0)
+    assert !is_likely_float(0x7f040001)
+    assert is_likely_float(-0x40800000)
+    assert is_likely_double(0x3ff0000000000000)
+    assert !is_likely_double(1)
+}

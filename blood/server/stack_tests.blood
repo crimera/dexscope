@@ -1,0 +1,43 @@
+namespace server
+
+priv fn frame(line: str) -> StackFrame fails { NotFound } {
+    let .Some(f) = parse_frame(line) else { fail NotFound {} }
+    f
+}
+
+test "frames parse like the Java pattern" {
+    let f = frame("\tat com.a.B.run(SourceFile:12)")?
+    assert f.class == "Lcom/a/B;" && f.method == "run"
+    assert f.location == "SourceFile:12" && f.line == .Some(12)
+    assert frame("  at a.b.<init>(Unknown Source)\r")?.line == .None
+    assert parse_frame("at nodot(Foo.java:1)").is_none()
+    // The class part may itself contain a "(".
+    assert frame("at a.b(x(y)")?.method == "b(x"
+    assert parse_frame("at a.b(x)y)").is_none()
+    assert parse_frame("Caused by: x").is_none()
+    assert parse_frame("at a.b.c(Foo.java:1) trailing").is_none()
+    assert frame("at a.b.c(Foo:99999999999)")?.line == .None
+    assert frame("at a.b.c(Foo.java:7\r)")?.line == .Some(7)
+}
+
+test "line events decode a special opcode" {
+    // Starts at line 10; 0x4b advances four units and one line.
+    let events = line_events([0, 0, 0, 0, 0, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0, 0, 10, 0, 0x4b, 0], 0)?
+    assert events.len() == 1 && events[0].address == 4 && events[0].line == 11
+}
+
+test "a local with a signature does not shift the lines after it" {
+    // A code item whose debug offset is 16, then the debug program.
+    let d: Vec<u8> = [
+        0, 0, 0, 0, 0, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0, 0,
+        10, 0, // starts at line 10, no parameters
+        0x0f, // a special opcode: line 11
+        4, 1, 2, 3, 4, // register, name, type, signature
+        0x1e, // one unit on, line 12
+        0,
+    ]
+    let events = line_events(d, 0)?
+    assert events.len() == 2
+    assert events[0].address == 0 && events[0].line == 11
+    assert events[1].address == 1 && events[1].line == 12
+}

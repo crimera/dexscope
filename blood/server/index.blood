@@ -1,0 +1,97 @@
+namespace server
+
+priv const PERSISTENT: str = "persistent index: none (native daemon builds in-memory indexes on first use)"
+
+pub fn is_index(command: str) -> bool {
+    match command {
+        "index_stats" | "index_list" | "index_verify" | "index_gc" | "index_prewarm" => true
+        _ => false
+    }
+}
+
+/// Answers the `index_*` commands. There is no index on disk, so they report on the open APKs.
+pub fn index_command(ctx: Ctx, command: str, args: Args) -> Answer needs { std.sys.Fs } fails { Failure } {
+    match command {
+        "index_stats" => index_stats(ctx, args)?
+        "index_list" => index_list(ctx)
+        "index_verify" => index_message("verify", "OK: native daemon keeps no persistent index; nothing to verify")
+        "index_gc" => index_message(
+            "gc", "nothing to collect: native daemon keeps no persistent index (old JVM index data is left untouched)",
+        )
+        _ => index_prewarm(ctx, args)?
+    }
+}
+
+priv fn index_message(command: str, text: str) -> Answer {
+    let o = Obj.new()
+    o.text("command", command)
+    o.text("status", "OK")
+    o.text("message", text)
+    answer(o.done(), text)
+}
+
+priv fn file_size(path: str) -> Option<i64> needs { std.sys.Fs } {
+    if (try std.sys.Fs.lstat(path)) is .Ok(st) { .Some(st.len.to_i64()) } else { .None }
+}
+
+priv fn index_summary(c: CachedInfo) -> str needs { std.sys.Fs } {
+    let o = Obj.new()
+    o.text("apk", c.path)
+    o.opt_int("size_bytes", file_size(c.path))
+    o.int("dex_count", c.dex_count.to_i64())
+    o.int("class_count", c.class_count.to_i64())
+    o.done()
+}
+
+priv fn index_stats(ctx: Ctx, args: Args) -> Answer needs { std.sys.Fs } fails { Failure } {
+    let cached = ctx.repo.info()
+    let o = Obj.new()
+    let .Some(name) = args.optional_string(["apk"])? else {
+        o.text("persistent_index", "none")
+        o.int("cached_apks", cached.len().to_i64())
+        o.text("message", PERSISTENT)
+        return answer(o.done(), "$PERSISTENT\ncached apks: ${cached.len()}")
+    }
+    let path = resolve(name)?
+    let text = "cached in memory: no\n$PERSISTENT"
+    let info: Option<str> = .None
+    for c in cached {
+        if c.path != path { continue }
+        info = .Some(index_summary(c))
+        text = "cached in memory: yes\ndex files: ${c.dex_count}\nclasses: ${c.class_count}\n$PERSISTENT"
+    }
+    o.text("apk", path)
+    o.bool("cached", info.is_some())
+    if info is .Some(json) { o.json("info", json) }
+    o.text("persistent_index", "none")
+    answer(o.done(), text)
+}
+
+priv fn index_list(ctx: Ctx) -> Answer needs { std.sys.Fs } {
+    let cached = ctx.repo.info()
+    let text = "${cached.len()} apk(s) cached in memory"
+    let items: Vec<str> = []
+    for c in cached {
+        items.push(index_summary(c))
+        text.push("\n${c.path}")
+        if file_size(c.path) is .Some(n) { text.push(" ($n bytes)") }
+    }
+    let o = Obj.new()
+    o.text("persistent_index", "none")
+    o.json("apks", array(items))
+    answer(o.done(), text)
+}
+
+priv fn index_prewarm(ctx: Ctx, args: Args) -> Answer needs { std.sys.Fs } fails { Failure } {
+    let name = args.required_string(["apk"])?
+    let scopes = args.optional_string_list("scopes")? ?? []
+    let (path, dex_count, class_count) = ctx.repo.with_apk(name) { a => .Ok((a.path.clone(), a.entries.len(), a.sorted.len())) }?
+    let text = "OK: loaded $path into the in-memory cache ($dex_count dex files, $class_count classes)"
+    if scopes.len() > 0 { text.push("\nnote: scopes are ignored by the native daemon: ${std.text.join(scopes, ", ")}") }
+    let o = Obj.new()
+    o.text("apk", path)
+    o.text("status", "OK")
+    o.texts("ignored_scopes", scopes)
+    o.text("message", text)
+    answer(o.done(), text)
+}

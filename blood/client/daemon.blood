@@ -1,0 +1,137 @@
+namespace dexscope
+
+priv const MAX_RESPONSE_BYTES: u64 = 67108864
+
+pub struct Response { pub ok: bool, pub body: str, pub detail: str }
+
+priv fn env(name: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? "" }
+
+priv fn home() -> str needs { std.sys.Env } { std.sys.Env.var("HOME") ?? "." }
+
+priv fn socket_paths() -> Vec<str> needs { std.sys.Env } {
+    let configured = env("DEXSCOPE_SOCKET").trim()
+    if configured != "" { return [configured] }
+    let user = std.sys.Env.var("USER") ?? "default"
+    ["/tmp/dexscope-$user.sock", "/tmp/dexscope.sock"]
+}
+
+priv fn is_live(path: str) -> bool needs { std.sys.Net, std.sys.Unix } {
+    if (try std.sys.Unix.connect(path)) is .Ok(fd) {
+        std.sys.Net.close_quiet(move fd)
+        return true
+    }
+    false
+}
+
+priv fn any_live() -> bool needs { std.sys.Env, std.sys.Net, std.sys.Unix } {
+    for path in socket_paths() { if is_live(path) { return true } }
+    false
+}
+
+/// Sends one request line and reads the reply until the daemon closes the connection. `timeout`
+/// bounds each wait for more bytes.
+priv fn exchange(path: str, payload: str, timeout: u64) -> str
+needs { std.sys.Net, std.sys.Poll, std.sys.Unix } fails { std.sys.IoError, Fail } {
+    let fd = std.sys.Unix.connect(path)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, payload)?
+    std.sys.Net.shutdown_write(fd)?
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller)?
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    let reply = std.bytes.Bytes.new()
+    let events: Vec<std.sys.PollEvent> = []
+    while true {
+        events.clear()
+        if std.sys.Poll.wait(mut poller, mut events, .Some(timeout * 1000000))? == 0 { fail bad("timed out waiting for the daemon") }
+        if std.sys.Net.recv(fd, mut reply)? == 0 { break }
+        if reply.len() > MAX_RESPONSE_BYTES {
+            fail bad("daemon response exceeds the maximum supported wire size of $MAX_RESPONSE_BYTES bytes")
+        }
+    }
+    let text = std.bytes.Bytes.into_str(move reply) catch { std.Malformed { .. } => fail bad("non-UTF8 daemon output") }
+    if text.trim() == "" { fail bad("daemon returned empty response") }
+    text
+}
+
+priv fn decode(raw: str) -> Response {
+    let line_end = index_of(raw, "\n") ?? raw.len()
+    let first = raw[0..line_end].clone()
+    if first.starts_with("OK ") || first.starts_with("ERR ") {
+        let parts = std.text.split_whitespace(first)
+        if parts.len() >= 2 {
+            if parse_int(parts[1], 10) is .Some(code) {
+                let body = raw[std.num.min(line_end + 1, raw.len())..raw.len()].clone()
+                if code < 400 { return Response { ok: true, body, detail: "" } }
+                let detail = std.text.join(parts.slice(2, parts.len()), " ")
+                if detail == "" { detail = body.trim() }
+                if detail == "" { detail = "error status $code" }
+                return Response { ok: false, body, detail }
+            }
+        }
+    }
+    let text = raw.trim()
+    if json_of(text) is .Some(root) {
+        if (json_at(root, ["ok"]) is .Some(ok)) && ok.as_bool() == .Some(false) {
+            let detail = "daemon returned an error"
+            if json_at(root, ["error", "message"]) is .Some(m) { detail = m.as_str() ?? detail }
+            return Response { ok: false, body: text, detail }
+        }
+    }
+    Response { ok: true, body: raw.trim_end(), detail: "" }
+}
+
+priv fn json_of(text: str) -> Option<std.json.Value> {
+    if !text.starts_with("{") { return .None }
+    (try std.json.Value.parse(text)).ok()
+}
+
+priv fn json_at(root: std.json.Value, path: [str]) -> Option<std.json.Value> {
+    let node = root.clone()
+    for key in path {
+        let next: Option<std.json.Value> = if node.get_view(key) is .Some(v) { .Some(v.to_owned()) } else { .None }
+        let .Some(v) = next else { return .None }
+        node = v
+    }
+    .Some(node)
+}
+
+priv fn ask(payload: str, timeout: u64) -> Option<Response>
+needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Unix } {
+    for path in socket_paths() {
+        let raw = exchange(path, payload, timeout) catch { std.sys.IoError { .. } | Fail { .. } => "" }
+        if raw != "" { return .Some(decode(raw)) }
+    }
+    .None
+}
+
+/// Sends a request, starting the daemon when none answers. `timeout` is in milliseconds.
+pub fn execute(r: Request, timeout: u64) -> Response
+needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Unix } fails { Fail } {
+    let payload = r.encode()
+    if ask(payload, timeout) is .Some(reply) { return reply }
+    spawn_daemon()?
+    let .Some(reply) = ask(payload, timeout) else { fail bad("daemon socket is unavailable") }
+    reply
+}
+
+priv fn spawn_daemon() -> ()
+needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Unix } fails { Fail } {
+    let socket = socket_paths()[0].clone()
+    let own = std.sys.Process.self_path() catch {
+        std.sys.IoError { kind, .. } => fail bad("cannot locate dexscope executable to auto-start daemon: ${kind.message()}")
+    }
+    let command = std.sys.command(own)
+    command.args = ["server", "--socket", socket.clone()]
+    let log = server.private_log(home(), "daemon.log") catch { std.sys.IoError { .. } => .Null }
+    server.detach(command, log, false) catch {
+        std.sys.IoError { kind, .. } => fail bad("failed to spawn daemon: ${kind.message()}")
+    }
+    let seconds = parse_int(env("DEXSCOPE_STARTUP_TIMEOUT"), 10) ?? 25
+    let deadline = std.sys.Clock.now() + std.num.max(seconds, 0).to_u64() * 1000000000
+    while std.sys.Clock.now() < deadline {
+        if is_live(socket) { return }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    fail bad("daemon did not open socket within startup timeout")
+}

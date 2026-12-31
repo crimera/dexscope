@@ -1,0 +1,25 @@
+namespace server
+
+/// A value made on first use and shared by every request after that. Owners close it.
+pub struct Lazy<T: std.Portable + std.Shareable> { priv made: std.sync.Mutex<Vec<std.sync.Shared<T>>> }
+
+pub fn Lazy.new<T: std.Portable + std.Shareable>() -> Lazy<T> {
+    Lazy { made: std.sync.Mutex.new(Vec.new_linear<std.sync.Shared<T>>()) }
+}
+
+pub fn Lazy.close<T: std.Portable + std.Shareable>(move l: Lazy<T>) {
+    let Lazy { made } = move l
+    Vec.drain_with(std.sync.Mutex.into_inner(move made)) { move s => std.sync.Shared.release(move s) }
+}
+
+/// Runs `f` on the value. Only `make` runs under the lock, so requests that use the value do not wait
+/// for each other.
+pub fn Lazy.with<T: std.Portable + std.Shareable, R>(l: Lazy<T>, make: () -> T from { make }, f: (T) -> R from { f }) -> R {
+    let shared = l.made.with { mut made =>
+        if made.len_linear() == 0 { made.push_linear(std.sync.Shared.new(make())) }
+        made.view_linear()[0].share()
+    }
+    let result = shared.with(f)
+    std.sync.Shared.release(move shared)
+    result
+}

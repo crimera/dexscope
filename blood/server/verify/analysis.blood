@@ -1,0 +1,889 @@
+namespace server
+
+const MAX_DIAGNOSTICS: u64 = 64
+const MAX_FLOW_STATES: u64 = 65536
+
+@derive(Copy, Eq)
+pub enum VerifyStatus { Valid, Invalid, Inconclusive }
+
+pub fn VerifyStatus.name(s: VerifyStatus) -> str {
+    match s { .Valid => "VALID", .Invalid => "INVALID", .Inconclusive => "INCONCLUSIVE" }
+}
+
+/// A finding about a method, at an instruction or about the whole of it.
+pub struct Diagnostic {
+    pub code: str,
+    /// An error, or else a warning about something this verifier does not model.
+    pub error: bool,
+    pub index: Option<i64> = .None,
+    pub offset: Option<i64> = .None,
+    pub register: Option<i64> = .None,
+    pub message: str,
+}
+
+pub struct MethodResult {
+    pub class: str,
+    pub signature: str,
+    pub status: VerifyStatus,
+    pub instructions: u64,
+    pub registers: u32,
+    pub diagnostics: Vec<Diagnostic>,
+    /// Whether the checks before the type flow ran to the end, and whether the type flow did.
+    pub checked: bool,
+    pub flow_checked: bool,
+}
+
+/// When a request must stop, on the monotonic clock.
+@derive(Copy)
+pub struct Deadline { at: u64 }
+
+/// The deadline passed during `stage`.
+pub struct TimedOut { pub stage: str }
+
+pub fn Deadline.after(millis: i64) -> Deadline needs { std.sys.Clock } {
+    Deadline { at: std.sys.Clock.now() + millis.to_u64() * 1000000 }
+}
+
+pub fn Deadline.check(d: Deadline, stage: str) -> () needs { std.sys.Clock } fails { TimedOut } {
+    if std.sys.Clock.now() >= d.at { fail TimedOut { stage: stage.clone() } }
+}
+
+/// Looks at the clock only on every 1024th step.
+pub fn Deadline.check_every(d: Deadline, step: u64, stage: str) -> () needs { std.sys.Clock } fails { TimedOut } {
+    if step % 1024 == 0 { d.check(stage)? }
+}
+
+/// A problem that ends the verification of a method.
+priv struct Stop { d: Diagnostic }
+
+/// The result for a method whose verification could not go on.
+priv fn stopped(m: Subject, instructions: u64, registers: u32, move d: Diagnostic, status: VerifyStatus) -> MethodResult {
+    MethodResult {
+        class: m.class.clone(), signature: m.signature.clone(), status, instructions, registers,
+        diagnostics: [move d], checked: false, flow_checked: false,
+    }
+}
+
+pub fn timeout_result(class: str, signature: str, stage: str, instructions: u64, registers: u32) -> MethodResult {
+    let m = Subject { class: class.clone(), signature: signature.clone() }
+    let message = "Verification exceeded its bounded timeout while $stage."
+    stopped(m, instructions, registers, Diagnostic { code: "VERIFIER_TIMEOUT", error: false, message }, .Inconclusive)
+}
+
+priv struct Subject { class: str, signature: str }
+
+/// The instructions of a method with their code offsets, all with registers inside the frame.
+priv struct Walked { insns: Vec<VInsn>, offsets: Vec<i64>, registers: u32 }
+
+priv fn problem(i: u64, offset: Option<i64>, register: Option<i64>, code: str, message: str) -> Stop {
+    Stop { d: Diagnostic { code: code.clone(), error: true, index: .Some(i.to_i64()), offset, register, message: message.clone() } }
+}
+
+/// Reads all instructions into `w`, which holds the ones before a problem when this fails.
+priv fn walk_code(
+    d: [u8], code: u64, name: str, deadline: Deadline, mut w: Walked,
+) -> () needs { std.sys.Clock } fails { Stop, TimedOut, Failure } {
+    let at = code + 16
+    let end = at + read_u32(d, code + 12)?.to_u64() * 2
+    let offset: i64 = 0
+    while at < end {
+        let i = w.insns.len()
+        deadline.check_every(i, "walking instruction stream")?
+        let insn = decode_one(d, at)?
+        let unreadable = "Could not walk the instruction stream:"
+        if insn.walk_error() is .Some(message) {
+            fail problem(i, .Some(offset), .None, "DEX_INSTRUCTION_UNREADABLE", "$unreadable ${safe_message(message)}")
+        }
+        if insn.units < 0 || end - at < insn.units.to_u64() * 2 {
+            let message = "The last instruction in method $name is truncated"
+            fail problem(i, .Some(offset), .None, "DEX_INSTRUCTION_UNREADABLE", "$unreadable ${safe_message(message)}")
+        }
+        if insn.unknown {
+            let message = "nop is not verifiable; verification is inconclusive."
+            fail Stop { d: Diagnostic { code: "UNKNOWN_OPCODE", error: false, index: .Some(i.to_i64()), offset: .Some(offset), message } }
+        }
+        if insn.op == 0x300 && insn.size != 1 && insn.size != 2 && insn.size != 4 && insn.size != 8 {
+            fail problem(i, .Some(offset), .None, "INVALID_PAYLOAD", "Array element width ${insn.size} is invalid.")
+        }
+        check_registers(insn, i, w.registers)?
+        w.insns.push(insn)
+        w.offsets.push(offset)
+        at = at + insn.units.to_u64() * 2
+        offset = offset + insn.units.to_i64()
+        if offset > 0x7fffffff {
+            fail problem(
+                i, .Some(offset - insn.units.to_i64()), .None, "CODE_OFFSET_OVERFLOW", "Instruction offset or index overflowed.",
+            )
+        }
+    }
+}
+
+priv fn check_registers(insn: VInsn, i: u64, count: u32) -> () fails { Stop } {
+    let name = insn.info.smali()
+    if insn.shape == .Five && insn.count > 5 {
+        fail problem(i, .None, .None, "REGISTER_COUNT_INVALID", "$name has register count ${insn.count}.")
+    }
+    let outside = "outside register count $count."
+    if insn.shape == .Range {
+        let start = insn.regs[0]
+        let end = start.to_i64() + insn.count.to_i64()
+        if end > count.to_i64() {
+            let message = "$name references v$start..v${end - 1} $outside"
+            fail problem(i, .None, .Some(start.to_i64()), "REGISTER_OUT_OF_RANGE", message)
+        }
+        return
+    }
+    for k in 0..insn.register_count() {
+        let r = insn.regs[k]
+        if r >= count { fail problem(i, .None, .Some(r.to_i64()), "REGISTER_OUT_OF_RANGE", "$name references v$r $outside") }
+    }
+}
+
+/// The successors of instruction `i` are `to[from[i]..from[i + 1]]`.
+priv struct Edges { from: Vec<u64>, to: Vec<u64> }
+
+priv fn insn_at(w: Walked, offset: i64) -> Option<u64> {
+    .Some(w.offsets.binary_search(offset) catch { std.NotFound {} => return .None })
+}
+
+priv fn code_offset(w: Walked, i: u64, relative: i32) -> i64 fails { Failure } {
+    let to = w.offsets[i] + relative.to_i64()
+    if to < -2147483648 || to > 2147483647 { fail internal_error("integer overflow") }
+    to
+}
+
+priv fn branch_problem(w: Walked, i: u64, code: str, message: str) -> Stop {
+    problem(i, .Some(w.offsets[i]), .None, code, message)
+}
+
+priv fn branch_target(w: Walked, i: u64, allow_payload: bool) -> u64 fails { Stop, Failure } {
+    let name = w.insns[i].info.smali()
+    let to = code_offset(w, i, w.insns[i].branch ?? 0)?
+    let .Some(target) = insn_at(w, to) else {
+        fail branch_problem(w, i, "BRANCH_TARGET_INVALID", "$name targets code offset $to, which is not an instruction boundary.")
+    }
+    if !allow_payload && w.insns[target].is_payload() { fail payload_target(w, i, to) }
+    target
+}
+
+priv fn payload_target(w: Walked, i: u64, to: i64) -> Stop {
+    let message = "${w.insns[i].info.smali()} targets non-executable payload data at code offset $to."
+    branch_problem(w, i, "BRANCH_TARGET_PAYLOAD", message)
+}
+
+priv fn build_edges(d: [u8], w: Walked, deadline: Deadline) -> Edges needs { std.sys.Clock } fails { Stop, TimedOut, Failure } {
+    let count = w.insns.len()
+    let e = Edges { from: Vec.with_capacity<u64>(count + 1), to: Vec.with_capacity<u64>(count + 16) }
+    // The last switch that has each instruction as a case, plus one.
+    let listed: Vec<u64> = []
+    for i in 0..count {
+        deadline.check_every(i, "building control-flow successors")?
+        e.from.push(e.to.len())
+        let op = w.insns[i].op
+        if op_is_return(op) || op == 0x27 || op >= 0x100 { continue }
+        if op_is_switch(op) {
+            let at = code_offset(w, i, w.insns[i].branch ?? 0)?
+            let .Some(payload) = insn_at(w, at) else {
+                fail branch_problem(w, i, "BRANCH_TARGET_INVALID", "Switch payload offset $at is not an instruction boundary.")
+            }
+            if w.insns[payload].op != 0x100 && w.insns[payload].op != 0x200 {
+                fail branch_problem(w, i, "SWITCH_PAYLOAD_INVALID", "Switch target $at is not a switch payload.")
+            }
+            if listed.len() == 0 { listed = Vec.filled<u64>(count, 0) }
+            for case in switch_offsets(d, w.insns[payload])? {
+                let to = code_offset(w, i, case)?
+                let .Some(target) = insn_at(w, to) else {
+                    let message = "Switch case targets code offset $to, which is not an instruction boundary."
+                    fail branch_problem(w, i, "BRANCH_TARGET_INVALID", message)
+                }
+                if w.insns[target].is_payload() { fail payload_target(w, i, to) }
+                if listed[target] == i + 1 { continue }
+                listed[target] = i + 1
+                e.to.push(target)
+            }
+            continue
+        }
+        let target = count
+        if op_is_goto(op) || op_is_if(op) {
+            target = branch_target(w, i, false)?
+            e.to.push(target)
+            if op_is_goto(op) { continue }
+        } else if op == 0x26 {
+            let payload = branch_target(w, i, true)?
+            if w.insns[payload].op != 0x300 {
+                let message = "fill-array-data targets offset ${w.offsets[payload]}, which is not an array payload."
+                fail branch_problem(w, i, "ARRAY_PAYLOAD_INVALID", message)
+            }
+        }
+        let next = i + 1
+        while next < count && w.insns[next].is_payload() { next = next + 1 }
+        if next < count && next != target { e.to.push(next) }
+    }
+    e.from.push(e.to.len())
+    e
+}
+
+/// The diagnostics so far, each kept once. Those of an instruction form a list through `next`,
+/// from `first`, where zero ends it.
+priv struct Collector { all: Vec<Diagnostic>, next: Vec<u64>, first: Vec<u64> }
+
+priv fn note(mut c: Collector, i: u64, offset: i64, register: Option<i64>, error: bool, code: str, message: str) {
+    let k = c.first[i]
+    while k != 0 {
+        let d = c.all[k - 1]
+        if d.register == register && d.code == code && d.message == message { return }
+        k = c.next[k - 1]
+    }
+    c.all.push(Diagnostic {
+        code: code.clone(), error, index: .Some(i.to_i64()), offset: .Some(offset), register, message: message.clone(),
+    })
+    c.next.push(c.first[i])
+    c.first[i] = c.all.len()
+}
+
+priv fn note_method(mut c: Collector, code: str, message: str) {
+    c.all.push(Diagnostic { code: code.clone(), error: false, message: message.clone() })
+    c.next.push(0)
+}
+
+@derive(Copy, Eq)
+priv enum VKind {
+    Uninitialized, Unknown, Conflict, Zero, Const32, Int, Float, Const64, Const64High, Long, LongHigh, Double, DoubleHigh,
+    Reference, Null, Void,
+}
+
+/// What a register holds. `ty` and `skip` say which type a reference has: the descriptor of `ty`
+/// without its first `skip` characters, or `NO_INDEX` when that is not known.
+@derive(Copy)
+priv struct VValue { kind: VKind, ty: u32, skip: u32 }
+
+// Types that a method may use without its DEX file naming them.
+priv const TY_THROWABLE: u32 = 0xfffffffe
+priv const TY_STRING: u32 = 0xfffffffd
+priv const TY_CLASS: u32 = 0xfffffffc
+
+priv fn plain(kind: VKind) -> VValue { VValue { kind, ty: dex.NO_INDEX, skip: 0 } }
+priv fn object(ty: u32) -> VValue { VValue { kind: .Reference, ty, skip: 0 } }
+
+priv fn descriptor(v: view.Dex, x: VValue) -> [u8] {
+    match x.ty {
+        TY_THROWABLE => return "Ljava/lang/Throwable;"
+        TY_STRING => return "Ljava/lang/String;"
+        TY_CLASS => return "Ljava/lang/Class;"
+        _ => {}
+    }
+    let all = v.type_bytes(x.ty)
+    all[std.num.min(x.skip.to_u64(), all.len())..all.len()]
+}
+
+priv fn same_type(v: view.Dex, a: VValue, b: VValue) -> bool {
+    if a.ty == b.ty && a.skip == b.skip { return true }
+    if a.ty == dex.NO_INDEX || b.ty == dex.NO_INDEX { return false }
+    std.bytes.eq(descriptor(v, a), descriptor(v, b))
+}
+
+priv fn same_value(v: view.Dex, a: VValue, b: VValue) -> bool { a.kind == b.kind && same_type(v, a, b) }
+
+priv fn is_object_type(name: [u8]) -> bool { name.len() > 0 && (name[0] == 'L' || name[0] == '[') }
+
+/// What a value of a type is.
+priv fn value_of_type(v: view.Dex, ty: u32) -> VValue {
+    let name = v.type_bytes(ty)
+    if is_object_type(name) { object(ty) } else { plain(primitive_kind(name)) }
+}
+
+priv fn primitive_kind(name: [u8]) -> VKind {
+    if name.len() != 1 { return .Int }
+    match name[0] { 'V' => .Void, 'F' => .Float, 'J' => .Long, 'D' => .Double, _ => .Int }
+}
+
+priv fn merge_values(v: view.Dex, l: VValue, r: VValue) -> VValue {
+    if same_value(v, l, r) { return l }
+    if l.kind == .Unknown || r.kind == .Unknown { return plain(.Unknown) }
+    if l.kind == .Reference && r.kind == .Reference { return object(dex.NO_INDEX) }
+    if widens(l.kind, r.kind) { return r }
+    if widens(r.kind, l.kind) { return l }
+    plain(.Conflict)
+}
+
+/// Whether a value of kind `from` can also be read as the more specific kind `to`.
+priv fn widens(from: VKind, to: VKind) -> bool {
+    match from {
+        .Zero => to is .Int | .Float | .Const32 | .Reference | .Null
+        .Const32 => to is .Int | .Float
+        .Const64 => to is .Long | .Double
+        .Const64High => to is .LongHigh | .DoubleHigh
+        .Null => to == .Reference
+        _ => false
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Want { Any32, Any64, Int, Float, Long, Double, Reference }
+
+priv fn want_name(w: Want) -> str {
+    match w {
+        .Any32 => "any_primitive_32"
+        .Any64 => "any_primitive_64"
+        .Int => "int"
+        .Float => "float"
+        .Long => "long"
+        .Double => "double"
+        .Reference => "reference"
+    }
+}
+
+/// The state while one instruction runs. `pending` is what an invoke left for `move-result`, or
+/// `Void`.
+priv struct Step { regs: Vec<VValue>, pending: VValue, i: u64, offset: i64 }
+
+priv fn mismatch(mut c: Collector, s: Step, register: Option<i64>, message: str) {
+    note(mut c, s.i, s.offset, register, true, "REGISTER_TYPE_MISMATCH", message)
+}
+
+priv fn unmodeled(mut c: Collector, s: Step, message: str) { warn(mut c, s, "REFERENCE_ASSIGNABILITY_UNMODELED", message) }
+priv fn warn(mut c: Collector, s: Step, code: str, message: str) { note(mut c, s.i, s.offset, .None, false, code, message) }
+
+/// Checks that register `r` holds what an instruction reads from it.
+priv fn check(mut c: Collector, s: Step, insn: VInsn, r: u32, want: Want) {
+    let at = r.to_u64()
+    if at >= s.regs.len() { return }
+    let kind = s.regs[at].kind
+    let next: VKind = if at + 1 < s.regs.len() { s.regs[at + 1].kind } else { .Void }
+    let found = match kind {
+        .Zero => {
+            if want != .Long && want != .Double { return }
+            "a 32-bit zero"
+        }
+        .Const32 => {
+            if want is .Int | .Float | .Any32 { return }
+            "a 32-bit primitive constant"
+        }
+        .Int => {
+            if want is .Int | .Any32 { return }
+            "an int-like value"
+        }
+        .Float => {
+            if want is .Float | .Any32 { return }
+            "a float"
+        }
+        .Const64 => {
+            if want is .Long | .Double | .Any64 { return check_high(mut c, s, r, next is .Const64High | .LongHigh | .DoubleHigh) }
+            "a 64-bit primitive constant"
+        }
+        .Long => {
+            if want is .Long | .Any64 { return check_high(mut c, s, r, next == .LongHigh) }
+            "a wide long value"
+        }
+        .Double => {
+            if want is .Double | .Any64 { return check_high(mut c, s, r, next == .DoubleHigh) }
+            "a wide double value"
+        }
+        .Reference | .Null => {
+            if want == .Reference { return }
+            ""
+        }
+        _ => ""
+    }
+    let register: Option<i64> = .Some(r.to_i64())
+    let name = insn.info.smali()
+    let message = match kind {
+        .Uninitialized => "Register v$r is read before it is initialized."
+        .Conflict => "Register v$r has incompatible types at this control-flow join."
+        .Unknown => {
+            let message = "Register v$r has an unknown type before $name."
+            return note(mut c, s.i, s.offset, register, false, "REGISTER_TYPE_UNKNOWN", message)
+        }
+        .Reference | .Null => "$name expects a primitive value in v$r but found a reference."
+        .Const64High => "Register v$r is the high word of a wide constant, not a standalone value."
+        .LongHigh => "Register v$r is the high word of a wide long value, not a standalone value."
+        .DoubleHigh => "Register v$r is the high word of a wide double value, not a standalone value."
+        .Void => "Register v$r contains no value."
+        _ => "$name expects ${want_name(want)} in v$r but found $found."
+    }
+    mismatch(mut c, s, register, message)
+}
+
+priv fn check_high(mut c: Collector, s: Step, r: u32, good: bool) {
+    if !good { mismatch(mut c, s, .Some(r.to_i64() + 1), "Wide value at v$r has an invalid high word.") }
+}
+
+priv fn write(mut c: Collector, mut s: Step, r: u32, value: VValue, wide: bool) {
+    let at = r.to_u64()
+    if at + (if wide { 1u64 } else { 0 }) >= s.regs.len() {
+        mismatch(mut c, s, .Some(r.to_i64()), "Register write exceeds the method register count.")
+        return
+    }
+    s.regs[at] = value
+    if wide {
+        s.regs[at + 1] = plain(match value.kind { .Double => .DoubleHigh, .Const64 => .Const64High, _ => .LongHigh })
+    }
+}
+
+priv fn invalid_index(kind: str, index: u32, size: u32) -> Failure {
+    internal_error("Invalid $kind index $index, not in [0, $size)")
+}
+
+/// How many entries the pool of a reference has, and what messages call an entry.
+pub fn pool_size(v: view.Dex, kind: ReferenceKind) -> (u32, str) {
+    match kind {
+        .String => (v.string_count, "string")
+        .Type => (v.type_count, "type")
+        .Field => (v.field_count, "field")
+        .Method => (v.method_count, "method")
+        .MethodProto => (v.proto_count, "method proto")
+        .MethodHandle => (v.handle_count, "method handle")
+        .CallSite => (v.call_site_count, "call site")
+        .None => (0, "")
+    }
+}
+
+/// Fails when an instruction's reference is not in its pool.
+pub fn check_reference(v: view.Dex, insn: VInsn) -> () fails { Failure } {
+    let (size, name) = pool_size(v, insn.reference)
+    if insn.index >= size { fail invalid_index(name, insn.index, size) }
+}
+
+priv fn reference_into(v: view.Dex, insn: VInsn, kind: ReferenceKind) -> Option<u32> fails { Failure } {
+    if insn.reference != kind { return .None }
+    check_reference(v, insn)?
+    .Some(insn.index)
+}
+
+/// Runs one instruction: checks what it reads, then updates the registers in `s`.
+priv fn execute(v: view.Dex, insn: VInsn, returns: u32, mut s: Step, mut c: Collector) -> () fails { Failure } {
+    let op = insn.op
+    let n = insn.register_count()
+    let r0 = if n > 0 { insn.register(0) } else { 0 }
+    let r1 = if n > 1 { insn.register(1) } else { 0 }
+    let pending = s.pending
+    s.pending = plain(.Void)
+    if op_in(op, 0x01, 0x03) {
+        check(mut c, s, insn, r1, .Any32)
+        write(mut c, mut s, r0, s.regs[r1.to_u64()], false)
+    } else if op_in(op, 0x04, 0x06) {
+        let double = s.regs[r1.to_u64()].kind == .Double
+        check(mut c, s, insn, r1, if double { .Double } else { .Long })
+        write(mut c, mut s, r0, plain(if double { .Double } else { .Long }), true)
+    } else if op_in(op, 0x07, 0x09) {
+        check(mut c, s, insn, r1, .Reference)
+        write(mut c, mut s, r0, VValue { kind: .Reference, ..s.regs[r1.to_u64()] }, false)
+    } else if op_in(op, 0x0a, 0x0c) {
+        move_result(mut c, mut s, op, r0, pending)
+    } else if op == 0x0d {
+        write(mut c, mut s, r0, object(TY_THROWABLE), false)
+    } else if op_is_return(op) {
+        check_return(v, insn, returns, r0, s, mut c)
+    } else if op == 0x1a || op == 0x1b {
+        write(mut c, mut s, r0, object(TY_STRING), false)
+    } else if op == 0x1c {
+        write(mut c, mut s, r0, object(TY_CLASS), false)
+    } else if op_in(op, 0x16, 0x19) {
+        write(mut c, mut s, r0, plain(.Const64), true)
+    } else if op_in(op, 0x12, 0x15) || op == 0xfe || op == 0xff {
+        write(mut c, mut s, r0, plain(if (insn.literal ?? 1) == 0 { .Zero } else { .Const32 }), false)
+    } else if op == 0x22 {
+        write(mut c, mut s, r0, object(reference_into(v, insn, .Type)? ?? dex.NO_INDEX), false)
+    } else if op == 0x23 {
+        check(mut c, s, insn, r1, .Int)
+        write(mut c, mut s, r0, object(dex.NO_INDEX), false)
+    } else if op == 0x24 || op == 0x25 {
+        filled_array(v, insn, mut s, mut c)?
+    } else if op == 0x1f {
+        check(mut c, s, insn, r0, .Reference)
+        write(mut c, mut s, r0, object(reference_into(v, insn, .Type)? ?? dex.NO_INDEX), false)
+    } else if op == 0x20 || op == 0x21 {
+        check(mut c, s, insn, r1, .Reference)
+        write(mut c, mut s, r0, plain(.Int), false)
+    } else if op == 0x27 {
+        check(mut c, s, insn, r0, .Reference)
+        unmodeled(mut c, s, "Throwable hierarchy is not modeled.")
+    } else if op == 0x1d || op == 0x1e || op == 0x26 {
+        check(mut c, s, insn, r0, .Reference)
+    } else if op_in(op, 0x52, 0x6d) || op_in(op, 0xe3, 0xeb) || op_in(op, 0xf2, 0xf7) {
+        access_field(v, insn, mut s, mut c)?
+    } else if op_is_invoke(op) && op < 0xfa {
+        invoke(v, insn, mut s, mut c)?
+    } else if op_in(op, 0x44, 0x4a) {
+        array_get(v, insn, mut s, mut c)
+        unmodeled(mut c, s, "Array component compatibility is not modeled.")
+    } else if op_in(op, 0x4b, 0x51) {
+        check(mut c, s, insn, r1, .Reference)
+        check(mut c, s, insn, insn.regs[2], .Int)
+        check(mut c, s, insn, r0, if op == 0x4d { .Reference } else if op == 0x4c { .Any64 } else { .Any32 })
+        unmodeled(mut c, s, "Array component compatibility is not modeled.")
+    } else if op_is_if(op) {
+        check_test(insn, r0, r1, s, mut c)
+    } else if op_is_switch(op) {
+        check(mut c, s, insn, r0, .Int)
+    } else if op_in(op, 0x2d, 0x31) {
+        let want: Want = if op <= 0x2e { .Float } else if op <= 0x30 { .Double } else { .Long }
+        check(mut c, s, insn, r1, want)
+        check(mut c, s, insn, insn.regs[2], want)
+        write(mut c, mut s, r0, plain(.Int), false)
+    } else if op_in(op, 0x7b, 0xe2) {
+        let (from, to) = operator_kinds(op)
+        // Long shifts take an int as their amount.
+        let shift = op_in(op, 0xa3, 0xa5) || op_in(op, 0xc3, 0xc5)
+        if op_is_2addr(op) { check(mut c, s, insn, r0, from) }
+        check(mut c, s, insn, r1, if shift && op_is_2addr(op) { .Int } else { from })
+        if n > 2 { check(mut c, s, insn, insn.regs[2], if shift { .Int } else { from }) }
+        write(mut c, mut s, r0, plain(to), to is .Long | .Double)
+    } else if op == 0xed {
+        note(
+            mut c, s.i, s.offset, .None, true, "VERIFICATION_ERROR_INSTRUCTION",
+            "DEX contains an explicit verification-error instruction.",
+        )
+    } else if op != 0 && !op_is_goto(op) && op < 0x100 {
+        warn(mut c, s, "UNSUPPORTED_OPCODE", "Type semantics for ${insn.info.smali()} are not modeled; verification is inconclusive.")
+    }
+}
+
+/// What a unary or binary operator reads and writes.
+priv fn operator_kinds(op: u16) -> (Want, VKind) {
+    match op {
+        0x7b | 0x7c => return (.Int, .Int)
+        0x7d | 0x7e => return (.Long, .Long)
+        0x7f => return (.Float, .Float)
+        0x80 => return (.Double, .Double)
+        _ => {}
+    }
+    if op_in(op, 0x81, 0x8f) {
+        let want: Want = if op <= 0x83 || op >= 0x8d { .Int } else if op <= 0x86 { .Long } else if op <= 0x89 { .Float } else { .Double }
+        let kind: VKind = match op {
+            0x81 | 0x88 | 0x8b => .Long
+            0x82 | 0x85 | 0x8c => .Float
+            0x83 | 0x86 | 0x89 => .Double
+            _ => .Int
+        }
+        return (want, kind)
+    }
+    if op_in(op, 0x9b, 0xa5) || op_in(op, 0xbb, 0xc5) { return (.Long, .Long) }
+    if op_in(op, 0xa6, 0xaa) || op_in(op, 0xc6, 0xca) { return (.Float, .Float) }
+    if op_in(op, 0xab, 0xaf) || op_in(op, 0xcb, 0xcf) { return (.Double, .Double) }
+    (.Int, .Int)
+}
+
+priv fn move_result(mut c: Collector, mut s: Step, op: u16, r: u32, value: VValue) {
+    let register: Option<i64> = .Some(r.to_i64())
+    if op == 0x0a {
+        if value.kind == .Void { return mismatch(mut c, s, register, "move-result has no preceding 32-bit result.") }
+        if !(value.kind is .Int | .Float | .Zero | .Const32) {
+            mismatch(mut c, s, .None, "move-result received a non-32-bit primitive result.")
+        }
+        write(mut c, mut s, r, value, false)
+    } else if op == 0x0c {
+        if !(value.kind is .Reference | .Null | .Zero) {
+            return mismatch(mut c, s, register, "move-result-object has no preceding reference result.")
+        }
+        write(mut c, mut s, r, VValue { kind: .Reference, ..value }, false)
+    } else {
+        if !(value.kind is .Long | .Double) {
+            return mismatch(mut c, s, register, "move-result-wide has no preceding wide result.")
+        }
+        write(mut c, mut s, r, value, true)
+    }
+}
+
+priv fn check_return(v: view.Dex, insn: VInsn, returns: u32, r: u32, s: Step, mut c: Collector) {
+    let ty = v.type_bytes(returns)
+    let kind = value_of_type(v, returns).kind
+    let op = insn.op
+    let register: Option<i64> = if insn.shape == .None { .None } else { .Some(r.to_i64()) }
+    let good = match op {
+        0x0f => !(kind is .Void | .Reference | .Long | .Double)
+        0x10 => kind is .Long | .Double
+        0x11 => kind == .Reference
+        _ => kind == .Void
+    }
+    if !good {
+        let message = "${insn.info.smali()} is incompatible with method return type ${view.text(ty)}."
+        mismatch(mut c, s, register, message)
+    } else if op == 0x0f {
+        check(mut c, s, insn, r, if kind == .Float { .Float } else { .Int })
+    } else if op == 0x10 {
+        check(mut c, s, insn, r, if kind == .Double { .Double } else { .Long })
+    } else if op == 0x11 {
+        check(mut c, s, insn, r, .Reference)
+    }
+    if op == 0x11 { unmodeled(mut c, s, "Reference return assignability is not modeled.") }
+}
+
+/// What an argument of a kind must be.
+priv fn want_of(kind: VKind) -> Want {
+    match kind { .Reference => .Reference, .Long => .Long, .Double => .Double, .Float => .Float, _ => .Int }
+}
+
+priv fn filled_array(v: view.Dex, insn: VInsn, mut s: Step, mut c: Collector) -> () fails { Failure } {
+    let ty = reference_into(v, insn, .Type)? ?? dex.NO_INDEX
+    let name = v.type_bytes(ty)
+    if name.len() == 0 || name[0] != '[' {
+        warn(mut c, s, "FILLED_ARRAY_TYPE_UNKNOWN", "Could not resolve the filled-new-array element type.")
+    } else {
+        let element = name[1..name.len()]
+        let want: Want = if is_object_type(element) { .Reference } else { want_of(primitive_kind(element)) }
+        let k: u64 = 0
+        while k < insn.register_count() {
+            check(mut c, s, insn, insn.register(k), want)
+            k = k + if want is .Long | .Double { 2 } else { 1 }
+        }
+    }
+    if name.len() < 2 || is_object_type(name[1..name.len()]) {
+        unmodeled(mut c, s, "Filled reference-array element assignability is not modeled.")
+    }
+    s.pending = object(dex.NO_INDEX)
+}
+
+priv fn access_field(v: view.Dex, insn: VInsn, mut s: Step, mut c: Collector) -> () fails { Failure } {
+    let .Some(field) = reference_into(v, insn, .Field)? else {
+        return warn(mut c, s, "FIELD_REFERENCE_UNKNOWN", "Could not resolve the field reference.")
+    }
+    let op = insn.op
+    let instance = op_in(op, 0x52, 0x5f) || op == 0xe3 || op == 0xe4 || op_in(op, 0xe7, 0xe9)
+    let get = op_in(op, 0x52, 0x58) || op_in(op, 0x60, 0x66) || op == 0xe3 || op == 0xe5 || op == 0xe7 || op == 0xe8 || op == 0xea
+    let ty = v.field(field).ty
+    let value = value_of_type(v, ty)
+    let wide = value.kind is .Long | .Double
+    let r = insn.regs[0]
+    if instance { check(mut c, s, insn, insn.regs[1], .Reference) }
+    if instance || value.kind == .Reference { unmodeled(mut c, s, "Field receiver or value assignability is not modeled.") }
+    if get {
+        write(mut c, mut s, r, value, wide)
+    } else {
+        check(mut c, s, insn, r, if value.kind == .Reference { .Reference } else if wide { .Any64 } else { .Any32 })
+    }
+    if value.kind != .Reference {
+        if op == 0x54 || op == 0x5b || op == 0x62 || op == 0x69 || op == 0xe7 {
+            mismatch(mut c, s, .Some(r.to_i64()), "${insn.info.name()} reads/writes object field ${v.type_text(ty)}.")
+        }
+    }
+    if !wide {
+        if op == 0x53 || op == 0x5a || op == 0x61 || op == 0x68 || op_in(op, 0xe8, 0xeb) {
+            mismatch(mut c, s, .Some(r.to_i64()), "${insn.info.name()} reads/writes non-wide field ${v.type_text(ty)}.")
+        }
+    }
+}
+
+priv fn invoke(v: view.Dex, insn: VInsn, mut s: Step, mut c: Collector) -> () fails { Failure } {
+    let .Some(method) = reference_into(v, insn, .Method)? else {
+        return warn(mut c, s, "INVOKE_REFERENCE_UNKNOWN", "Could not resolve an invoke method reference.")
+    }
+    let instance = !op_is_invoke_static(insn.op)
+    let count = insn.register_count()
+    let at: u64 = 0
+    if instance {
+        if count > 0 { check(mut c, s, insn, insn.register(0), .Reference) }
+        at = 1
+    }
+    let proto = v.method(method).proto
+    let objects = instance
+    let error = "INVOKE_REGISTER_COUNT"
+    for p in v.params(proto) {
+        let kind = value_of_type(v, p).kind
+        if kind == .Reference { objects = true }
+        if at < count {
+            check(mut c, s, insn, insn.register(at), want_of(kind))
+        } else {
+            let message = "Invoke has fewer registers than the referenced method parameters."
+            note(mut c, s.i, s.offset, .None, true, error, message)
+        }
+        at = at + if kind is .Long | .Double { 2 } else { 1 }
+    }
+    if at != count {
+        let message = "Invoke register count $count does not match the referenced method's $at words."
+        note(mut c, s.i, s.offset, .None, true, error, message)
+    }
+    s.pending = value_of_type(v, v.proto(proto).ret)
+    if objects || s.pending.kind == .Reference { unmodeled(mut c, s, "Reference invoke assignability is not modeled.") }
+}
+
+priv fn array_get(v: view.Dex, insn: VInsn, mut s: Step, mut c: Collector) {
+    let array = insn.regs[1]
+    check(mut c, s, insn, array, .Reference)
+    check(mut c, s, insn, insn.regs[2], .Int)
+    let held = s.regs[array.to_u64()]
+    let name = descriptor(v, held)
+    let known = name.len() > 0 && name[0] == '['
+    if insn.op == 0x46 {
+        let element = if known { VValue { kind: .Reference, ty: held.ty, skip: held.skip + 1 } } else { object(dex.NO_INDEX) }
+        return write(mut c, mut s, insn.regs[0], element, false)
+    }
+    let element: u8 = if known && name.len() == 2 { name[1] } else { 0 }
+    if insn.op == 0x45 {
+        let kind: VKind = match element { 'D' => .Double, 'J' => .Long, _ => .Const64 }
+        return write(mut c, mut s, insn.regs[0], plain(kind), true)
+    }
+    let kind: VKind = match element { 'F' => .Float, 'I' | 'Z' | 'B' | 'S' | 'C' => .Int, _ => .Const32 }
+    write(mut c, mut s, insn.regs[0], plain(kind), false)
+}
+
+priv fn check_test(insn: VInsn, r0: u32, r1: u32, s: Step, mut c: Collector) {
+    let op = insn.op
+    if op > 0x33 && op != 0x38 && op != 0x39 {
+        check(mut c, s, insn, r0, .Int)
+        if op <= 0x37 { check(mut c, s, insn, r1, .Int) }
+        return
+    }
+    let name = insn.info.name()
+    let left = s.regs[r0.to_u64()].kind
+    if op >= 0x38 {
+        if !testable(left) { mismatch(mut c, s, .Some(r0.to_i64()), "$name requires an int-like or reference value.") }
+        return
+    }
+    let right = s.regs[r1.to_u64()].kind
+    if !testable(left) { mismatch(mut c, s, .Some(r0.to_i64()), "$name requires int-like or reference operands.") }
+    if !testable(right) { mismatch(mut c, s, .Some(r1.to_i64()), "$name requires int-like or reference operands.") }
+    let a = left is .Reference | .Null
+    let b = right is .Reference | .Null
+    if (a && right is .Int | .Const32) || (b && left is .Int | .Const32) {
+        mismatch(mut c, s, .Some(r1.to_i64()), "$name requires two primitive operands or two reference operands.")
+    }
+}
+
+priv fn testable(k: VKind) -> bool { k is .Int | .Const32 | .Reference | .Null | .Zero | .Unknown }
+
+/// The registers on entry. Parameters take the last ones.
+priv fn entry_registers(v: view.Dex, class: u32, slot: MethodSlot, registers: u32) -> Vec<VValue> fails { Stop } {
+    let regs = Vec.filled<VValue>(registers.to_u64(), plain(.Uninitialized))
+    let given: Vec<VValue> = []
+    if (slot.flags & 8) == 0 { given.push(object(class)) }
+    for p in v.params(v.method(slot.method).proto) {
+        let value = value_of_type(v, p)
+        given.push(value)
+        if value.kind is .Long | .Double { given.push(plain(if value.kind == .Double { .DoubleHigh } else { .LongHigh })) }
+    }
+    if given.len() > regs.len() {
+        let message = "Parameter registers ${given.len()} exceed register count $registers."
+        fail Stop { d: Diagnostic { code: "REGISTER_LAYOUT_INVALID", error: true, message } }
+    }
+    let base = regs.len() - given.len()
+    for i in 0..given.len() { regs[base + i] = given[i] }
+    regs
+}
+
+/// Runs the method over kinds of values until no state changes.
+priv fn type_flow(
+    v: view.Dex, w: Walked, e: Edges, returns: u32, move entry: Vec<VValue>, deadline: Deadline, mut c: Collector,
+) -> () needs { std.sys.Clock } fails { TimedOut, Failure } {
+    let count = w.insns.len()
+    if count == 0 { return }
+    // The registers before each instruction, with the pending result last. Empty until reached.
+    let states: Vec<Vec<VValue>> = Vec.with_capacity<Vec<VValue>>(count)
+    for _ in 0..count { states.push([]) }
+    entry.push(plain(.Void))
+    states[0] = move entry
+    let width = w.registers.to_u64()
+    let s = Step { regs: [], pending: plain(.Void), i: 0, offset: 0 }
+    let queue: Vec<u64> = [0]
+    let done: u64 = 0
+    while done < queue.len() {
+        deadline.check("running register type flow")?
+        if done > MAX_FLOW_STATES {
+            return note_method(mut c, "TYPE_FLOW_BOUNDED", "Type-flow state exploration reached the bounded verifier limit.")
+        }
+        let i = queue[done]
+        done = done + 1
+        s.regs.clear()
+        for r in 0..width { s.regs.push(states[i][r]) }
+        s.pending = states[i][width]
+        s.i = i
+        s.offset = w.offsets[i]
+        execute(v, w.insns[i], returns, mut s, mut c)?
+        for k in e.from[i]..e.from[i + 1] {
+            let to = e.to[k]
+            if states[to].len() == 0 {
+                let fresh = Vec.with_capacity<VValue>(width + 1)
+                for x in s.regs { fresh.push(x) }
+                fresh.push(s.pending)
+                states[to] = move fresh
+                queue.push(to)
+            } else if merge_into(v, mut states[to], s) {
+                queue.push(to)
+            }
+        }
+    }
+}
+
+/// Merges the state after an instruction into the one before a successor. Answers whether that
+/// changed it.
+priv fn merge_into(v: view.Dex, mut state: Vec<VValue>, s: Step) -> bool {
+    let changed = false
+    for r in 0..state.len() {
+        let incoming = if r < s.regs.len() { s.regs[r] } else { s.pending }
+        let old = state[r]
+        if old.kind == incoming.kind && old.ty == incoming.ty && old.skip == incoming.skip { continue }
+        let merged = merge_values(v, old, incoming)
+        if !same_value(v, old, merged) {
+            state[r] = merged
+            changed = true
+        }
+    }
+    changed
+}
+
+/// Verifies the body of one method of the class `class`, whose type is `ty`.
+pub fn verify_body(v: view.Dex, class: str, ty: u32, slot: MethodSlot, deadline: Deadline) -> MethodResult needs { std.sys.Clock } fails { TimedOut, Failure } {
+    let m = Subject { class: class.clone(), signature: v.signature(slot.method) }
+    if !slot.has_bytecode() {
+        let message = "The method has no concrete DEX code item to verify."
+        return stopped(m, 0, 0, Diagnostic { code: "NO_IMPLEMENTATION", error: false, message }, .Inconclusive)
+    }
+    let code = slot.code.to_u64()
+    let registers = read_u16(v.data, code)?.to_u32()
+    let tries = read_u16(v.data, code + 6)?
+    let w = Walked { insns: [], offsets: [], registers }
+    walk_code(v.data, code, "$class->${m.signature}", deadline, mut w) catch {
+        Stop { d } => {
+            // An unknown opcode is not wrong, but nothing after it can be read.
+            let status: VerifyStatus = if d.error { .Invalid } else { .Inconclusive }
+            return stopped(m, 0, registers, d, status)
+        }
+        TimedOut { stage } => return timeout_result(class, m.signature, stage, 0, registers)
+        _ => ?
+    }
+    let count = w.insns.len()
+    let c = Collector { all: [], next: [], first: Vec.filled<u64>(count, 0) }
+    verify_flow(v, ty, slot, w, tries, deadline, mut c) catch {
+        Stop { d } => return stopped(m, count, registers, d, .Invalid)
+        TimedOut { stage } => return timeout_result(class, m.signature, stage, count, registers)
+        _ => ?
+    }
+    let status: VerifyStatus = .Valid
+    let flow_checked = true
+    let shown: Vec<Diagnostic> = []
+    for want in [true, false] {
+        for d in c.all {
+            if d.error != want { continue }
+            if want { status = .Invalid } else if status == .Valid { status = .Inconclusive }
+            if d.code == "UNSUPPORTED_OPCODE" || d.code == "EXCEPTION_FLOW_UNMODELED" { flow_checked = false }
+            if shown.len() < MAX_DIAGNOSTICS { shown.push(d.clone()) }
+        }
+    }
+    deadline.check("finalizing method verification")?
+    MethodResult {
+        class: class.clone(), signature: m.signature.clone(), status, instructions: count, registers,
+        diagnostics: move shown, checked: true, flow_checked,
+    }
+}
+
+priv fn verify_flow(
+    v: view.Dex, ty: u32, slot: MethodSlot, w: Walked, tries: u16, deadline: Deadline, mut c: Collector,
+) -> () needs { std.sys.Clock } fails { Stop, TimedOut, Failure } {
+    if w.insns.len() == 0 { note_method(mut c, "EMPTY_CODE", "The method contains no executable instructions.") }
+    let edges = build_edges(v.data, w, deadline)?
+    for i in 0..w.insns.len() {
+        deadline.check_every(i, "validating references")?
+        let insn = w.insns[i]
+        if insn.bad_index is .Some(at) { fail small_uint_failure(at) }
+        if insn.reference == .None { continue }
+        if insn.index >= pool_size(v, insn.reference).0 {
+            let message = "${insn.info.smali()} contains an invalid reference: Invalid reference"
+            note(mut c, i, w.offsets[i], .None, true, "REFERENCE_INVALID", message)
+        }
+    }
+    if tries > 0 {
+        note_method(mut c, "EXCEPTION_FLOW_UNMODELED", "The method has exception handlers; handler register flow is not modeled by this pass.")
+    }
+    let entry = entry_registers(v, ty, slot, w.registers)?
+    type_flow(v, w, edges, v.proto(v.method(slot.method).proto).ret, move entry, deadline, mut c)?
+}

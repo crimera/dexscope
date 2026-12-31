@@ -1,0 +1,208 @@
+namespace server
+
+/// The register words that are live before and after each instruction.
+///
+/// Each set is a row of bits, one for every register the body names, in ascending order.
+pub struct LiveSets { priv names: Vec<u32>, priv words: u64, priv before: Vec<u64>, priv after: Vec<u64> }
+
+/// Backwards liveness. It repeats until nothing changes, since a back edge can make a register live
+/// at an instruction that was already visited.
+pub fn live_sets(insns: [SoundInsn]) -> LiveSets fails { BadFlow } {
+    let count = insns.len()
+    let names: Vec<u32> = []
+    for i in 0..count {
+        for s in insns[i].successors {
+            if s > count { fail BadFlow { what: "Successor $s from instruction $i is outside 0..$count" } }
+        }
+        for r in insns[i].def { names.push(r) }
+        for r in insns[i].uses { names.push(r) }
+        for p in insns[i].wide_pairs {
+            names.push(p.0)
+            names.push(p.1)
+        }
+    }
+    names.sort_unstable()
+    names.dedup()
+    let words = (names.len() + 63) / 64
+    let l = LiveSets {
+        names: move names, words,
+        before: Vec.filled<u64>(count * words, 0), after: Vec.filled<u64>(count * words, 0),
+    }
+    let defs = Vec.filled<u64>(count * words, 0)
+    let uses = Vec.filled<u64>(count * words, 0)
+    for i in 0..count {
+        mark(l, mut defs, i, insns[i].def, insns[i].wide_pairs)
+        mark(l, mut uses, i, insns[i].uses, insns[i].wide_pairs)
+    }
+    let changed = true
+    while changed {
+        changed = false
+        let i = count
+        while i > 0 {
+            i = i - 1
+            for w in 0..words {
+                let at = i * words + w
+                let out: u64 = 0
+                for s in insns[i].successors { if s < count { out = out | l.before[s * words + w] } }
+                let live = uses[at] | (out & ~defs[at])
+                if out != l.after[at] || live != l.before[at] {
+                    l.after[at] = out
+                    l.before[at] = live
+                    changed = true
+                }
+            }
+        }
+    }
+    l
+}
+
+priv fn bit_of(l: LiveSets, register: u32) -> Option<u64> {
+    .Some(l.names.binary_search(register) catch { std.NotFound {} => return .None })
+}
+
+/// Adds registers to a row, with both words of each wide pair one of them is in.
+priv fn mark(l: LiveSets, mut bits: Vec<u64>, row: u64, registers: [u32], pairs: [(u32, u32)]) {
+    for r in registers { set_bit(l, mut bits, row, r) }
+    for p in pairs {
+        let named = false
+        for r in registers { if r == p.0 || r == p.1 { named = true } }
+        if named {
+            set_bit(l, mut bits, row, p.0)
+            set_bit(l, mut bits, row, p.1)
+        }
+    }
+}
+
+priv fn set_bit(l: LiveSets, mut bits: Vec<u64>, row: u64, register: u32) {
+    if bit_of(l, register) is .Some(n) {
+        let at = row * l.words + n / 64
+        bits[at] = bits[at] | (1u64 << (n % 64))
+    }
+}
+
+priv fn row_names(l: LiveSets, bits: [u64], row: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for n in 0..l.names.len() { if (bits[row * l.words + n / 64] >> (n % 64)) & 1 == 1 { out.push(l.names[n]) } }
+    out
+}
+
+/// The registers live before instruction `i`, in ascending order.
+pub fn LiveSets.live_in(l: LiveSets, i: u64) -> Vec<u32> { row_names(l, l.before, i) }
+
+/// The registers live after instruction `i`, in ascending order.
+pub fn LiveSets.live_out(l: LiveSets, i: u64) -> Vec<u32> { row_names(l, l.after, i) }
+
+/// The width class that limits which registers an instruction format can name.
+pub fn classify_format(format: InsnFormat) -> str {
+    match format {
+        .F12x | .F22c | .F22s | .F22t | .F35c => "4bit"
+        .F21c | .F11x | .F21t => "8bit"
+        .F3rc => "range"
+        _ => "unknown"
+    }
+}
+
+/// `Format35c` for `F35c`, as dexlib2 spells it.
+pub fn format_name(format: InsnFormat) -> str {
+    let shown = "$format"
+    let short = shown[(shown.find(".") ?? 0) + 1..shown.len()]
+    if short.starts_with("F") { "Format${short[1..short.len()]}" } else { short.clone() }
+}
+
+/// The registers that can hold a scratch value right before each instruction, with the liveness
+/// they follow from. `excluded` registers are never safe.
+pub fn sound_json(b: Body, live: LiveSets, excluded: [u32]) -> str {
+    let count = b.len()
+    let o = Obj.new()
+    o.json("live_in", rows_json(live, count, false))
+    o.json("live_out", rows_json(live, count, true))
+    let four = std.bytes.Bytes.new()
+    let eight = std.bytes.Bytes.new()
+    let pairs = std.bytes.Bytes.new()
+    let checks: Vec<str> = []
+    for i in 0..count {
+        let taken = Vec.filled<bool>(b.registers.to_u64(), false)
+        for r in live.live_in(i) { if r < b.registers { taken[r.to_u64()] = true } }
+        for r in excluded { if r < b.registers { taken[r.to_u64()] = true } }
+        open_item(mut four, i)
+        push_free(mut four, taken, 16)
+        open_item(mut eight, i)
+        push_free(mut eight, taken, 256)
+        open_item(mut pairs, i)
+        push_free_pairs(mut pairs, taken)
+        let format = b.info(i).format
+        let check = Obj.new()
+        check.int("index", i.to_i64())
+        check.text("format", format_name(format))
+        check.text("bit_class", classify_format(format))
+        checks.push(check.done())
+    }
+    o.json("safe_registers_4bit", close_list(move four))
+    o.json("safe_registers_8bit", close_list(move eight))
+    o.json("safe_wide_pairs", close_list(move pairs))
+    o.json("format_checks", array(checks))
+    o.done()
+}
+
+/// Starts item `i` of a list of lists.
+priv fn open_item(mut out: std.bytes.Bytes, i: u64) { out.push_byte(if i == 0 { '[' } else { ',' }) }
+
+priv fn close_list(move out: std.bytes.Bytes) -> str {
+    if out.len() == 0 { out.push_byte('[') }
+    out.push_byte(']')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn push_free(mut out: std.bytes.Bytes, taken: [bool], limit: u64) {
+    out.push_byte('[')
+    let first = true
+    for r in 0..std.num.min(taken.len(), limit) {
+        if taken[r] { continue }
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_u64(r)
+    }
+    out.push_byte(']')
+}
+
+priv fn push_free_pairs(mut out: std.bytes.Bytes, taken: [bool]) {
+    out.push_byte('[')
+    let first = true
+    for r in 1..std.num.max(taken.len(), 1) {
+        if taken[r - 1] || taken[r] { continue }
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_byte('[')
+        out.push_u64(r - 1)
+        out.push_byte(',')
+        out.push_u64(r)
+        out.push_byte(']')
+    }
+    out.push_byte(']')
+}
+
+priv fn rows_json(live: LiveSets, count: u64, after: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    for i in 0..count {
+        if i > 0 { out.push_byte(',') }
+        out.push_byte('"')
+        out.push_u64(i)
+        out.push_str("\":")
+        out.push_str(numbers_json(if after { live.live_out(i) } else { live.live_in(i) }))
+    }
+    out.push_byte('}')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// A JSON array of numbers.
+pub fn numbers_json(values: [u32]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for i in 0..values.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_u64(values[i].to_u64())
+    }
+    out.push_byte(']')
+    std.bytes.Bytes.into_str_lossy(move out)
+}

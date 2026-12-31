@@ -1,0 +1,1013 @@
+namespace churn
+
+pub struct DiffRequest {
+    pub baseline_apk: str,
+    pub churned_apk: str,
+    pub hook_prefix: str,
+    pub excluded: Vec<str>,
+    pub limit: u64,
+}
+
+/// `json` is the structured result without `duration_ms`, as an object body without its closing brace.
+/// `text` is the compact result up to and including the newline before `duration:`.
+pub struct DiffResult { pub passed: bool, pub json: str, pub text: str }
+
+@derive(Copy, Eq, Hash)
+priv struct Call { priv caller: MethodKey, priv hook: MethodKey }
+
+priv struct HookCall { priv position: u64, priv arguments: Vec<Origin> }
+
+priv struct Scan { priv calls: Map<Call, Vec<HookCall>>, priv clobbered: Vec<ClobberedRead> }
+
+@derive(Copy, Eq)
+priv struct Site {
+    priv hook: MethodKey,
+    priv method: MethodKey,
+    priv churned_method: MethodKey,
+    priv baseline_calls: u64,
+    priv churned_calls: u64,
+}
+
+priv struct ClobberedRead {
+    priv method: MethodKey,
+    priv churned_method: MethodKey,
+    priv instruction_index: u64,
+    priv register: u32,
+    priv argument_word: u32,
+    priv instruction: Vec<u8>,
+    priv hook: Option<MethodKey>,
+}
+
+priv struct ArgumentMismatch {
+    priv hook: MethodKey,
+    priv method: MethodKey,
+    priv churned_method: MethodKey,
+    priv argument: Vec<u8>,
+    priv baseline_index: u64,
+    priv churned_index: u64,
+    priv baseline_origin: Vec<u8>,
+    priv churned_origin: Vec<u8>,
+}
+
+priv struct MissingClass {
+    priv extension_class: u32,
+    priv baseline_calls: u64,
+    priv churned_calls: u64,
+    priv missing_calls: u64,
+    priv sites: Vec<Site>,
+}
+
+priv struct Prologue {
+    priv first: u32,
+    priv clears: Vec<u64>,
+}
+
+/// `baseline` and `churned` share symbols, and `churned.symbols` has every symbol of the map.
+pub fn hook_diff(baseline: App, churned: App, map: ChurnMap, request: DiffRequest) -> DiffResult fails { Failure, dex.Bad } {
+    if request.limit == 0 { fail invalid("limit must be positive.") }
+    let prefix = normalize_scope(request.hook_prefix)?
+    let prefix_bytes = mutf8(prefix)
+    let excluded: Vec<Vec<u8>> = []
+    for e in request.excluded { excluded.push(mutf8(normalize_scope(e)?)) }
+
+    let mut_symbols = churned.symbols.clone()
+    let lookup = map.lookup(mut mut_symbols)
+
+    let mut_hoisted: Option<Scope> = .None
+    if has_mode(map.modes, "hoist") {
+        let prefixes: Vec<Vec<u8>> = []
+        for sc in map.scopes { prefixes.push(mutf8(sc)) }
+        let touched = map.touched.clone()
+        mut_hoisted = .Some(Scope { prefixes, touched })
+    }
+
+    let empty_map = ChurnMap.empty()
+    let empty_lookup = empty_map.lookup(mut mut_symbols)
+    let before = scan(baseline, prefix_bytes.view_of(), excluded.view_of(), .None, empty_lookup, mut mut_symbols)?
+    let after = scan(churned, prefix_bytes.view_of(), excluded.view_of(), mut_hoisted, lookup, mut mut_symbols)?
+    if before.calls.len() == 0 {
+        fail Failure {
+            code: "NO_HOOKS_FOUND",
+            message: "'${request.baseline_apk}' has no calls into '$prefix' left to compare.",
+        }
+    }
+
+    let all: Vec<Call> = []
+    let seen = Set.new<Call>()
+    for k in before.calls.keys_view() {
+        let c = k.clone()
+        if seen.insert(c) { all.push(c) }
+    }
+    for k in after.calls.keys_view() {
+        let c = k.clone()
+        if seen.insert(c) { all.push(c) }
+    }
+    let sites: Vec<Site> = []
+    for c in all.view_of() {
+        let bc: u64 = if before.calls.get_view(c) is .Some(v) { v.len() } else { 0 }
+        let cc: u64 = if after.calls.get_view(c) is .Some(v) { v.len() } else { 0 }
+        sites.push(Site {
+            hook: c.hook, method: c.caller, churned_method: lookup.churned_method(mut mut_symbols, c.caller),
+            baseline_calls: bc, churned_calls: cc,
+        })
+    }
+    sites.sort_by { (a: Site, b: Site) -> std.Ordering => cmp_site(mut_symbols, a, b) }
+
+    let missing: Vec<Site> = []
+    let added: Vec<Site> = []
+    for site in sites.view_of() {
+        if site.churned_calls < site.baseline_calls { missing.push(site.clone()) }
+        if site.churned_calls > site.baseline_calls { added.push(site.clone()) }
+    }
+
+    let remaining = Map.new<MethodKey, u64>()
+    for k in after.calls.keys_view() {
+        let c = k.clone()
+        let size: u64 = if after.calls.get_view(c) is .Some(v) { v.len() } else { 0 }
+        let old: u64 = if remaining.lookup(c.hook) is .Some(v) { v } else { 0 }
+        remaining.insert(c.hook, old + size)
+    }
+    let remaining_missing = Map.new<MethodKey, u64>()
+    for site in missing.view_of() {
+        let n: u64 = if remaining.lookup(site.hook) is .Some(v) { v } else { 0 }
+        remaining_missing.insert(site.hook, n)
+    }
+
+    let clobbered: Vec<ClobberedRead> = []
+    for c in after.clobbered.view_of() { clobbered.push(ClobberedRead {
+        method: c.method, churned_method: c.churned_method, instruction_index: c.instruction_index,
+        register: c.register, argument_word: c.argument_word, instruction: c.instruction.clone(), hook: c.hook,
+    }) }
+    clobbered.sort_by { (a: ClobberedRead, b: ClobberedRead) -> std.Ordering =>
+        let o = dex.cmp_mutf8(mut_symbols.method_bytes(a.method), mut_symbols.method_bytes(b.method))
+        if o != .Equal { return o }
+        a.instruction_index.cmp(b.instruction_index)
+    }
+
+    let mismatched = mismatches(before, after, lookup, mut mut_symbols)
+
+    let before_class_calls = class_call_counts(before)
+    let after_class_calls = class_call_counts(after)
+    let class_order: Vec<u32> = []
+    let class_index = Map.new<u32, u64>()
+    let group_sites: Vec<Vec<Site>> = []
+    for site in missing.view_of() {
+        let cls = site.hook.class
+        if class_index.lookup(cls) is .Some(idx) { group_sites[idx].push(site.clone()) }
+        else {
+            class_index.insert(cls, group_sites.len())
+            class_order.push(cls)
+            group_sites.push([site.clone()])
+        }
+    }
+    let missing_classes: Vec<MissingClass> = []
+    for i in 0..class_order.len() {
+        let cls = class_order[i]
+        let bc: u64 = if before_class_calls.lookup(cls) is .Some(v) { v } else { 0 }
+        let cc: u64 = if after_class_calls.lookup(cls) is .Some(v) { v } else { 0 }
+        let mc: u64 = 0
+        for site in group_sites[i].view_of() { mc = mc + (site.baseline_calls - site.churned_calls) }
+        missing_classes.push(MissingClass {
+            extension_class: cls, baseline_calls: bc, churned_calls: cc, missing_calls: mc,
+            sites: group_sites[i].clone(),
+        })
+    }
+
+    let baseline_calls: u64 = 0
+    for k in before.calls.keys_view() {
+        let c = k.clone()
+        if before.calls.get_view(c) is .Some(v) { baseline_calls = baseline_calls + v.len() }
+    }
+    let churned_calls: u64 = 0
+    for k in after.calls.keys_view() {
+        let c = k.clone()
+        if after.calls.get_view(c) is .Some(v) { churned_calls = churned_calls + v.len() }
+    }
+    let missing_calls: u64 = 0
+    for site in missing.view_of() { missing_calls = missing_calls + (site.baseline_calls - site.churned_calls) }
+    let passed = missing.len() == 0 && clobbered.len() == 0 && mismatched.len() == 0
+    let limit = request.limit
+    let truncated = missing.len() > limit || clobbered.len() > limit || mismatched.len() > limit || added.len() > limit
+
+    let json = build_json(mut_symbols, request, prefix_bytes.view_of(), map.modes.view_of(), passed, baseline_calls,
+        churned_calls, missing_calls, missing.view_of(), clobbered.view_of(), mismatched.view_of(),
+        added.view_of(), missing_classes.view_of(), remaining_missing, limit, truncated)
+    let text = build_text(mut_symbols, passed, missing_calls, missing.view_of(), clobbered.view_of(),
+        mismatched.view_of(), added.view_of(), missing_classes.view_of(), remaining_missing,
+        baseline_calls, churned_calls, limit)
+    DiffResult { passed, json, text }
+}
+
+priv fn has_mode(modes: [str], name: str) -> bool {
+    for m in modes { if m == name { return true } }
+    false
+}
+
+priv fn cmp_site(s: Symbols, a: Site, b: Site) -> std.Ordering {
+    let o = dex.cmp_mutf8(s.method_bytes(a.hook), s.method_bytes(b.hook))
+    if o != .Equal { return o }
+    dex.cmp_mutf8(s.method_bytes(a.method), s.method_bytes(b.method))
+}
+
+priv fn counted(target: [u8], prefix: [u8], excluded: [Vec<u8>]) -> bool {
+    if !std.bytes.starts_with(target, prefix) { return false }
+    for e in excluded {
+        if std.bytes.starts_with(target, e.view_of()) { return false }
+    }
+    true
+}
+
+priv fn class_call_counts(scan: Scan) -> Map<u32, u64> {
+    let out = Map.new<u32, u64>()
+    for k in scan.calls.keys_view() {
+        let c = k.clone()
+        let size: u64 = if scan.calls.get_view(c) is .Some(v) { v.len() } else { 0 }
+        let old: u64 = if out.lookup(c.hook.class) is .Some(v) { v } else { 0 }
+        out.insert(c.hook.class, old + size)
+    }
+    out
+}
+
+priv fn dex_has_hook_types(u: Unit, s: Symbols, prefix: [u8]) -> bool {
+    for ty in u.types { if std.bytes.starts_with(s.bytes(ty), prefix) { return true } }
+    false
+}
+
+priv fn scan(app: App, prefix: [u8], excluded: [Vec<u8>], hoisted: Option<Scope>, l: MapLookup, mut s: Symbols) -> Scan fails { dex.Bad } {
+    let calls = Map.new<Call, Vec<HookCall>>()
+    let clobbered: Vec<ClobberedRead> = []
+    for ui in 0..app.units.len() {
+        let u = app.units[ui]
+        let hooks = dex_has_hook_types(u, s, prefix)
+        if !hooks && hoisted is .None { continue }
+        for ci in 0..u.dex.classes.len() {
+            let home = Home { unit: ui, class: ci }
+            if !app.is_loaded(home) { continue }
+            let c = app.class(home)
+            let owner_ty = u.types[c.ty.to_u64()]
+            if std.bytes.starts_with(s.bytes(owner_ty), prefix) { continue }
+            let check_owner = false
+            if hoisted is .Some(h) {
+                let orig_ty = l.original_type(mut s, owner_ty)
+                check_owner = h.has_type(s, orig_ty)
+            }
+            if !hooks && !check_owner { continue }
+            for at in 0..method_count(c) {
+                let m = method_at(c, at)
+                if m.code is .Some(code) {
+                    let mid = u.methods[m.id.to_u64()]
+                    let prologue: Option<Prologue> = .None
+                    if check_owner {
+                        if hoisted is .Some(h) {
+                            let orig_m = l.original_method(mut s, mid)
+                            if h.has_method(s, orig_m) {
+                                prologue = find_prologue(s, mid, m.flags, code)?
+                            }
+                        }
+                    }
+                    if hooks {
+                        let groups = hook_calls(u, mid, m.flags, code, prologue, prefix, excluded, l, mut s)?
+                        for g in move groups { calls.insert(g.0, g.1) }
+                    }
+                    if prologue is .Some(p) {
+                        let found = clobbered_reads(u, mid, m.flags, code, p, prefix, excluded, l, mut s)?
+                        for x in move found { clobbered.push(x) }
+                    }
+                }
+            }
+        }
+    }
+    Scan { calls, clobbered }
+}
+
+priv fn hook_target(u: Unit, s: Symbols, insns: [u16], at: u64, prefix: [u8]) -> Option<MethodKey> {
+    if dex.is_payload(insns[at]) { return .None }
+    let op = (insns[at] & 0xff).to_u8()
+    if opcode_ref_type(op) != 3 { return .None }
+    let .Some(key) = method_reference_key(u, insns, at) else { return .None }
+    if !std.bytes.starts_with(s.bytes(key.class), prefix) { return .None }
+    .Some(key)
+}
+
+priv fn hook_calls(u: Unit, mid: MethodKey, flags: u32, code: dex.Code, prologue: Option<Prologue>, prefix: [u8], excluded: [Vec<u8>], l: MapLookup, mut s: Symbols) -> Vec<(Call, Vec<HookCall>)> fails { dex.Bad } {
+    let insns = code.insns
+    let starts = dex.starts(insns)?
+    let found: Vec<(u64, MethodKey)> = []
+    for pos in 0..starts.len() {
+        if hook_target(u, s, insns, starts[pos], prefix) is .Some(key) {
+            if counted(s.method_bytes(key), prefix, excluded) { found.push((pos, key)) }
+        }
+    }
+    if found.len() == 0 { return [] }
+    let cleared = Map.new<u64, u64>()
+    if prologue is .Some(pr) {
+        for i in 0..pr.clears.len() { cleared.insert(pr.clears[i], i) }
+    }
+    let origins = ValueOrigins.new(u, s, mid, flags, code, cleared)?
+    let caller = l.original_method(mut s, mid)
+    let groups: Vec<(Call, Vec<HookCall>)> = []
+    for i in 0..found.len() {
+        let position = found[i].0
+        let hook_orig = l.original_method(mut s, found[i].1)
+        let call = Call { caller, hook: hook_orig }
+        let args = origins.arguments(l, mut s, position)
+        let hc = HookCall { position, arguments: args }
+        let placed = false
+        for j in 0..groups.len() {
+            if groups[j].0 == call {
+                groups[j].1.push(HookCall { position: hc.position, arguments: hc.arguments.clone() })
+                placed = true
+                break
+            }
+        }
+        if !placed { groups.push((call, [hc])) }
+    }
+    groups
+}
+
+priv fn find_prologue(s: Symbols, mid: MethodKey, flags: u32, code: dex.Code) -> Option<Prologue> fails { dex.Bad } {
+    let incoming = Symbols.incoming(s, mid, flags)
+    if incoming == 0 { return .None }
+    let arguments: Vec<u32> = []
+    if !is_static(flags) { arguments.push(mid.class) }
+    for p in s.protos[mid.proto.to_u64()].params { arguments.push(p) }
+    let starts = dex.starts(code.insns)?
+    let n = starts.len()
+    let window_len = std.num.min(n, 64 + 4 * incoming.to_u64())
+    let sources: Vec<u32> = []
+    for pos in 0..window_len {
+        let at = starts[pos]
+        let unit = code.insns[at]
+        if dex.is_payload(unit) { continue }
+        let op = (unit & 0xff).to_u8()
+        if op == 0x02 || op == 0x05 || op == 0x08 {
+            let regs = registers_of(code.insns, at)
+            if regs.len() > 1 {
+                let b = regs[1]
+                let exists = false
+                for x in sources { if x == b { exists = true } }
+                if !exists { sources.push(b) }
+            }
+        }
+    }
+    for first in sources.view_of() {
+        let position: u64 = 0
+        let word: u64 = 0
+        let copied = true
+        for ty in arguments.view_of() {
+            let desc = s.bytes(ty)
+            let want_op: u8 = if desc[0] == 'L' || desc[0] == '[' { 0x08 } else if width(desc) == 2 { 0x05 } else { 0x02 }
+            let matched = false
+            while position < window_len {
+                let cand_at = starts[position]
+                position = position + 1
+                let unit = code.insns[cand_at]
+                if dex.is_payload(unit) { continue }
+                let op = (unit & 0xff).to_u8()
+                if op == want_op {
+                    let regs = registers_of(code.insns, cand_at)
+                    if regs.len() > 1 && regs[1] == first + word.to_u32() {
+                        word = word + width(desc).to_u64()
+                        matched = true
+                        break
+                    }
+                }
+            }
+            if !matched { copied = false; break }
+        }
+        if !copied { continue }
+        let clears: Vec<u64> = []
+        while position < window_len && clears.len() < incoming.to_u64() {
+            let cand_at = starts[position]
+            let unit = code.insns[cand_at]
+            if !dex.is_payload(unit) {
+                let op = (unit & 0xff).to_u8()
+                if op == 0x13 {
+                    let regs = registers_of(code.insns, cand_at)
+                    if regs.len() > 0 && regs[0] == first + clears.len().to_u32() {
+                        if dex.literal(code.insns, cand_at) is .Some(v) {
+                            if v == 0 { clears.push(position) }
+                        }
+                    }
+                }
+            }
+            position = position + 1
+        }
+        if clears.len() == incoming.to_u64() { return .Some(Prologue { first, clears }) }
+    }
+    .None
+}
+
+priv fn read_registers(u: Unit, s: Symbols, insns: [u16], at: u64) -> Vec<u32> {
+    let regs = registers_of(insns, at)
+    let op = if dex.is_payload(insns[at]) { 0u8 } else { (insns[at] & 0xff).to_u8() }
+    let overwrites = !dex.is_payload(insns[at]) && sets_register(op) && op != 0x1f && !(op >= 0xb0 && op <= 0xcf)
+    let out: Vec<u32> = []
+    if overwrites {
+        for i in 1..regs.len() { out.push(regs[i]) }
+    } else {
+        for r in regs { out.push(r) }
+    }
+    let wides = u.wide_starts(s, insns, at)
+    for w in wides { out.push(w + 1) }
+    out
+}
+
+priv struct Stale { priv seen: Vec<bool>, priv bits: Vec<Vec<bool>>, priv first: u32, priv words: u64 }
+
+priv fn Stale.get(st: Stale, position: u64, register: u32) -> bool {
+    if position >= st.seen.len() || !st.seen[position] { return false }
+    if register < st.first { return false }
+    let w = (register - st.first).to_u64()
+    if w >= st.words { return false }
+    st.bits[position][w]
+}
+
+priv fn stale_registers(code: Vec<SoundInsn>, prologue: Prologue) -> Stale {
+    let n = code.len()
+    let words = prologue.clears.len()
+    let seen = Vec.filled<bool>(n, false)
+    let bits: Vec<Vec<bool>> = []
+    for _ in 0..n { bits.push(Vec.filled<bool>(words, false)) }
+    if n == 0 { return Stale { seen, bits, first: prologue.first, words } }
+    seen[0] = true
+    let pending: Vec<u64> = [0]
+    let head: u64 = 0
+    while head < pending.len() {
+        let position = pending[head]
+        head = head + 1
+        let state = bits[position].clone()
+        for r in code[position].def {
+            if r >= prologue.first {
+                let w = (r - prologue.first).to_u64()
+                if w < words { state[w] = false }
+            }
+        }
+        let cleared_idx: Option<u64> = .None
+        for i in 0..words { if prologue.clears[i] == position { cleared_idx = .Some(i); break } }
+        if cleared_idx is .Some(i) { state[i] = true }
+        for next in code[position].successors {
+            if !seen[next] {
+                seen[next] = true
+                bits[next] = state.clone()
+                pending.push(next)
+            } else {
+                let before: u64 = 0
+                for i in 0..words { if bits[next][i] { before = before + 1 } }
+                for i in 0..words { if state[i] { bits[next][i] = true } }
+                let after: u64 = 0
+                for i in 0..words { if bits[next][i] { after = after + 1 } }
+                if after != before { pending.push(next) }
+            }
+        }
+    }
+    Stale { seen, bits, first: prologue.first, words }
+}
+
+priv fn clobbered_reads(u: Unit, mid: MethodKey, flags: u32, code: dex.Code, prologue: Prologue, prefix: [u8], excluded: [Vec<u8>], l: MapLookup, mut s: Symbols) -> Vec<ClobberedRead> fails { dex.Bad } {
+    let first = prologue.first
+    let count = prologue.clears.len()
+    let starts = dex.starts(code.insns)?
+    let n = starts.len()
+    let reads: Vec<(u64, Vec<u32>)> = []
+    if count > 0 {
+        let last = prologue.clears[count - 1]
+        let position = last + 1
+        while position < n {
+            let all_used = read_registers(u, s, code.insns, starts[position])
+            let used: Vec<u32> = []
+            for r in all_used.view_of() {
+                if r >= first && (r - first).to_u64() < count {
+                    let exists = false
+                    for x in used { if x == r { exists = true } }
+                    if !exists { used.push(r) }
+                }
+            }
+            if used.len() > 0 { reads.push((position, used)) }
+            position = position + 1
+        }
+    }
+    if reads.len() == 0 { return [] }
+    let sound = sound_insns(code)?
+    let stale = stale_registers(sound, prologue)
+    let id = mid
+    let out: Vec<ClobberedRead> = []
+    for i in 0..reads.len() {
+        let position = reads[i].0
+        let regs = reads[i].1
+        for j in 0..regs.len() {
+            let register = regs[j]
+            if !stale.get(position, register) { continue }
+            let hook: Option<MethodKey> = .None
+            let q = position
+            while q < n {
+                let at = starts[q]
+                let unit = code.insns[at]
+                if dex.is_payload(unit) { break }
+                let op = (unit & 0xff).to_u8()
+                if !opcode_can_continue(op) { break }
+                if hook_target(u, s, code.insns, at, prefix) is .Some(key) { hook = .Some(key); break }
+                q = q + 1
+            }
+            if hook is .Some(hk) {
+                if !counted(s.method_bytes(hk), prefix, excluded) { continue }
+            }
+            let instruction = describe_insn(u, s, code.insns, starts[position])
+            out.push(ClobberedRead {
+                method: l.original_method(mut s, id),
+                churned_method: id,
+                instruction_index: position,
+                register,
+                argument_word: register - first,
+                instruction,
+                hook,
+            })
+        }
+    }
+    out
+}
+
+priv fn describe_insn(u: Unit, s: Symbols, insns: [u16], at: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(mutf8(unit_name(insns, at)))
+    if dex.is_payload(insns[at]) { return out }
+    if method_reference_key(u, insns, at) is .Some(k) {
+        out.push(32)
+        out.push_bytes(s.method_bytes(k))
+        return out
+    }
+    if field_reference_key(u, insns, at) is .Some(k) {
+        out.push(32)
+        out.push_bytes(field_bytes(s, k))
+        return out
+    }
+    if string_reference(u, insns, at) is .Some(raw) {
+        out.push(32)
+        out.push_bytes(raw)
+        return out
+    }
+    if type_reference(u, insns, at) is .Some(ty) {
+        out.push(32)
+        out.push_bytes(s.bytes(ty))
+        return out
+    }
+    let op = (insns[at] & 0xff).to_u8()
+    if op == 0xff {
+        let p = u.protos[insns[at + 1].to_u64()]
+        let shape = s.protos[p.to_u64()]
+        out.push(32)
+        out.push(40)
+        for t in shape.params { out.push_bytes(s.bytes(t)) }
+        out.push(41)
+        out.push_bytes(s.bytes(shape.ret))
+    } else if op == 0xfc || op == 0xfd {
+        out.push(32)
+        out.push_bytes(b"call_site")
+    } else if op == 0xfe {
+        out.push(32)
+        out.push_bytes(b"method_handle")
+    }
+    out
+}
+
+priv fn mismatches(before: Scan, after: Scan, l: MapLookup, mut s: Symbols) -> Vec<ArgumentMismatch> {
+    let clobbered = Set.new<MethodKey>()
+    for c in after.clobbered.view_of() { clobbered.insert(c.churned_method) }
+    let keys: Vec<Call> = []
+    for k in before.calls.keys_view() { keys.push(k.clone()) }
+    keys.sort_by { (a: Call, b: Call) -> std.Ordering =>
+        let o = dex.cmp_mutf8(s.method_bytes(a.hook), s.method_bytes(b.hook))
+        if o != .Equal { return o }
+        dex.cmp_mutf8(s.method_bytes(a.caller), s.method_bytes(b.caller))
+    }
+    let out: Vec<ArgumentMismatch> = []
+    for key in keys.view_of() {
+        let call = key.clone()
+        let churned_method_key = l.churned_method(mut s, call.caller)
+        let expected: Vec<HookCall> = if before.calls.lookup(call) is .Some(v) { v } else { [] }
+        let rest: Vec<HookCall> = if after.calls.lookup(call) is .Some(v) { v } else { [] }
+        let unmatched: Vec<HookCall> = []
+        for w in expected.view_of() {
+            let match_index: Option<u64> = .None
+            for j in 0..rest.len() {
+                if origins_equal(rest[j].arguments, w.arguments) { match_index = .Some(j); break }
+            }
+            if match_index is .Some(idx) {
+                let kept: Vec<HookCall> = []
+                for j in 0..rest.len() {
+                    if j != idx { kept.push(rest[j].clone()) }
+                }
+                rest = move kept
+            } else { unmatched.push(w.clone()) }
+        }
+        let pairs = std.num.min(unmatched.len(), rest.len())
+        for i in 0..pairs {
+            let wanted = unmatched[i]
+            let actual = rest[i]
+            let receiver: i64 = actual.arguments.len().to_i64() - s.protos[call.hook.proto.to_u64()].params.len().to_i64()
+            let want_args = wanted.arguments
+            for index in 0..want_args.len() {
+                if index >= actual.arguments.len() { continue }
+                let origin = actual.arguments[index]
+                if origins_equal_elem(origin, want_args[index]) { continue }
+                if origin.cleared && clobbered.contains(churned_method_key) { continue }
+                let argument: Vec<u8> = []
+                if index.to_i64() < receiver {
+                    argument.push_bytes(b"receiver")
+                } else {
+                    push_dec(mut argument, (index.to_i64() - receiver).to_u64())
+                }
+                out.push(ArgumentMismatch {
+                    hook: call.hook,
+                    method: call.caller,
+                    churned_method: churned_method_key,
+                    argument,
+                    baseline_index: wanted.position,
+                    churned_index: actual.position,
+                    baseline_origin: want_args[index].text.clone(),
+                    churned_origin: origin.text.clone(),
+                })
+            }
+        }
+    }
+    out
+}
+
+priv fn origins_equal(a: Vec<Origin>, b: Vec<Origin>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if !origins_equal_elem(a[i], b[i]) { return false } }
+    true
+}
+
+priv fn origins_equal_elem(a: Origin, b: Origin) -> bool {
+    a.cleared == b.cleared && std.bytes.eq(a.text.view_of(), b.text.view_of())
+}
+
+// Output.
+
+priv fn push_num(mut out: str, v: u64) { std.text.push_u64(mut out, v) }
+
+priv fn json_str(mut out: str, bytes: [u8]) {
+    out.push("\"")
+    let text = display(bytes)
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b >= 0x80 {
+            let size: u64 = if b < 0xe0 { 2 } else if b < 0xf0 { 3 } else { 4 }
+            out.push(text[i..i + size])
+            i = i + size
+        } else {
+            if b == 34 { out.push("\\\"") }
+            else if b == 92 { out.push("\\\\") }
+            else if b == 8 { out.push("\\b") }
+            else if b == 9 { out.push("\\t") }
+            else if b == 10 { out.push("\\n") }
+            else if b == 12 { out.push("\\f") }
+            else if b == 13 { out.push("\\r") }
+            else if b < 32 {
+                out.push("\\u00")
+                let hex = b"0123456789abcdef"
+                out.push_byte(hex[(b >> 4).to_u64()])
+                out.push_byte(hex[(b & 15).to_u64()])
+            } else { out.push_byte(b) }
+            i = i + 1
+        }
+    }
+    out.push("\"")
+}
+
+priv fn bool_str(b: bool) -> str { if b { "true" } else { "false" } }
+
+priv fn build_json(s: Symbols, request: DiffRequest, prefix: [u8], modes: [str], passed: bool, baseline_calls: u64,
+    churned_calls: u64, missing_calls: u64, missing: [Site], clobbered: [ClobberedRead],
+    mismatched: [ArgumentMismatch], added: [Site], missing_classes: [MissingClass],
+    remaining: Map<MethodKey, u64>, limit: u64, truncated: bool) -> str {
+    let out = "{"
+    out.push("\"status\":")
+    if passed { json_str(mut out, b"OK") } else { json_str(mut out, b"REGRESSED") }
+    out.push(",\"baseline_apk\":")
+    json_str(mut out, mutf8(request.baseline_apk).view_of())
+    out.push(",\"churned_apk\":")
+    json_str(mut out, mutf8(request.churned_apk).view_of())
+    out.push(",\"hook_prefix\":")
+    json_str(mut out, prefix)
+    out.push(",\"modes\":[")
+    for i in 0..modes.len() {
+        if i > 0 { out.push(",") }
+        json_str(mut out, mutf8(modes[i]).view_of())
+    }
+    out.push("],\"baseline_calls\":")
+    push_num(mut out, baseline_calls)
+    out.push(",\"churned_calls\":")
+    push_num(mut out, churned_calls)
+    out.push(",\"missing_calls\":")
+    push_num(mut out, missing_calls)
+    out.push(",\"missing_count\":")
+    push_num(mut out, missing.len())
+    out.push(",\"clobbered_count\":")
+    push_num(mut out, clobbered.len())
+    out.push(",\"argument_mismatch_count\":")
+    push_num(mut out, mismatched.len())
+    out.push(",\"added_count\":")
+    push_num(mut out, added.len())
+    out.push(",\"missing_by_class\":[")
+    for i in 0..missing_classes.len() {
+        if i > 0 { out.push(",") }
+        let g = missing_classes[i]
+        out.push("{\"extension_class\":")
+        json_str(mut out, s.bytes(g.extension_class))
+        out.push(",\"baseline_calls\":")
+        push_num(mut out, g.baseline_calls)
+        out.push(",\"churned_calls\":")
+        push_num(mut out, g.churned_calls)
+        out.push(",\"missing_calls\":")
+        push_num(mut out, g.missing_calls)
+        out.push(",\"all_lost\":")
+        out.push(bool_str(g.churned_calls == 0))
+        out.push("}")
+    }
+    out.push("],\"missing\":[")
+    let n = std.num.min(missing.len(), limit)
+    for i in 0..n {
+        if i > 0 { out.push(",") }
+        let site = missing[i]
+        out.push("{\"hook\":")
+        json_str(mut out, s.method_bytes(site.hook).view_of())
+        out.push(",\"method\":")
+        json_str(mut out, s.method_bytes(site.method).view_of())
+        out.push(",\"churned_method\":")
+        json_str(mut out, s.method_bytes(site.churned_method).view_of())
+        out.push(",\"baseline_calls\":")
+        push_num(mut out, site.baseline_calls)
+        out.push(",\"churned_calls\":")
+        push_num(mut out, site.churned_calls)
+        out.push(",\"hook_calls_remaining\":")
+        let rem: u64 = if remaining.lookup(site.hook) is .Some(v) { v } else { 0 }
+        push_num(mut out, rem)
+        out.push("}")
+    }
+    out.push("],\"clobbered\":[")
+    let n = std.num.min(clobbered.len(), limit)
+    for i in 0..n {
+        if i > 0 { out.push(",") }
+        let read = clobbered[i]
+        out.push("{\"method\":")
+        json_str(mut out, s.method_bytes(read.method).view_of())
+        out.push(",\"churned_method\":")
+        json_str(mut out, s.method_bytes(read.churned_method).view_of())
+        out.push(",\"instruction_index\":")
+        push_num(mut out, read.instruction_index)
+        out.push(",\"register\":")
+        push_num(mut out, read.register.to_u64())
+        out.push(",\"argument_word\":")
+        push_num(mut out, read.argument_word.to_u64())
+        out.push(",\"instruction\":")
+        json_str(mut out, read.instruction.view_of())
+        out.push(",\"hook\":")
+        if read.hook is .Some(hk) { json_str(mut out, s.method_bytes(hk).view_of()) } else { out.push("null") }
+        out.push("}")
+    }
+    out.push("],\"argument_mismatches\":[")
+    let n = std.num.min(mismatched.len(), limit)
+    for i in 0..n {
+        if i > 0 { out.push(",") }
+        let mm = mismatched[i]
+        out.push("{\"hook\":")
+        json_str(mut out, s.method_bytes(mm.hook).view_of())
+        out.push(",\"method\":")
+        json_str(mut out, s.method_bytes(mm.method).view_of())
+        out.push(",\"churned_method\":")
+        json_str(mut out, s.method_bytes(mm.churned_method).view_of())
+        out.push(",\"argument\":")
+        json_str(mut out, mm.argument.view_of())
+        out.push(",\"baseline_instruction_index\":")
+        push_num(mut out, mm.baseline_index)
+        out.push(",\"churned_instruction_index\":")
+        push_num(mut out, mm.churned_index)
+        out.push(",\"baseline_origin\":")
+        json_str(mut out, mm.baseline_origin.view_of())
+        out.push(",\"churned_origin\":")
+        json_str(mut out, mm.churned_origin.view_of())
+        out.push("}")
+    }
+    out.push("],\"added\":[")
+    let n = std.num.min(added.len(), limit)
+    for i in 0..n {
+        if i > 0 { out.push(",") }
+        let site = added[i]
+        out.push("{\"hook\":")
+        json_str(mut out, s.method_bytes(site.hook).view_of())
+        out.push(",\"method\":")
+        json_str(mut out, s.method_bytes(site.method).view_of())
+        out.push(",\"churned_method\":")
+        json_str(mut out, s.method_bytes(site.churned_method).view_of())
+        out.push(",\"baseline_calls\":")
+        push_num(mut out, site.baseline_calls)
+        out.push(",\"churned_calls\":")
+        push_num(mut out, site.churned_calls)
+        out.push("}")
+    }
+    out.push("],\"truncated\":")
+    out.push(bool_str(truncated))
+    out
+}
+
+priv fn bytes_contains(haystack: [u8], needle: [u8]) -> bool {
+    if needle.len() == 0 { return true }
+    if needle.len() > haystack.len() { return false }
+    let i: u64 = 0
+    while i + needle.len() <= haystack.len() {
+        let ok = true
+        for j in 0..needle.len() { if haystack[i + j] != needle[j] { ok = false; break } }
+        if ok { return true }
+        i = i + 1
+    }
+    false
+}
+
+priv fn after_arrow(bytes: [u8]) -> [u8] {
+    let i: u64 = 0
+    while i + 1 < bytes.len() {
+        if bytes[i] == '-' && bytes[i + 1] == '>' { return bytes[i + 2..bytes.len()] }
+        i = i + 1
+    }
+    bytes
+}
+
+priv fn append_churned(mut out: str, s: Symbols, method: MethodKey, churned: MethodKey) {
+    let a = s.method_bytes(method)
+    let b = s.method_bytes(churned)
+    if !std.bytes.eq(a, b) {
+        out.push(" [churned: ")
+        out.push(display(b))
+        out.push("]")
+    }
+    out.push("\n")
+}
+
+priv fn shorten(bytes: [u8]) -> str {
+    let units: u64 = 0
+    let i: u64 = 0
+    let cut: Option<u64> = .None
+    while i < bytes.len() {
+        if units == 300 { cut = .Some(i); break }
+        let b = bytes[i]
+        let size: u64 = if b < 0x80 { 1 } else if b < 0xe0 { 2 } else { 3 }
+        i = i + size
+        units = units + 1
+    }
+    if cut is .None { return display(bytes) }
+    let at = cut.unwrap_or(0)
+    let out: Vec<u8> = []
+    out.push_bytes(bytes[0..at])
+    out.push_bytes(b"...")
+    display(out.view_of())
+}
+
+priv fn build_text(s: Symbols, passed: bool, missing_calls: u64, missing: [Site], clobbered: [ClobberedRead],
+    mismatched: [ArgumentMismatch], added: [Site], missing_classes: [MissingClass],
+    remaining: Map<MethodKey, u64>, baseline_calls: u64, churned_calls: u64, limit: u64) -> str {
+    let out = ""
+    out.push(if passed { "OK: " } else { "FAILED: " })
+    push_num(mut out, missing_calls)
+    out.push(" missing hook call(s) in ")
+    let distinct: Vec<MethodKey> = []
+    for site in missing {
+        let exists = false
+        for m in distinct { if m == site.method { exists = true } }
+        if !exists { distinct.push(site.method) }
+    }
+    push_num(mut out, distinct.len())
+    out.push(" method(s), ")
+    push_num(mut out, clobbered.len())
+    out.push(" clobbered register read(s), ")
+    push_num(mut out, mismatched.len())
+    out.push(" argument-origin mismatch(es), ")
+    push_num(mut out, added.len())
+    out.push(" new hook site(s); ")
+    push_num(mut out, baseline_calls)
+    out.push(" baseline and ")
+    push_num(mut out, churned_calls)
+    out.push(" churned call(s)\n")
+
+    let room = limit
+    for g in missing_classes {
+        let take = std.num.min(room, g.sites.len())
+        room = room - take
+        if take == 0 { continue }
+        out.push("MISSING ")
+        out.push(display(s.bytes(g.extension_class)))
+        out.push(" lost ")
+        if g.churned_calls == 0 {
+            out.push("all ")
+            push_num(mut out, g.baseline_calls)
+            out.push(" call(s); check whether its patch failed on the churned APK\n")
+        } else {
+            push_num(mut out, g.missing_calls)
+            out.push(" of ")
+            push_num(mut out, g.baseline_calls)
+            out.push(" call(s); the rest applied, so this is likely a silent drop\n")
+        }
+        let hooks: Vec<MethodKey> = []
+        let hook_groups: Vec<Vec<Site>> = []
+        let hook_index = Map.new<MethodKey, u64>()
+        for i in 0..take {
+            let site = g.sites[i]
+            if hook_index.lookup(site.hook) is .Some(idx) { hook_groups[idx].push(site.clone()) }
+            else {
+                hook_index.insert(site.hook, hook_groups.len())
+                hooks.push(site.hook)
+                hook_groups.push([site.clone()])
+            }
+        }
+        for hi in 0..hooks.len() {
+            let hook = hooks[hi]
+            out.push("  ")
+            out.push(display(after_arrow(s.method_bytes(hook))))
+            out.push(" (")
+            let rem: u64 = if remaining.lookup(hook) is .Some(v) { v } else { 0 }
+            push_num(mut out, rem)
+            out.push(" call(s) remain in the churned APK)\n")
+            for site in hook_groups[hi].view_of() {
+                out.push("    ")
+                out.push(display(s.method_bytes(site.method)))
+                out.push(": ")
+                push_num(mut out, site.baseline_calls)
+                out.push(" -> ")
+                push_num(mut out, site.churned_calls)
+                append_churned(mut out, s, site.method, site.churned_method)
+            }
+        }
+    }
+    append_more(mut out, missing.len(), limit)
+
+    let cn = std.num.min(clobbered.len(), limit)
+    for i in 0..cn {
+        let read = clobbered[i]
+        out.push("CLOBBERED ")
+        out.push(display(s.method_bytes(read.method)))
+        out.push(" @")
+        push_num(mut out, read.instruction_index)
+        out.push(" reads v")
+        push_num(mut out, read.register.to_u64())
+        out.push(" (argument word ")
+        push_num(mut out, read.argument_word.to_u64())
+        out.push(") in ")
+        out.push(display(read.instruction.view_of()))
+        if read.hook is .Some(hk) {
+            let hook_bytes = s.method_bytes(hk)
+            if !bytes_contains(read.instruction.view_of(), hook_bytes) {
+                out.push(" before ")
+                out.push(display(hook_bytes))
+            }
+        }
+        append_churned(mut out, s, read.method, read.churned_method)
+    }
+    append_more(mut out, clobbered.len(), limit)
+
+    let mn = std.num.min(mismatched.len(), limit)
+    for i in 0..mn {
+        let mm = mismatched[i]
+        out.push("ARGUMENT ")
+        out.push(display(mm.argument.view_of()))
+        out.push(" of ")
+        out.push(display(s.method_bytes(mm.hook)))
+        out.push(" in ")
+        out.push(display(s.method_bytes(mm.method)))
+        out.push(" @")
+        push_num(mut out, mm.churned_index)
+        append_churned(mut out, s, mm.method, mm.churned_method)
+        out.push("  baseline: ")
+        out.push(shorten(mm.baseline_origin.view_of()))
+        out.push("\n")
+        out.push("  churned:  ")
+        out.push(shorten(mm.churned_origin.view_of()))
+        out.push("\n")
+    }
+    append_more(mut out, mismatched.len(), limit)
+
+    let an = std.num.min(added.len(), limit)
+    for i in 0..an {
+        let site = added[i]
+        out.push("NEW ")
+        out.push(display(s.method_bytes(site.hook)))
+        out.push(" in ")
+        out.push(display(s.method_bytes(site.method)))
+        out.push(": ")
+        push_num(mut out, site.baseline_calls)
+        out.push(" -> ")
+        push_num(mut out, site.churned_calls)
+        append_churned(mut out, s, site.method, site.churned_method)
+    }
+    append_more(mut out, added.len(), limit)
+    out
+}
+
+priv fn append_more(mut out: str, count: u64, limit: u64) {
+    if count > limit {
+        out.push("  ... and ")
+        push_num(mut out, count - limit)
+        out.push(" more; raise --limit\n")
+    }
+}

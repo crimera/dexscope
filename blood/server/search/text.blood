@@ -1,0 +1,91 @@
+namespace server
+
+/// Lowercase hex without leading zeros.
+pub fn short_hex(n: u64) -> str {
+    let width: u64 = 1
+    while width < 16 && (n >> (width * 4)) != 0 { width = width + 1 }
+    let out = std.bytes.Bytes.new()
+    out.push_hex(n, width, .Lower)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Finds text the way `find_text` does: the whole string, or a part of it in any case.
+pub struct TextMatcher { needle: str, lowered: str, exact: bool }
+
+pub fn TextMatcher.new(text: str, exact: bool) -> TextMatcher {
+    TextMatcher { needle: text.clone(), lowered: lower_fully(text), exact }
+}
+
+pub fn TextMatcher.accepts(m: TextMatcher, candidate: str) -> bool {
+    if m.exact { return candidate == m.needle }
+    if std.bytes.is_ascii(candidate) {
+        // Lowercase text that is not ASCII cannot come from ASCII.
+        return std.bytes.is_ascii(m.lowered) && has_fold(candidate, m.lowered)
+    }
+    lower_fully(candidate).contains(m.lowered)
+}
+
+/// `accepts` for MUTF-8.
+pub fn TextMatcher.accepts_bytes(m: TextMatcher, candidate: [u8]) -> bool {
+    if !m.exact && std.bytes.is_ascii(candidate) { return std.bytes.is_ascii(m.lowered) && has_fold(candidate, m.lowered) }
+    m.accepts(view.text(candidate))
+}
+
+priv fn has_fold(text: [u8], lowered: [u8]) -> bool {
+    if lowered.len() > text.len() { return false }
+    let first = lowered[0]
+    for i in 0..text.len() - lowered.len() + 1 {
+        if std.text.ascii_lower(text[i]) != first { continue }
+        let n: u64 = 1
+        while n < lowered.len() && std.text.ascii_lower(text[i + n]) == lowered[n] { n = n + 1 }
+        if n == lowered.len() { return true }
+    }
+    false
+}
+
+/// Full lowercase: dotted capital I keeps its dot, and a sigma that ends a word gets its final form.
+priv fn lower_fully(text: str) -> str {
+    if !text.contains("\u{130}") && !text.contains("\u{3a3}") { return std.text.lower(text) }
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let c = std.text.decode_char(text, at)
+        let next = at + c.len
+        if c.c == 0x130 {
+            out.push("i\u{307}")
+        } else if c.c == 0x3a3 {
+            out.push(if cased_before(text, at) && !cased_from(text, next) { "\u{3c2}" } else { "\u{3c3}" })
+        } else {
+            std.text.push_char(mut out, std.text.lower_char(c.c))
+        }
+        at = next
+    }
+    out
+}
+
+/// Whether the nearest character that is not a mark or an apostrophe is a letter with case.
+priv fn cased_from(text: str, from: u64) -> bool {
+    let at = from
+    while at < text.len() {
+        let c = std.text.decode_char(text, at)
+        if !ignores_case(c.c) { return has_case(c.c) }
+        at = at + c.len
+    }
+    false
+}
+
+priv fn cased_before(text: str, to: u64) -> bool {
+    let at = to
+    while at > 0 {
+        at = std.text.char_start_before(text, at)
+        let c = std.text.decode_char(text, at).c
+        if !ignores_case(c) { return has_case(c) }
+    }
+    false
+}
+
+priv fn has_case(c: std.text.Char) -> bool { std.text.lower_char(c) != c || std.text.upper_char(c) != c }
+
+priv fn ignores_case(c: std.text.Char) -> bool {
+    c == '\'' || c == '.' || c == ':' || c == '^' || c == '`' || c == 0xad || c == 0xb7 || c == 0x2019 || (c >= 0x300 && c <= 0x36f)
+}

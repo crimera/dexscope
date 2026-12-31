@@ -1,0 +1,526 @@
+namespace server
+
+/// How a type chunk finds its entries.
+@derive(Copy, Eq, Hash)
+priv enum EntryIndex { Wide, Narrow, Sparse }
+
+/// One configuration of a resource type, as offsets into the table.
+@derive(Copy, Eq, Hash)
+pub struct ResType {
+    /// The type id in the file, before the package's offset is added.
+    pub id: u8,
+    /// How many entry indices the chunk covers.
+    pub len: u64,
+    priv config_from: u64,
+    priv config_to: u64,
+    priv layout: EntryIndex,
+    priv index: u64,
+    priv records: u64,
+    priv entries: u64,
+    priv end: u64,
+}
+
+pub struct ResPackage {
+    pub id: u32,
+    pub name: str,
+    pub type_names: Pool,
+    pub keys: Pool,
+    /// Added to a type id in the file to get the one in resource ids.
+    pub type_offset: u32,
+    pub types: Vec<ResType>,
+}
+
+/// A `resources.arsc` read in place. Parsing records where the chunks are; entries and strings are
+/// decoded when asked for.
+pub struct ResTable { pub data: [u8], pub strings: Pool, pub packages: Vec<ResPackage> }
+
+/// One entry of a type in one configuration. A complex entry has `count` bag items instead of a value.
+@derive(Copy, Eq)
+pub struct ResEntry { pub key: u32, pub complex: bool, pub value: ResValue, pub parent: u32, pub count: u64, priv items: u64 }
+
+@derive(Copy, Eq)
+pub struct BagItem { pub name: u32, pub value: ResValue }
+
+pub fn ResTable.parse(d: [u8]) -> ResTable fails { ResBad } {
+    res_need(d, 0, 12, "resource table")?
+    let kind = res_u16(d, 0, "resource table")?
+    if kind != 2 { fail res_invalid("resource table", "expected 0x0002, got 0x${hex_text(kind, 4)}") }
+    let header = res_u16(d, 2, "resource table")?
+    let end = res_chunk_end(d, 0)?
+    if header < 12 || header > end { fail res_invalid("resource table", "invalid header size") }
+    let strings: Option<Pool> = .None
+    let packages: Vec<ResPackage> = []
+    for c in res_chunks(d, header, end, "resource chunk")? {
+        if c.kind == 1 && strings.is_none() {
+            strings = .Some(Pool.parse(d, c.from, c.to)?)
+        } else if c.kind == 0x200 {
+            packages.push(parse_package(d, c)?)
+        }
+    }
+    ResTable { data: d, strings: strings ?? Pool.empty(), packages }
+}
+
+priv fn parse_package(file: [u8], c: ResChunk) -> ResPackage fails { ResBad } {
+    let d = file[c.from..c.to]
+    let what = "resource package"
+    res_need(d, 0, std.num.max(c.header, 284), what)?
+    let units: Vec<u16> = []
+    for i in 0..128u64 {
+        let unit = std.bytes.load_u16_le(d, 12 + i * 2)
+        if unit == 0 { break }
+        units.push(unit)
+    }
+    let type_names = res_u32(d, 268, what)?.to_u64()
+    let keys = res_u32(d, 276, what)?.to_u64()
+    let out = ResPackage {
+        id: res_u32(d, 8, what)?, name: utf16_text(units),
+        type_offset: if c.header >= 288 { res_u32(d, 284, what)? } else { 0 },
+        type_names: package_pool(file, c, type_names, "type string pool offset is outside package")?,
+        keys: package_pool(file, c, keys, "key string pool offset is outside package")?,
+        types: [],
+    }
+    for sub in res_chunks(d, c.header, d.len(), "package chunk")? {
+        if (sub.from == type_names && type_names != 0) || (sub.from == keys && keys != 0) { continue }
+        if sub.kind == 0x202 { check_spec(d[sub.from..sub.to], sub.header)? }
+        if sub.kind == 0x201 { out.types.push(parse_type(d[sub.from..sub.to], c.from + sub.from, sub.header)?) }
+    }
+    out
+}
+
+priv fn package_pool(file: [u8], c: ResChunk, at: u64, outside: str) -> Pool fails { ResBad } {
+    if at == 0 { return Pool.empty() }
+    let d = file[c.from..c.to]
+    if at >= d.len() { fail res_malformed("resource package", at, outside) }
+    Pool.parse(file, c.from + at, c.from + res_chunk_end(d, at)?)?
+}
+
+priv fn check_spec(d: [u8], header: u64) -> () fails { ResBad } {
+    res_need(d, 0, std.num.max(header, 16), "type spec")?
+    if header < 16 { fail res_invalid("type spec", "header is shorter than 16 bytes") }
+    res_need(d, header, res_u32(d, 12, "type spec")?.to_u64() * 4, "type spec flags")?
+}
+
+/// `d` is the chunk and `base` its offset in the file.
+priv fn parse_type(d: [u8], base: u64, header: u64) -> ResType fails { ResBad } {
+    let what = "res type"
+    res_need(d, 0, std.num.max(header, 20), what)?
+    if header < 20 { fail res_malformed(what, base, "header is too short") }
+    let records = res_u32(d, 12, what)?.to_u64()
+    let entries = res_u32(d, 16, what)?.to_u64()
+    if entries > d.len() { fail res_malformed(what, 16, "entries start is outside type chunk") }
+    let flags = d[9]
+    let layout: EntryIndex = if (flags & 1) != 0 { .Sparse } else if (flags & 2) != 0 { .Narrow } else { .Wide }
+    let size = records * (if layout == .Narrow { 2 } else { 4 })
+    res_need(d, header, size, "res type offsets")?
+    if entries < header + size { fail res_malformed(what, base + 16, "entry data overlaps the offset index") }
+    if header > 20 && header < 24 { fail res_malformed(what, 20, "config data is shorter than the size field") }
+    let len = records
+    if layout == .Sparse && records > 0 { len = res_u16(d, header + (records - 1) * 4, "res sparse index")? + 1 }
+    ResType {
+        id: d[8], len, config_from: base + 20, config_to: base + header, layout, index: base + header, records,
+        entries: base + entries, end: base + d.len(),
+    }
+}
+
+/// The raw configuration, size field included.
+pub fn ResTable.config(t: ResTable, ty: ResType) -> [u8] { t.data[ty.config_from..ty.config_to] }
+
+/// Where the entry data of index `i` starts, relative to the entries, or none.
+priv fn entry_offset(d: [u8], ty: ResType, i: u64) -> Option<u64> {
+    if i >= ty.len { return .None }
+    match ty.layout {
+        .Wide => {
+            let at = std.bytes.load_u32_le(d, ty.index + i * 4)
+            if at == 0xffffffff { .None } else { .Some(at.to_u64()) }
+        }
+        .Narrow => {
+            let at = std.bytes.load_u16_le(d, ty.index + i * 2)
+            if at == 0xffff { .None } else { .Some(at.to_u64() * 4) }
+        }
+        .Sparse => {
+            let lo: u64 = 0
+            let hi = ty.records
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                if std.bytes.load_u16_le(d, ty.index + mid * 4).to_u64() < i { lo = mid + 1 } else { hi = mid }
+            }
+            if lo == ty.records || std.bytes.load_u16_le(d, ty.index + lo * 4).to_u64() != i { return .None }
+            .Some(std.bytes.load_u16_le(d, ty.index + lo * 4 + 2).to_u64() * 4)
+        }
+    }
+}
+
+/// Entry `i` of a type. None when the configuration does not define it.
+pub fn ResTable.entry(t: ResTable, ty: ResType, i: u64) -> Option<ResEntry> fails { ResBad } {
+    let .Some(offset) = entry_offset(t.data, ty, i) else { return .None }
+    let d = t.data[..ty.end]
+    let at = ty.entries + offset
+    let what = "res entry"
+    res_need(d, at, 8, what)?
+    let size = std.bytes.load_u16_le(d, at).to_u64()
+    let flags = std.bytes.load_u16_le(d, at + 2)
+    let second = std.bytes.load_u32_le(d, at + 4)
+    let nothing = ResValue { kind: 0, data: 0 }
+    if (flags & 8) != 0 {
+        if (flags & 1) != 0 { fail res_malformed(what, at, "compact entry cannot be complex") }
+        let value = ResValue { kind: (flags >> 8).to_u8(), data: second }
+        return .Some(ResEntry { key: size.to_u32(), complex: false, value, parent: 0, count: 0, items: 0 })
+    }
+    if (flags & 1) != 0 {
+        if size < 16 { fail res_malformed(what, at, "complex entry header is too short") }
+        res_need(d, at, size, "complex res entry")?
+        let count = std.bytes.load_u32_le(d, at + 12).to_u64()
+        res_need(d, at, size + count * 12, what)?
+        let parent = std.bytes.load_u32_le(d, at + 8)
+        return .Some(ResEntry { key: second, complex: true, value: nothing, parent, count, items: at + size })
+    }
+    if size < 8 { fail res_malformed(what, at, "simple entry header is too short") }
+    res_need(d, at, size + 8, what)?
+    let value_size = std.bytes.load_u16_le(d, at + size).to_u64()
+    if value_size < 8 { fail res_malformed("res value", at + size, "value is shorter than 8 bytes") }
+    res_need(d, at, size + value_size, what)?
+    .Some(ResEntry { key: second, complex: false, value: res_value(d, at + size, "res value")?, parent: 0, count: 0, items: 0 })
+}
+
+/// Bag item `i` of a complex entry this table returned.
+pub fn ResTable.item(t: ResTable, e: ResEntry, i: u64) -> BagItem {
+    let at = e.items + i * 12
+    BagItem {
+        name: std.bytes.load_u32_le(t.data, at),
+        value: ResValue { kind: t.data[at + 7], data: std.bytes.load_u32_le(t.data, at + 8) },
+    }
+}
+
+/// A resource's type and entry name.
+pub struct ResName { pub kind: str, pub name: str }
+
+/// The name of `id`, from whichever configuration defines it. A damaged entry only fails the lookup
+/// when no other configuration has a name.
+pub fn ResTable.name(t: ResTable, id: u32) -> Option<ResName> fails { ResBad } {
+    let bad: Option<ResBad> = .None
+    for p in 0..t.packages.len() {
+        if t.packages[p].id != id >> 24 { continue }
+        for k in 0..t.packages[p].types.len() {
+            let ty = t.packages[p].types[k]
+            if ty.id.to_u32() + t.packages[p].type_offset != ((id >> 16) & 0xff) { continue }
+            match (try entry_name(t, p, ty, (id & 0xffff).to_u64())) {
+                .Ok(found) => if found.is_some() { return found }
+                .Err(e) => if bad.is_none() { bad = .Some(e) }
+            }
+        }
+    }
+    if bad is .Some(b) { fail ResBad { what: b.what.clone() } }
+    .None
+}
+
+priv fn entry_name(t: ResTable, package: u64, ty: ResType, i: u64) -> Option<ResName> fails { ResBad } {
+    let .Some(offset) = entry_offset(t.data, ty, i) else { return .None }
+    let at = ty.entries + offset
+    res_need(t.data[..ty.end], at, 8, "res entry")?
+    let compact = (std.bytes.load_u16_le(t.data, at + 2) & 8) != 0
+    let key = if compact { std.bytes.load_u16_le(t.data, at).to_u32() } else { std.bytes.load_u32_le(t.data, at + 4) }
+    if ty.id == 0 { fail res_invalid("resource type", "invalid index 4294967295") }
+    let kind_index = ty.id.to_u32() - 1
+    let .Some(kind) = t.packages[package].type_names.text(t.data, kind_index)? else { fail res_invalid("resource type", "invalid index $kind_index") }
+    let .Some(name) = t.packages[package].keys.text(t.data, key)? else { fail res_invalid("resource key", "invalid index $key") }
+    .Some(ResName { kind, name })
+}
+
+/// An entry whose value is a string of the table's pool. `ty` is the configuration it is in.
+@derive(Copy, Eq)
+pub struct StringUse { pub string: u32, pub id: u32, pub ty: ResType }
+
+/// The entries that hold a string for which `wanted`, indexed by string, is true, in table order.
+/// Reads every entry, so damage anywhere in the table fails the search.
+pub fn ResTable.string_uses(t: ResTable, wanted: [bool]) -> Vec<StringUse> fails { ResBad } {
+    let out: Vec<StringUse> = []
+    for p in 0..t.packages.len() {
+        let package = t.packages[p].id
+        for k in 0..t.packages[p].types.len() {
+            let ty = t.packages[p].types[k]
+            let kind = ty.id.to_u64() + t.packages[p].type_offset.to_u64()
+            for i in 0..ty.len {
+                let .Some(e) = t.entry(ty, i)? else { continue }
+                if e.complex || e.value.kind != VALUE_STRING { continue }
+                if package > 255 { fail res_invalid("resource package", "package ID exceeds 255") }
+                if i > 0xffff { fail res_invalid("resource entry", "entry index exceeds 65535") }
+                if kind > 255 { fail res_invalid("resource type", "type ID plus package offset exceeds 255") }
+                let string = e.value.data
+                if string.to_u64() >= wanted.len() || !wanted[string.to_u64()] { continue }
+                out.push(StringUse { string, id: (package << 24) | (kind.to_u32() << 16) | i.to_u32(), ty })
+            }
+        }
+    }
+    out
+}
+
+/// A simple value of a resource in one configuration.
+@derive(Copy, Eq)
+pub struct ConfigValue { pub ty: ResType, pub value: ResValue }
+
+/// The simple values of `id`, one for each configuration that has one. Damaged entries are left out.
+pub fn ResTable.values(t: ResTable, id: u32) -> Vec<ConfigValue> {
+    let out: Vec<ConfigValue> = []
+    for p in 0..t.packages.len() {
+        if t.packages[p].id != id >> 24 { continue }
+        for k in 0..t.packages[p].types.len() {
+            let ty = t.packages[p].types[k]
+            if ty.id.to_u32() + t.packages[p].type_offset != ((id >> 16) & 0xff) { continue }
+            let found = t.entry(ty, (id & 0xffff).to_u64()) catch { ResBad { .. } => .None }
+            if found is .Some(e) { if !e.complex { out.push(ConfigValue { ty, value: e.value }) } }
+        }
+    }
+    out
+}
+
+/// The raw content of an archive entry: in place when it is stored, as tables usually are, else inflated.
+pub struct EntryBytes { priv owned: Vec<u8>, priv stored: bool, priv at: u64 }
+
+pub fn open_entry(zip: ZipFile, i: u64) -> EntryBytes fails { ZipBad } {
+    if zip.entries[i].method == 0 { EntryBytes { owned: [], stored: true, at: i } } else { EntryBytes { owned: zip.read(i)?, stored: false, at: i } }
+}
+
+pub fn EntryBytes.view_of(b: EntryBytes, zip: ZipFile) -> [u8] fails { ZipBad } {
+    if b.stored { packed_bytes(zip, b.at)? } else { b.owned }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The tables of an APK with the Android framework it was built against.
+
+/// The configurations of one type.
+priv struct TypeConfigs { name: Option<str>, name_error: Option<ResBad>, len: u64, types: Vec<ResType> }
+
+/// One package. `kinds` is indexed by the type id used in resource ids.
+priv struct ArscPackage { table: u64, id: u32, name: str, keys: Pool, kinds: Vec<TypeConfigs> }
+
+/// An APK's resource table together with the framework tables its references point into.
+pub struct Arsc { priv tables: Vec<ResTable>, priv packages: Vec<ArscPackage> }
+
+/// One entry of a resource in one configuration, and the package that holds it.
+@derive(Copy, Eq)
+pub struct ConfigEntry { pub id: u32, pub ty: ResType, pub entry: ResEntry, pub owner: u64 }
+
+priv fn layout_error() -> ResBad { ResBad { what: "unexpected table layout" } }
+
+/// The model of `table`. `framework` is empty when the table is itself the framework.
+pub fn Arsc.of(move table: ResTable, framework: [u8]) -> Arsc fails { ResBad } {
+    let out = Arsc { tables: [], packages: [] }
+    out.packages.push(arsc_package(table, 0, 0)?)
+    out.tables.push(move table)
+    if framework.len() > 0 {
+        let other = ResTable.parse(framework)?
+        for i in 0..other.packages.len() { out.packages.push(arsc_package(other, i, 1)?) }
+        out.tables.push(move other)
+    }
+    out
+}
+
+priv fn arsc_package(t: ResTable, index: u64, table: u64) -> ArscPackage fails { ResBad } {
+    let offset = t.packages[index].type_offset
+    let kinds: Vec<TypeConfigs> = []
+    for kind in 0..256u32 {
+        let configs = TypeConfigs { name: .None, name_error: .None, len: 0, types: [] }
+        if kind > offset {
+            configs.name = t.packages[index].type_names.text(t.data, kind - offset - 1) catch {
+                ResBad { what } => {
+                    configs.name_error = .Some(ResBad { what: what.clone() })
+                    .None
+                }
+            }
+        }
+        kinds.push(move configs)
+    }
+    for ty in t.packages[index].types {
+        let kind = ty.id.to_u64() + offset.to_u64()
+        if kind > 255 { fail layout_error() }
+        kinds[kind].len = std.num.max(kinds[kind].len, ty.len)
+        kinds[kind].types.push(ty)
+    }
+    ArscPackage { table, id: t.packages[index].id, name: t.packages[index].name.clone(), keys: t.packages[index].keys, kinds }
+}
+
+priv fn kind_of(id: u32) -> u64 { ((id >> 16) & 0xff).to_u64() }
+priv fn index_of_id(id: u32) -> u64 { (id & 0xffff).to_u64() }
+
+pub fn Arsc.package_id(a: Arsc) -> u32 { a.packages[0].id }
+
+/// Every entry index of every type of the APK, in id order, defined or not.
+pub fn Arsc.ids(a: Arsc) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for kind in 0..256u64 {
+        let base = ((a.packages[0].id & 0xff) << 24) | (kind.to_u32() << 16)
+        for i in 0..a.packages[0].kinds[kind].len { out.push(base | i.to_u32()) }
+    }
+    out
+}
+
+/// The package that holds `id`: the APK's own, else the first framework package that defines it.
+priv fn Arsc.owner(a: Arsc, id: u32) -> Option<u64> {
+    if id >> 24 == 0 { return .None }
+    if id >> 24 == a.packages[0].id { return .Some(0) }
+    let fallback: Option<u64> = .None
+    for p in 1..a.packages.len() {
+        if a.packages[p].id != id >> 24 { continue }
+        for ty in a.packages[p].kinds[kind_of(id)].types {
+            let found = a.tables[a.packages[p].table].entry(ty, index_of_id(id)) catch { ResBad { .. } => .None }
+            if found.is_some() { return .Some(p) }
+        }
+        if fallback.is_none() && index_of_id(id) < a.packages[p].kinds[kind_of(id)].len { fallback = .Some(p) }
+    }
+    fallback
+}
+
+pub fn Arsc.exists(a: Arsc, id: u32) -> bool {
+    if a.owner(id) is .Some(p) { index_of_id(id) < a.packages[p].kinds[kind_of(id)].len } else { false }
+}
+
+pub fn Arsc.package_name(a: Arsc, id: u32) -> str { a.packages[a.owner(id) ?? 0].name.clone() }
+
+pub fn Arsc.type_name(a: Arsc, id: u32) -> Option<str> fails { ResBad } {
+    let .Some(p) = a.owner(id) else { return .None }
+    if a.packages[p].kinds[kind_of(id)].name_error is .Some(e) { fail ResBad { what: e.what.clone() } }
+    a.packages[p].kinds[kind_of(id)].name.clone()
+}
+
+/// The entry name of `id`: the key of the first configuration that defines it.
+pub fn Arsc.name(a: Arsc, id: u32) -> Option<str> fails { ResBad } {
+    let .Some(p) = a.owner(id) else { return .None }
+    let table = a.packages[p].table
+    for ty in a.packages[p].kinds[kind_of(id)].types {
+        if a.tables[table].entry(ty, index_of_id(id))? is .Some(e) { return a.packages[p].keys.text(a.tables[table].data, e.key)? }
+    }
+    .None
+}
+
+/// Replaces `out` with the entries of `id`, in configuration order.
+pub fn Arsc.entries_into(a: Arsc, id: u32, mut out: Vec<ConfigEntry>) -> () fails { ResBad } {
+    out.clear()
+    let .Some(p) = a.owner(id) else { return }
+    for ty in a.packages[p].kinds[kind_of(id)].types {
+        if a.tables[a.packages[p].table].entry(ty, index_of_id(id))? is .Some(entry) { out.push(ConfigEntry { id, ty, entry, owner: p }) }
+    }
+}
+
+pub fn Arsc.entries(a: Arsc, id: u32) -> Vec<ConfigEntry> fails { ResBad } {
+    let out: Vec<ConfigEntry> = []
+    a.entries_into(id, mut out)?
+    out
+}
+
+pub fn Arsc.config(a: Arsc, e: ConfigEntry) -> [u8] { a.tables[a.packages[e.owner].table].config(e.ty) }
+pub fn Arsc.item(a: Arsc, e: ConfigEntry, i: u64) -> BagItem { a.tables[a.packages[e.owner].table].item(e.entry, i) }
+
+/// The plain text of string `i` of the APK's pool.
+pub fn Arsc.string_plain(a: Arsc, i: u32) -> Option<str> fails { ResBad } { a.tables[0].strings.text(a.tables[0].data, i)? }
+
+/// String `i` of the pool of package `owner`, with a style span written as XML. More than one span is refused.
+pub fn Arsc.string_xml(a: Arsc, owner: u64, i: u32) -> Option<str> fails { ResBad } { styled_text(a.tables[a.packages[owner].table], i)? }
+
+// ---------------------------------------------------------------------------------------------
+// Opening.
+
+/// The bundled framework table nearest to `version`, or the latest.
+priv fn framework_table(version: Option<i32>) -> Vec<u8> fails { ResBad } {
+    let max: u64 = 0x1000000
+    let latest = std.compress.zstd.decompress(FRAMEWORK_36, max) catch { _ => fail layout_error() }
+    let packed: [u8] = match std.num.clamp(version ?? 36, 23, 36) {
+        23 => FRAMEWORK_23
+        24 => FRAMEWORK_24
+        25 => FRAMEWORK_25
+        26 => FRAMEWORK_26
+        27 => FRAMEWORK_27
+        28 => FRAMEWORK_28
+        29 => FRAMEWORK_29
+        30 => FRAMEWORK_30
+        31 => FRAMEWORK_31
+        32 => FRAMEWORK_32
+        33 => FRAMEWORK_33
+        34 => FRAMEWORK_34
+        35 => FRAMEWORK_35
+        _ => return latest
+    }
+    // The other versions are packed as differences from the latest.
+    std.compress.zstd.decompress_with_dict(packed, std.compress.zstd.Dict.raw_content(latest), max) catch { _ => fail layout_error() }
+}
+
+/// The larger of the compile and target SDK versions of a manifest.
+priv fn framework_version(manifest: [u8]) -> Option<i32> fails { ResBad } {
+    let x = Xml.parse(manifest)?
+    let depth: u64 = 0
+    let root = false
+    let sdk = false
+    let compile: Option<i32> = .None
+    let platform: Option<i32> = .None
+    let target: Option<i32> = .None
+    for event in x.events {
+        if event is .EndElement { .. } { if depth > 0 { depth = depth - 1 } }
+        let .StartElement { name, .. } = event else { continue }
+        depth = depth + 1
+        if depth == 1 && !root && x.text(name) == "manifest" {
+            root = true
+            for a in x.attributes(event) {
+                if a.value.kind != VALUE_INT { continue }
+                let number = a.value.data.to_i32()
+                if x.id_of(a.name) == 0x01010572 && compile.is_none() { compile = .Some(number) }
+                if platform.is_none() && x.text(a.name) == "platformBuildVersionCode" { platform = .Some(number) }
+            }
+        } else if depth == 2 && root && !sdk && x.text(name) == "uses-sdk" {
+            sdk = true
+            for a in x.attributes(event) {
+                if x.id_of(a.name) == 0x01010270 && a.value.kind == VALUE_INT && target.is_none() { target = .Some(a.value.data.to_i32()) }
+            }
+        }
+    }
+    let version = if compile.is_some() { compile } else { platform }
+    let .Some(v) = version else { return target }
+    let .Some(t) = target else { return version }
+    .Some(std.num.max(v, t))
+}
+
+priv fn table_failed(detail: str) -> Failure {
+    failure(
+        "RESOURCE_PARSE_FAILED", "Could not decode resources.arsc: $detail",
+        "Replace or re-obtain the APK, then retry the resource lookup.",
+    )
+}
+
+/// Runs `f` on the resource tables of the APK at `apk`. The table is read through a memory map and
+/// nothing is kept afterwards. An APK without a table fails with `NO_RESOURCES`.
+pub fn with_arsc<R>(apk: str, f: |Arsc, ZipFile| -> Result<R, Failure> from { f }) -> R needs { std.sys.Fs } fails { Failure } {
+    let path = resolve(apk)?
+    let zip = open_zip(path) catch { ZipBad { what } => fail load_failed(apk, "Could not decode resources.arsc: $what") }
+    let result = try open_arsc(apk, zip, f)
+    zip.close()
+    result?
+}
+
+priv fn load_failed(apk: str, detail: str) -> Failure {
+    failure(
+        "RESOURCE_PARSE_FAILED", "Could not load resources.arsc from APK '$apk': ${safe_message(detail)}",
+        "Replace or re-obtain the APK, then retry the resource lookup.",
+    )
+}
+
+priv fn open_arsc<R>(apk: str, zip: ZipFile, f: |Arsc, ZipFile| -> Result<R, Failure> from { f }) -> R fails { Failure } {
+    let .Some(at) = zip.find("resources.arsc") else {
+        fail failure(
+            "NO_RESOURCES", "APK '$apk' does not contain a resources.arsc table.", "Use an APK with compiled Android resources.arsc.",
+        )
+    }
+    let unreadable = "Could not decode resources.arsc:"
+    let held = open_entry(zip, at) catch { ZipBad { what } => fail load_failed(apk, "$unreadable $what") }
+    let bytes = held.view_of(zip) catch { ZipBad { what } => fail load_failed(apk, "$unreadable $what") }
+    let manifest: Vec<u8> = []
+    let manifest_at = zip.find("AndroidManifest.xml")
+    if manifest_at is .Some(m) { manifest = zip.read(m) catch { ZipBad { what } => fail load_failed(apk, "$unreadable $what") } }
+    let table = ResTable.parse(bytes) catch { ResBad { what } => fail load_failed(apk, what) }
+    let framework: Vec<u8> = []
+    let model = try {
+        // References are looked up in one package; a table with several is not supported.
+        if table.packages.len() != 1 { fail ResBad { what: "the table has several packages" } }
+        let version: Option<i32> = if manifest_at.is_some() { framework_version(manifest)? } else { .None }
+        if table.packages[0].id != 1 { framework = framework_table(version)? }
+        Arsc.of(move table, framework)?
+    } catch { ResBad { what } => fail table_failed(what) }
+    f(model, zip)?
+}

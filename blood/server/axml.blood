@@ -1,0 +1,338 @@
+namespace server
+
+/// Why a binary XML document or a resource table cannot be read.
+@derive(Show)
+pub struct ResBad { pub what: str }
+
+/// The index that means "none" in binary XML.
+pub const NO_STRING: u32 = 0xffffffff
+
+pub const ANDROID_NS: str = "http://schemas.android.com/apk/res/android"
+
+/// `0x` and eight digits.
+pub fn hex_id(id: u32) -> str { "0x${hex_text(id.to_u64(), 8)}" }
+
+/// Lowercase hexadecimal with at least `width` digits.
+pub fn hex_text(value: u64, width: u64) -> str {
+    let digits: u64 = 1
+    while digits < 16 && (value >> (digits * 4)) != 0 { digits = digits + 1 }
+    let out = std.bytes.Bytes.new()
+    out.push_hex(value, std.num.max(width, digits), .Lower)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn res_malformed(section: str, at: u64, reason: str) -> ResBad {
+    ResBad { what: "malformed $section at offset 0x${hex_text(at, 1)}: $reason" }
+}
+
+pub fn res_invalid(section: str, reason: str) -> ResBad { ResBad { what: "invalid $section: $reason" } }
+
+pub fn res_need(d: [u8], at: u64, n: u64, section: str) -> () fails { ResBad } {
+    if at <= d.len() && d.len() - at >= n { return }
+    let have = if at < d.len() { d.len() - at } else { 0 }
+    fail ResBad { what: "truncated $section at offset 0x${hex_text(at, 1)}: need $n bytes, have $have" }
+}
+
+pub fn res_u16(d: [u8], at: u64, section: str) -> u64 fails { ResBad } {
+    res_need(d, at, 2, section)?
+    std.bytes.load_u16_le(d, at).to_u64()
+}
+
+pub fn res_u32(d: [u8], at: u64, section: str) -> u32 fails { ResBad } {
+    res_need(d, at, 4, section)?
+    std.bytes.load_u32_le(d, at)
+}
+
+/// A typed value: a type byte and 32 bits whose meaning the type gives.
+@derive(Copy, Eq)
+pub struct ResValue { pub kind: u8, pub data: u32 }
+
+pub const VALUE_REFERENCE: u8 = 1
+pub const VALUE_ATTRIBUTE: u8 = 2
+pub const VALUE_STRING: u8 = 3
+pub const VALUE_INT: u8 = 0x10
+
+pub fn res_value(d: [u8], at: u64, section: str) -> ResValue fails { ResBad } {
+    res_need(d, at, 8, section)?
+    ResValue { kind: d[at + 3], data: std.bytes.load_u32_le(d, at + 4) }
+}
+
+/// A chunk of a resource file, by the offsets of its start and end.
+@derive(Copy, Eq)
+pub struct ResChunk { pub kind: u64, pub header: u64, pub from: u64, pub to: u64 }
+
+/// The chunks between `from` and `to`. Fails unless each one fits.
+pub fn res_chunks(d: [u8], from: u64, to: u64, section: str) -> Vec<ResChunk> fails { ResBad } {
+    if from > to || to > d.len() { fail res_malformed(section, from, "chunk container extends past input") }
+    let out: Vec<ResChunk> = []
+    let at = from
+    while to - at >= 8 {
+        let header = res_u16(d, at + 2, section)?
+        let size = res_u32(d, at + 4, section)?.to_u64()
+        if size > to - at || size < 8 || header < 8 || header > size {
+            fail res_malformed(section, at, "chunk extends past its container")
+        }
+        out.push(ResChunk { kind: res_u16(d, at, section)?, header, from: at, to: at + size })
+        at = at + size
+    }
+    out
+}
+
+pub fn res_chunk_end(d: [u8], at: u64) -> u64 fails { ResBad } {
+    res_need(d, at, 8, "chunk header")?
+    let size = res_u32(d, at + 4, "chunk header")?.to_u64()
+    if size > d.len() - at || size < 8 { fail res_malformed("chunk header", at, "chunk extends past its container") }
+    at + size
+}
+
+/// A string pool, as offsets into the file it is part of. Strings are decoded when asked for.
+@derive(Copy, Eq)
+pub struct Pool {
+    pub count: u32,
+    pub style_count: u32,
+    pub utf8: bool,
+    /// Where the string offsets, the style offsets, and the strings start, and where the strings end.
+    pub offsets: u64,
+    pub style_offsets: u64,
+    pub strings: u64,
+    pub end: u64,
+}
+
+pub fn Pool.empty() -> Pool { Pool { count: 0, style_count: 0, utf8: true, offsets: 0, style_offsets: 0, strings: 0, end: 0 } }
+
+pub fn Pool.parse(file: [u8], from: u64, to: u64) -> Pool fails { ResBad } {
+    let d = file[from..to]
+    res_need(d, 0, 28, "string pool")?
+    let header = res_u16(d, 2, "string pool")?
+    if header < 28 { fail res_malformed("string pool", 2, "header is too short") }
+    let count = res_u32(d, 8, "string pool")?
+    let style_count = res_u32(d, 12, "string pool")?
+    let flags = res_u32(d, 16, "string pool")?
+    let strings = res_u32(d, 20, "string pool")?.to_u64()
+    let styles = res_u32(d, 24, "string pool")?.to_u64()
+    res_need(d, header, (count.to_u64() + style_count.to_u64()) * 4, "string pool offsets")?
+    if strings > d.len() || (style_count > 0 && (styles < strings || styles > d.len())) {
+        fail res_malformed("string pool", 20, "string or style data start is outside pool")
+    }
+    Pool {
+        count, style_count, utf8: (flags & 0x100) != 0, offsets: from + header,
+        style_offsets: from + header + count.to_u64() * 4, strings: from + strings,
+        end: if style_count > 0 { from + styles } else { to },
+    }
+}
+
+/// String `i`, or none when the pool is shorter. Unpaired surrogates become U+FFFD.
+pub fn Pool.text(p: Pool, file: [u8], i: u32) -> Option<str> fails { ResBad } {
+    if i >= p.count { return .None }
+    let at = p.strings + res_u32(file, p.offsets + i.to_u64() * 4, "string offset")?.to_u64()
+    if at >= p.end { fail res_malformed("string pool", at, "string offset extends past pool") }
+    .Some(if p.utf8 { pool_utf8(file[..p.end], at)? } else { pool_utf16(file[..p.end], at)? })
+}
+
+priv fn pool_utf8(d: [u8], from: u64) -> str fails { ResBad } {
+    let at = from
+    let units = pool_length(d, mut at)?
+    let size = pool_length(d, mut at)?
+    res_need(d, at, size + 1, "utf8 string")?
+    // The packager cuts both lengths to 15 bits, so a longer string ends at the first terminator a
+    // multiple of 32 KiB further on.
+    let end = at + size
+    while d[end] != 0 {
+        end = end + 0x8000
+        if end >= d.len() { fail res_malformed("utf8 string", at, "string is not terminated") }
+    }
+    let raw = d[at..end]
+    let text = std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => pool_mutf8(raw)? }
+    let length = if std.bytes.is_ascii(raw) { text.len() } else { utf16_units(text) }
+    if (length & 0x7fff) != units { fail res_malformed("utf8 string", from, "decoded UTF-16 length does not match") }
+    text
+}
+
+priv fn pool_length(d: [u8], mut at: u64) -> u64 fails { ResBad } {
+    res_need(d, at, 1, "utf8 length")?
+    let first = d[at].to_u64()
+    if first < 0x80 {
+        at = at + 1
+        return first
+    }
+    res_need(d, at, 2, "utf8 length")?
+    at = at + 2
+    ((first & 0x7f) << 8) | d[at - 1].to_u64()
+}
+
+/// Text that is not UTF-8 may still be MUTF-8, which writes surrogates as separate characters. A byte
+/// that is neither becomes U+FFFD; only a character cut off by the end is an error.
+priv fn pool_mutf8(d: [u8]) -> str fails { ResBad } {
+    let units: Vec<u16> = []
+    let at: u64 = 0
+    while at < d.len() && d[at] != 0 {
+        let lead = d[at]
+        let size: u64 = if lead < 0x80 { 1 } else if lead >= 0xc0 && lead < 0xe0 { 2 } else if lead >= 0xe0 && lead < 0xf0 { 3 } else { 0 }
+        if d.len() - at < size { fail res_invalid("utf8 string", "invalid UTF-8/MUTF-8") }
+        let good = size > 0
+        for k in at + 1..at + std.num.max(size, 1) { if (d[k] & 0xc0) != 0x80 { good = false } }
+        if good { units.push((dex.utf16_unit(d, mut at) & 0xffff).to_u16()) } else {
+            units.push(0xfffd)
+            at = at + 1
+        }
+    }
+    utf16_text(units)
+}
+
+priv fn pool_utf16(d: [u8], from: u64) -> str fails { ResBad } {
+    let count = res_u16(d, from, "utf16 length")?
+    let at = from + 2
+    if count >= 0x8000 {
+        count = ((count & 0x7fff) << 16) | res_u16(d, at, "utf16 length")?
+        at = at + 2
+    }
+    if count > (d.len() - at) / 2 { fail res_malformed("utf16 string", at, "string extends past pool") }
+    let out = std.text.with_capacity(count)
+    let i: u64 = 0
+    while i < count {
+        let unit = std.bytes.load_u16_le(d, at + i * 2).to_u32()
+        i = i + 1
+        if unit >= 0xd800 && unit < 0xdc00 && i < count {
+            let low = std.bytes.load_u16_le(d, at + i * 2).to_u32()
+            if low >= 0xdc00 && low < 0xe000 {
+                out.push_scalar(0x10000 + ((unit - 0xd800) << 10) + (low - 0xdc00))
+                i = i + 1
+                continue
+            }
+        }
+        out.push_scalar(if unit >= 0xd800 && unit < 0xe000 { 0xfffd } else { unit })
+    }
+    out
+}
+
+/// UTF-16 to text. Unpaired surrogates become U+FFFD.
+pub fn utf16_text(units: [u16]) -> str {
+    let out = std.text.with_capacity(units.len())
+    let i: u64 = 0
+    while i < units.len() {
+        let unit = units[i].to_u32()
+        i = i + 1
+        if unit >= 0xd800 && unit < 0xdc00 && i < units.len() && units[i] >= 0xdc00 && units[i] < 0xe000 {
+            out.push_scalar(0x10000 + ((unit - 0xd800) << 10) + (units[i].to_u32() - 0xdc00))
+            i = i + 1
+            continue
+        }
+        out.push_scalar(if unit >= 0xd800 && unit < 0xe000 { 0xfffd } else { unit })
+    }
+    out
+}
+
+/// One step of a document. Names, prefixes, and texts are string indices, `NO_STRING` when absent.
+@derive(Copy, Eq)
+pub enum XmlEvent {
+    StartNamespace { prefix: u32, uri: u32 },
+    EndNamespace { prefix: u32, uri: u32 },
+    /// The attributes are `count` records of `stride` bytes at `attributes`.
+    StartElement { ns: u32, name: u32, attributes: u64, count: u64, stride: u64 },
+    EndElement { ns: u32, name: u32 },
+    Text { text: u32 },
+}
+
+@derive(Copy, Eq)
+pub struct XmlAttribute {
+    pub ns: u32,
+    pub name: u32,
+    /// The text the attribute was written as.
+    pub raw: u32,
+    pub value: ResValue,
+}
+
+/// A binary XML document read in place.
+pub struct Xml { pub data: [u8], pub pool: Pool, pub events: Vec<XmlEvent>, priv ids: u64, priv id_count: u64 }
+
+/// Checks the whole document, including that every string decodes, so the lookups below cannot fail.
+pub fn Xml.parse(d: [u8]) -> Xml fails { ResBad } {
+    res_need(d, 0, 8, "axml document")?
+    let kind = res_u16(d, 0, "axml document")?
+    if kind != 3 { fail res_invalid("axml document", "expected XML document, got 0x${hex_text(kind, 4)}") }
+    let header = res_u16(d, 2, "axml document")?
+    let end = res_chunk_end(d, 0)?
+    if header < 8 || header > end { fail res_invalid("axml document", "invalid header size") }
+    let pool: Option<Pool> = .None
+    let ids: u64 = 0
+    let id_count: u64 = 0
+    let events: Vec<XmlEvent> = []
+    for c in res_chunks(d, header, end, "axml chunk")? {
+        if c.kind == 1 && pool.is_none() {
+            pool = .Some(Pool.parse(d, c.from, c.to)?)
+        } else if c.kind == 0x180 && ids == 0 {
+            let size = c.to - c.from - c.header
+            if size % 4 != 0 { res_u32(d[c.from..c.to], c.header + size / 4 * 4, "axml resource ids")? }
+            ids = c.from + c.header
+            id_count = size / 4
+        } else if c.kind >= 0x100 && c.kind <= 0x104 {
+            events.push(xml_event(d, c)?)
+        }
+    }
+    let .Some(strings) = pool else { fail res_invalid("axml document", "no string pool found") }
+    for i in 0..strings.count { let _ = strings.text(d, i)? }
+    Xml { data: d, pool: strings, events, ids, id_count }
+}
+
+priv fn xml_event(d: [u8], c: ResChunk) -> XmlEvent fails { ResBad } {
+    let body = d[c.from..c.to]
+    let at = c.header
+    if at < 16 { fail res_invalid("axml node", "header is shorter than 16 bytes") }
+    let what = match c.kind {
+        0x100 | 0x101 => "axml namespace"
+        0x102 => "axml start element"
+        0x103 => "axml end element"
+        _ => "axml text"
+    }
+    res_need(body, at, if c.kind == 0x102 { 20 } else if c.kind == 0x104 { 12 } else { 8 }, what)?
+    let first = res_u32(body, at, what)?
+    let second = res_u32(body, at + 4, what)?
+    match c.kind {
+        0x100 => .StartNamespace { prefix: first, uri: second }
+        0x101 => .EndNamespace { prefix: first, uri: second }
+        0x102 => {
+            let stride = res_u16(body, at + 10, what)?
+            if stride == 0 { stride = 20 }
+            if stride < 20 { fail res_malformed(what, c.from + at + 10, "attribute stride is smaller than 20 bytes") }
+            let from = at + res_u16(body, at + 8, what)?
+            let count = res_u16(body, at + 12, what)?
+            res_need(body, from, count * stride, "axml attributes")?
+            .StartElement { ns: first, name: second, attributes: c.from + from, count, stride }
+        }
+        0x103 => .EndElement { ns: first, name: second }
+        _ => .Text { text: first }
+    }
+}
+
+/// The string at `i`, or none when there is no such string.
+pub fn Xml.string(x: Xml, i: u32) -> Option<str> { x.pool.text(x.data, i) catch { ResBad { .. } => .None } }
+
+/// The string at `i`, or empty text.
+pub fn Xml.text(x: Xml, i: u32) -> str { x.string(i) ?? "" }
+
+/// The resource id of an attribute name, or zero.
+pub fn Xml.id_of(x: Xml, name: u32) -> u32 {
+    if name.to_u64() < x.id_count { std.bytes.load_u32_le(x.data, x.ids + name.to_u64() * 4) } else { 0 }
+}
+
+/// The attributes of an element. Other events have none.
+pub fn Xml.attributes(x: Xml, event: XmlEvent) -> Vec<XmlAttribute> {
+    let out: Vec<XmlAttribute> = []
+    if event is .StartElement { attributes, count, stride, .. } {
+        for i in 0..count {
+            let at = attributes + i * stride
+            out.push(XmlAttribute {
+                ns: std.bytes.load_u32_le(x.data, at), name: std.bytes.load_u32_le(x.data, at + 4),
+                raw: std.bytes.load_u32_le(x.data, at + 8),
+                value: ResValue { kind: x.data[at + 15], data: std.bytes.load_u32_le(x.data, at + 16) },
+            })
+        }
+    }
+    out
+}
+
+/// The text of an attribute: as it was written, else its string value.
+pub fn Xml.attribute_text(x: Xml, a: XmlAttribute) -> Option<str> {
+    if a.raw != NO_STRING { return x.string(a.raw) }
+    if a.value.kind == VALUE_STRING { x.string(a.value.data) } else { .None }
+}

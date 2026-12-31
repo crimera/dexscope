@@ -1,0 +1,285 @@
+namespace server
+
+pub struct Entry { pub name: str, pub dex: view.Dex }
+
+/// A class: which DEX entry defines it, and its index there.
+@derive(Copy, Eq)
+pub struct ClassRef { pub entry: u32, pub index: u32 }
+
+/// An open APK. Entries are in name order. It is shared read-only between requests.
+pub struct Apk {
+    /// The path the request named, made absolute.
+    pub path: str,
+    pub entries: Vec<Entry>,
+    /// Every class by descriptor (UTF-8 order), then in entry and file order.
+    pub sorted: Vec<ClassRef>,
+    /// Which methods use what, see `Apk.with_refs`.
+    pub refs: Lazy<ApkRefs>,
+}
+
+/// Drops what was derived from an APK. Pass it to `Shared.release_with`.
+priv fn close_apk(move a: Apk) {
+    let Apk { refs, .. } = move a
+    Lazy.close(move refs)
+}
+
+pub fn Apk.dex(a: Apk, c: ClassRef) -> view view.Dex { a.entries[c.entry.to_u64()].dex }
+pub fn Apk.class(a: Apk, c: ClassRef) -> view.Class { a.dex(c).class(c.index) }
+pub fn Apk.descriptor_bytes(a: Apk, c: ClassRef) -> [u8] { a.dex(c).type_bytes(a.class(c).ty) }
+pub fn Apk.descriptor(a: Apk, c: ClassRef) -> str { a.dex(c).type_text(a.class(c).ty) }
+pub fn Apk.entry_name(a: Apk, c: ClassRef) -> view str { a.entries[c.entry.to_u64()].name }
+
+/// Every class in entry and file order.
+pub fn Apk.classes(a: Apk) -> Vec<ClassRef> {
+    let out: Vec<ClassRef> = Vec.with_capacity<ClassRef>(a.sorted.len())
+    for entry in 0..a.entries.len() {
+        for index in 0..a.entries[entry].dex.class_count { out.push(ClassRef { entry: entry.to_u32(), index }) }
+    }
+    out
+}
+
+/// The first position in `sorted` whose descriptor is not before `descriptor` (MUTF-8).
+pub fn Apk.lower_bound(a: Apk, descriptor: [u8]) -> u64 {
+    let lo: u64 = 0
+    let hi = a.sorted.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if std.bytes.cmp(a.descriptor_bytes(a.sorted[mid]), descriptor) == .Less { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Every definition of a class, in entry and file order.
+pub fn Apk.find(a: Apk, descriptor: str) -> [ClassRef] {
+    let wanted = dex.mutf8(descriptor)
+    let from = a.lower_bound(wanted)
+    let to = from
+    while to < a.sorted.len() && std.bytes.eq(a.descriptor_bytes(a.sorted[to]), wanted) { to = to + 1 }
+    a.sorted.view_of()[from..to]
+}
+
+/// What identifies the state of an APK file.
+@derive(Copy, Eq)
+priv struct Stamp { size: u64, modified: i64, dev: u64, inode: u64 }
+
+priv fn stamp(path: str) -> Stamp needs { std.sys.Fs } fails { Failure } {
+    let unreadable = "Could not read APK metadata for '$path':"
+    let st = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind, .. } => fail failure(
+            "APK_NOT_READABLE", "$unreadable ${kind.message()}", "Check the APK path and permissions, then retry.",
+        )
+    }
+    if st.kind != .File {
+        fail failure("APK_NOT_READABLE", "$unreadable APK is not a regular file", "Check the APK path and permissions, then retry.")
+    }
+    Stamp { size: st.len, modified: st.modified.ns, dev: st.dev, inode: st.inode }
+}
+
+priv fn parse_failed(apk: str, detail: str) -> Failure {
+    failure(
+        "DEX_PARSE_FAILED", "Could not parse DEX entries in APK '$apk': ${safe_message(detail)}",
+        "Replace or re-obtain the APK, then retry the search.",
+    )
+}
+
+priv fn too_large(limit: str, value: u64, observed: u64) -> Failure {
+    let d = Obj.new()
+    d.text("limit", limit)
+    d.int("limit_value", value.to_i64())
+    d.int("observed_at_least", observed.to_i64())
+    failure(
+        "INDEX_INPUT_TOO_LARGE", "APK exceeds the configured $limit limit of $value (observed at least $observed).",
+        "Use an APK within the configured bounded input limits, then retry.",
+    ).with_diagnostics(d.done())
+}
+
+pub const MAX_CACHED_APKS: u64 = 4
+pub const DEFAULT_CACHED_APKS: u64 = 2
+
+/// The most DEX entries and classes an APK may have.
+pub struct Limits { pub entries: u64, pub classes: u64 }
+
+pub fn configured_limits() -> Limits needs { std.sys.Env } {
+    let entries = whole_number(std.sys.Env.var("DEXSCOPE_INDEX_MAX_DEX_ENTRIES") ?? "") ?? 0
+    let classes = whole_number(std.sys.Env.var("DEXSCOPE_INDEX_MAX_CLASSES") ?? "") ?? 0
+    Limits { entries: if entries > 0 { entries } else { 4096 }, classes: if classes > 0 { classes } else { 1000000 } }
+}
+
+/// Opens the DEX entries of the APK, or of a bare DEX file, at `path`. `apk` is the name for messages.
+priv fn load(path: str, apk: str, limits: Limits) -> Apk needs { std.sys.Fs } fails { Failure } {
+    let raw = dex_buffers(path, apk, limits)?
+    if raw.len() == 0 {
+        fail failure("NO_DEX", "APK '$apk' does not contain DEX entries.", "Use an APK containing readable classes.dex entries.")
+    }
+    raw.sort_by { (a: Raw, b: Raw) -> std.Ordering => a.name.cmp(b.name) }
+    let entries: Vec<Entry> = []
+    let classes: u64 = 0
+    for r in move raw {
+        let Raw { name, bytes } = move r
+        let dex = view.open(move bytes) catch {
+            dex.Bad { what, .. } => fail failure(
+                "DEX_PARSE_FAILED", "Could not parse DEX entry '$name' in APK '$apk': ${safe_message(what)}",
+                "Replace or re-obtain the APK, then retry the search.",
+            )
+        }
+        classes = classes + dex.class_count.to_u64()
+        if classes > limits.classes { fail too_large("classes", limits.classes, limits.classes + 1) }
+        entries.push(Entry { name, dex: move dex })
+    }
+    let sorted = sorted_classes(entries)
+    Apk { path: apk.clone(), entries: move entries, sorted: move sorted, refs: Lazy.new() }
+}
+
+priv fn sorted_classes(entries: [Entry]) -> Vec<ClassRef> {
+    let out: Vec<ClassRef> = []
+    for entry in 0..entries.len() {
+        for index in 0..entries[entry].dex.class_count { out.push(ClassRef { entry: entry.to_u32(), index }) }
+    }
+    out.sort_by { (a: ClassRef, b: ClassRef) -> std.Ordering =>
+        let c = std.bytes.cmp(class_name(entries, a), class_name(entries, b))
+        if c != .Equal { return c }
+        if a.entry != b.entry { a.entry.cmp(b.entry) } else { a.index.cmp(b.index) }
+    }
+    out
+}
+
+priv fn class_name(entries: [Entry], c: ClassRef) -> [u8] {
+    let v: view view.Dex = entries[c.entry.to_u64()].dex
+    v.type_bytes(v.class(c.index).ty)
+}
+
+priv struct Raw { name: str, bytes: Vec<u8> }
+
+priv fn dex_buffers(path: str, apk: str, limits: Limits) -> Vec<Raw> needs { std.sys.Fs } fails { Failure } {
+    let zip = open_zip(path) catch {
+        ZipBad { what } => {
+            // A bare DEX file has no archive around it.
+            let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { kind, .. } => fail parse_failed(apk, kind.message()) }
+            if !starts_dex(bytes) { fail parse_failed(apk, what) }
+            let name = std.path.relative(std.path.parent(path) catch { NotFound {} => "/" }, path)
+            return [Raw { name, bytes: move bytes }]
+        }
+    }
+    let result = try archive_buffers(zip, apk, limits)
+    zip.close()
+    result?
+}
+
+priv fn starts_dex(bytes: [u8]) -> bool { std.bytes.starts_with(bytes, b"dex\n") }
+
+/// Every entry whose content starts like a DEX file, whatever its name.
+priv fn archive_buffers(zip: ZipFile, apk: str, limits: Limits) -> Vec<Raw> fails { Failure } {
+    let out: Vec<Raw> = []
+    for i in 0..zip.entries.len() {
+        if zip.entries[i].size < 0x70 || zip.entries[i].name.ends_with("/") { continue }
+        if !zip.starts_with(i, b"dex\n") { continue }
+        if out.len() >= limits.entries { fail too_large("DEX entries", limits.entries, out.len() + 1) }
+        let name = zip.entries[i].name.clone()
+        let bytes = zip.read(i) catch {
+            ZipBad { what } => fail failure(
+                "DEX_PARSE_FAILED", "Could not read DEX entry '$name' in APK '$apk': ${safe_message(what)}",
+                "Replace or re-obtain the APK, then retry the search.",
+            )
+        }
+        out.push(Raw { name, bytes: move bytes })
+    }
+    out
+}
+
+priv linear struct Cached { path: str, stamp: Stamp, apk: std.sync.Shared<Apk> }
+
+/// The open APKs, most recently used first. Loads run one at a time.
+pub struct Repository { priv cached: std.sync.Mutex<Vec<Cached>>, priv max: u64, priv limits: Limits }
+
+pub fn Repository.new(max: u64, move limits: Limits) -> Repository {
+    Repository { cached: std.sync.Mutex.new(Vec.new_linear<Cached>()), max, limits }
+}
+
+priv fn drop_cached(move c: Cached) {
+    let Cached { apk, .. } = move c
+    std.sync.Shared.release_with(move apk) { move a => close_apk(move a) }
+}
+
+pub fn Repository.close(move r: Repository) {
+    let Repository { cached, .. } = move r
+    Vec.drain_with(std.sync.Mutex.into_inner(move cached)) { move c => drop_cached(move c) }
+}
+
+pub fn Repository.clear(r: Repository) {
+    let old = r.cached.with { mut list => std.mem.replace(mut list, Vec.new_linear<Cached>()) }
+    Vec.drain_with(move old) { move c => drop_cached(move c) }
+}
+
+/// Runs `f` on the APK at `path`, opening it first when it is not cached or has changed. `f` returns
+/// a `Result` (`{ a => try work(a) }`) because the shared handle cannot lend to a closure that fails.
+pub fn Repository.with_apk<R>(
+    r: Repository, path: str, f: (Apk) -> Result<R, Failure> from { f },
+) -> R needs { std.sys.Fs } fails { Failure } {
+    let shared = r.share(path)?
+    let result = shared.with(f)
+    std.sync.Shared.release_with(move shared) { move a => close_apk(move a) }
+    result?
+}
+
+priv fn Repository.share(r: Repository, name: str) -> std.sync.Shared<Apk> needs { std.sys.Fs } fails { Failure } {
+    let path = resolve(name)?
+    let now = stamp(path)?
+    r.cached.with { mut list =>
+        for i in 0..list.len_linear() {
+            if list.view_linear()[i].path != path { continue }
+            let hit = list.remove(i) catch { NotFound {} => break }
+            if hit.stamp == now {
+                let handle = hit.apk.share()
+                push_front(mut list, move hit)
+                return handle
+            }
+            drop_cached(move hit)
+            break
+        }
+        let apk = load(path, name, r.limits)?
+        let after = try stamp(path)
+        if !(after is .Ok(s) && s == now) {
+            close_apk(move apk)
+            let _ = after?
+            fail Failure {
+                retryable: true,
+                ..failure(
+                    "APK_CHANGED_DURING_LOAD", "APK '$name' changed while its DEX entries were being loaded.",
+                    "Wait for the APK write to complete, then retry.",
+                )
+            }
+        }
+        let fresh = std.sync.Shared.new(move apk)
+        let handle = fresh.share()
+        push_front(mut list, Cached { path: path.clone(), stamp: now, apk: move fresh })
+        while list.len_linear() > r.max {
+            let old = list.pop_linear() catch { NotFound {} => break }
+            drop_cached(move old)
+        }
+        handle
+    }
+}
+
+/// Puts `c` first and keeps the order of the rest.
+priv fn push_front(mut list: Vec<Cached>, move c: Cached) {
+    list.push_linear(move c)
+    let i = list.len_linear() - 1
+    while i > 0 {
+        list.swap(i, i - 1)
+        i = i - 1
+    }
+}
+
+/// What the `index_*` commands report about a cached APK.
+pub struct CachedInfo { pub path: str, pub dex_count: u64, pub class_count: u64 }
+
+pub fn Repository.info(r: Repository) -> Vec<CachedInfo> {
+    r.cached.with { mut list =>
+        let out: Vec<CachedInfo> = []
+        for c in list.view_linear() {
+            let (dex_count, class_count) = c.apk.with { a => (a.entries.len(), a.sorted.len()) }
+            out.push(CachedInfo { path: c.path.clone(), dex_count, class_count })
+        }
+        out
+    }
+}

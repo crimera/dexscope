@@ -1,0 +1,256 @@
+namespace server
+
+pub const MAX_COMPARED: u64 = 8
+priv const MAX_FLAGS: u64 = 2
+priv const MAX_FLAG_TEXT: u64 = 512
+priv const NO_SINGLE_FEATURE: str = "no single distinguishing feature; add constraints or accept multiple matches"
+
+/// What is known about one of several matching methods. The lists are sorted and have no duplicates.
+pub struct MethodFeatures {
+    /// `Lcls;->name(params)ret`.
+    pub id: str,
+    pub class: str,
+    pub name: str,
+    pub return_type: str,
+    pub parameters: Vec<str>,
+    pub access: Vec<str>,
+    pub strings: Vec<str>,
+    pub calls: Vec<str>,
+    pub reads: Vec<str>,
+    pub writes: Vec<str>,
+    pub callers: Vec<str>,
+}
+
+/// A `dry-run` flag that would select one candidate only.
+pub struct Suggestion { pub kind: str, pub flag: str }
+
+pub struct CandidateReport { pub features: MethodFeatures, pub suggestions: Vec<Suggestion> }
+
+pub enum MatchReport {
+    Candidates { candidates: Vec<CandidateReport>, differ: Vec<str> },
+    /// Too many matches to compare one by one.
+    TooMany { matches: u64, classes: u64, names: u64 },
+}
+
+pub fn sorted_set(move items: Vec<str>) -> Vec<str> {
+    items.sort()
+    items.dedup()
+    items
+}
+
+/// Quotes text for a POSIX shell unless every character is safe.
+pub fn shell_quote(text: str) -> str {
+    let safe = text != ""
+    for c in text.chars() {
+        let plain = c < 0x80 && (std.text.is_ascii_alnum(c.to_u8()) || c == '_' || c == '.' || c == '/' || c == ':' || c == '-' || c == '@' || c == '+' || c == ',')
+        if !plain { safe = false }
+    }
+    if safe { text.clone() } else { "'${text.replace("'", "'\\''")}'" }
+}
+
+priv fn features_fields(f: MethodFeatures) -> Vec<str> {
+    let out = f.reads.clone()
+    for w in f.writes { out.push(w.clone()) }
+    sorted_set(move out)
+}
+
+/// The first by `before` of the texts that no text of the other candidates contains, since the flags
+/// match by substring.
+priv fn best_unique(own: [str], others: [Vec<str>], before: (str, str) -> std.Ordering) -> Option<str> {
+    let best: Option<str> = .None
+    for text in own {
+        if text == "" || utf16_len(text) > MAX_FLAG_TEXT { continue }
+        let better = if best is .Some(b) { before(text, b) == .Less } else { true }
+        if better && !in_any_text(text, others) { best = .Some(text.clone()) }
+    }
+    best
+}
+
+priv fn in_any_text(text: str, others: [Vec<str>]) -> bool {
+    for list in others { for other in list { if other.contains(text) { return true } } }
+    false
+}
+
+/// Readable strings first, then shorter ones.
+priv fn string_order(a: str, b: str) -> std.Ordering {
+    let (m, n) = (utf16_len(a), utf16_len(b))
+    if (m < 4) != (n < 4) { return if n < 4 { .Less } else { .Greater } }
+    if m != n { m.cmp(n) } else { a.cmp(b) }
+}
+
+/// Framework symbols first, since they keep their names across versions, then shorter ones.
+priv fn symbol_order(a: str, b: str) -> std.Ordering {
+    if is_framework(a) != is_framework(b) { return if is_framework(a) { .Less } else { .Greater } }
+    length_order(a, b)
+}
+
+priv fn length_order(a: str, b: str) -> std.Ordering { if a.len() != b.len() { a.len().cmp(b.len()) } else { a.cmp(b) } }
+
+priv fn is_framework(symbol: str) -> bool {
+    symbol.starts_with("Ljava/") || symbol.starts_with("Landroid/") || symbol.starts_with("Lkotlin/")
+        || symbol.starts_with("Ljavax/") || symbol.starts_with("Landroidx/")
+}
+
+priv fn suggest_flag(mut out: Vec<Suggestion>, kind: str, option: str, value: str) {
+    if out.len() < MAX_FLAGS { out.push(Suggestion { kind: kind.clone(), flag: "$option ${shell_quote(value)}" }) }
+}
+
+priv fn suggestions_for(all: [MethodFeatures], index: u64) -> Vec<Suggestion> {
+    let this = all[index]
+    let out: Vec<Suggestion> = []
+    let strings: Vec<Vec<str>> = []
+    let calls: Vec<Vec<str>> = []
+    let fields: Vec<Vec<str>> = []
+    let callers: Vec<str> = []
+    let (same_class, same_name, same_return, same_params) = (false, false, false, false)
+    for i in 0..all.len() {
+        if i == index { continue }
+        let other = all[i]
+        strings.push(other.strings.clone())
+        calls.push(other.calls.clone())
+        fields.push(features_fields(other))
+        for c in other.callers { callers.push(c.clone()) }
+        if other.class == this.class { same_class = true }
+        if other.name == this.name { same_name = true }
+        if other.return_type == this.return_type { same_return = true }
+        if other.parameters == this.parameters { same_params = true }
+    }
+    if best_unique(this.strings, strings, string_order) is .Some(s) { suggest_flag(mut out, "string", "--string", s) }
+    // Callers match exactly, not by substring.
+    let caller: Option<str> = .None
+    for c in this.callers {
+        if callers.contains(c) { continue }
+        let better = if caller is .Some(b) { length_order(c, b) == .Less } else { true }
+        if better { caller = .Some(c.clone()) }
+    }
+    if caller is .Some(c) { suggest_flag(mut out, "called_by", "--called-by", c) }
+    if best_unique(this.calls, calls, symbol_order) is .Some(c) { suggest_flag(mut out, "call", "--call", c) }
+    if best_unique(features_fields(this), fields, symbol_order) is .Some(f) { suggest_flag(mut out, "field", "--field", f) }
+    if !same_class {
+        suggest_flag(mut out, "class", "--class", this.class)
+    } else if !same_name {
+        suggest_flag(mut out, "name", "--name", this.name)
+    }
+    for flag in this.access {
+        let shared = false
+        for i in 0..all.len() { if i != index && all[i].access.contains(flag) { shared = true } }
+        if !shared {
+            suggest_flag(mut out, "access", "--access", flag)
+            break
+        }
+    }
+    if !same_return { suggest_flag(mut out, "return", "--return", this.return_type) }
+    if this.parameters.len() > 0 && !same_params { suggest_flag(mut out, "param", "--param", std.text.join(this.parameters, ",")) }
+    out
+}
+
+priv fn kinds_that_differ(all: [MethodFeatures]) -> Vec<str> {
+    let first = all[0]
+    let seen = Vec.filled<bool>(8, false)
+    for f in all {
+        if f.callers != first.callers { seen[0] = true }
+        if f.strings != first.strings { seen[1] = true }
+        if f.calls != first.calls { seen[2] = true }
+        if features_fields(f) != features_fields(first) { seen[3] = true }
+        if f.class != first.class { seen[4] = true }
+        if f.name != first.name { seen[5] = true }
+        if f.access != first.access { seen[6] = true }
+        if f.return_type != first.return_type || f.parameters != first.parameters { seen[7] = true }
+    }
+    let names = ["callers", "strings", "calls", "fields", "class", "name", "access flags", "signature"]
+    let out: Vec<str> = []
+    for i in 0..names.len() { if seen[i] { out.push(names[i].clone()) } }
+    out
+}
+
+/// Compares two or more candidates.
+pub fn analyze_candidates(all: [MethodFeatures]) -> MatchReport {
+    let candidates: Vec<CandidateReport> = []
+    for i in 0..all.len() { candidates.push(CandidateReport { features: all[i].clone(), suggestions: suggestions_for(all, i) }) }
+    .Candidates { candidates: move candidates, differ: kinds_that_differ(all) }
+}
+
+priv fn count_of(count: u64, word: str) -> str { "$count $word${if count == 1 { "" } else { "s" }}" }
+
+/// An item to describe a candidate by: the one its flag names, else the first.
+priv fn pick_item(c: CandidateReport, items: [str], kind: str) -> Option<str> {
+    for s in c.suggestions {
+        if s.kind != kind { continue }
+        for item in items { if s.flag.contains(item) { return .Some(item.clone()) } }
+        break
+    }
+    if items.len() == 0 { .None } else { .Some(items[0].clone()) }
+}
+
+priv fn describe_candidate(c: CandidateReport) -> str {
+    let parts: Vec<str> = []
+    if pick_item(c, c.features.reads, "field") is .Some(f) { parts.push("reads $f") }
+    if pick_item(c, c.features.writes, "field") is .Some(f) { parts.push("writes $f") }
+    parts.push(count_of(c.features.callers.len(), "caller"))
+    if pick_item(c, c.features.strings, "string") is .Some(s) { parts.push("loads \"$s\"") }
+    std.text.join(parts, "   ")
+}
+
+pub fn MatchReport.text(r: MatchReport) -> str {
+    match r {
+        .TooMany { matches, classes, names } =>
+            "$matches matches: narrow first\n  matches span ${if classes == 1 { "1 class" } else { "$classes classes" }} and ${count_of(names, "distinct name")}; add --string, --class or --call to narrow"
+        .Candidates { candidates, differ } => {
+            let out = "ambiguous: ${candidates.len()} methods match"
+            for c in candidates { out.push("\n  ${c.features.id}   ${describe_candidate(c)}") }
+            if differ.len() == 0 {
+                out.push("\nthe candidates share every feature checked")
+            } else {
+                out.push("\nthey differ by: ${std.text.join(differ, ", ")}")
+            }
+            for c in candidates {
+                let flags: Vec<str> = []
+                for s in c.suggestions { flags.push(s.flag.clone()) }
+                out.push("\nto pick ${c.features.id}: ${if flags.len() == 0 { NO_SINGLE_FEATURE.clone() } else { std.text.join(flags, "   or   ") }}")
+            }
+            out
+        }
+    }
+}
+
+pub fn MatchReport.json(r: MatchReport) -> str {
+    let o = Obj.new()
+    match r {
+        .TooMany { matches, classes, names } => {
+            o.int("matches", matches.to_i64())
+            o.bool("narrow_first", true)
+            o.int("distinct_classes", classes.to_i64())
+            o.int("distinct_names", names.to_i64())
+            o.text("hint", "add --string, --class or --call to narrow")
+        }
+        .Candidates { candidates, differ } => {
+            let items: Vec<str> = []
+            for c in candidates { items.push(candidate_json(c)) }
+            o.int("matches", candidates.len().to_i64())
+            o.texts("differ_by", differ)
+            o.json("candidates", array(items))
+        }
+    }
+    o.done()
+}
+
+priv fn candidate_json(c: CandidateReport) -> str {
+    let f = c.features
+    let suggestions: Vec<str> = []
+    for s in c.suggestions {
+        let o = Obj.new()
+        o.text("kind", s.kind)
+        o.text("flag", s.flag)
+        suggestions.push(o.done())
+    }
+    let o = Obj.new()
+    o.text("method", f.id)
+    o.int("callers", f.callers.len().to_i64())
+    o.int("strings", f.strings.len().to_i64())
+    o.int("calls", f.calls.len().to_i64())
+    o.texts("reads", f.reads)
+    o.texts("writes", f.writes)
+    o.json("suggestions", array(suggestions))
+    if c.suggestions.len() == 0 { o.text("note", NO_SINGLE_FEATURE) } else { o.null("note") }
+    o.done()
+}

@@ -1,0 +1,257 @@
+namespace server
+
+const MAX_STACK_LENGTH: u64 = 16384
+
+/// A line of a stack trace, `at pkg.Class.method(Location:line)`.
+priv struct StackFrame { class: str, method: str, location: str, line: Option<i32> }
+
+priv struct FrameLocation { offset: u32, text: str }
+
+/// A method that a frame can mean, with the instructions its line number points to.
+priv struct FrameCandidate { signature: str, how: str, locations: Vec<FrameLocation> }
+
+/// `stack`: finds the methods and instructions behind the frames of an obfuscated stack trace.
+pub fn stack(ctx: Ctx, args: Args) -> Answer needs { std.sys.Fs } fails { Failure } {
+    let apk = args.required_string(["apk"])?
+    let text = args.required_string(["stack_trace", "text"])?
+    if utf16_len(text) > MAX_STACK_LENGTH {
+        fail failure(
+            "INVALID_ARGUMENT", "stack trace exceeds $MAX_STACK_LENGTH characters.",
+            "Provide a smaller stack trace or split it into multiple requests.",
+        )
+    }
+    ctx.repo.with_apk(apk) { a => try stack_answer(a, apk, text) }?
+}
+
+priv fn stack_answer(a: Apk, apk: str, text: str) -> Answer fails { Failure } {
+    let frames: Vec<str> = []
+    let lines: Vec<str> = []
+    for line in text.split("\n") {
+        lines.push(line.clone())
+        let .Some(frame) = parse_frame(line) else { continue }
+        let candidates = frame_candidates(a, apk, frame)?
+        push_stack_frame(mut lines, frame, candidates)
+        frames.push(stack_frame_json(frame, line, candidates))
+    }
+    let output = std.text.join(lines, "\n")
+    let o = Obj.new()
+    o.text("apk", apk)
+    o.int("frame_count", frames.len().to_i64())
+    o.json("frames", array(frames))
+    o.text("output", output)
+    answer(o.done(), output)
+}
+
+/// Java's `\s`.
+priv fn is_stack_space(b: u8) -> bool { b == ' ' || (b >= 9 && b <= 13) }
+
+/// Whether Java's `.` stops somewhere in `text`.
+priv fn has_line_end(text: str) -> bool {
+    text.contains("\n") || text.contains("\r") || text.contains("\u{85}") || text.contains("\u{2028}") || text.contains("\u{2029}")
+}
+
+/// The owner with the method, and the location: the groups of `^\s*at\s+(.+?)\(([^()]*)\)\s*$` in Java.
+priv fn match_frame(line: str) -> Option<(str, str)> {
+    let from: u64 = 0
+    while from < line.len() && is_stack_space(line.byte(from)) { from = from + 1 }
+    if !std.text.matches_at(line, from, "at") { return .None }
+    let start = from + 2
+    while start < line.len() && is_stack_space(line.byte(start)) { start = start + 1 }
+    if start == from + 2 { return .None }
+    let end = line.len()
+    while end > start && is_stack_space(line.byte(end - 1)) { end = end - 1 }
+    if end == start || line.byte(end - 1) != ')' { return .None }
+    let close = end - 1
+    let open = close
+    while open > from + 3 && line.byte(open) != '(' { open = open - 1 }
+    if line.byte(open) != '(' || line[open + 1..close].contains(")") { return .None }
+    // The white space gives characters back when nothing else is left for the owner.
+    if open <= start { start = open - 1 }
+    if start < from + 3 || has_line_end(line[start..open]) { return .None }
+    .Some((line[start..open].clone(), line[open + 1..close].clone()))
+}
+
+priv fn parse_frame(line: str) -> Option<StackFrame> {
+    let .Some(found) = match_frame(line) else { return .None }
+    let dot = found.0.rfind(".") catch { NotFound {} => return .None }
+    if dot == 0 || dot + 1 == found.0.len() { return .None }
+    .Some(StackFrame {
+        class: "L${found.0[0..dot].clone().replace(".", "/")};", method: found.0[dot + 1..].clone(), location: found.1.clone(),
+        line: line_number_of(found.1),
+    })
+}
+
+/// The number after the last colon. Java's `$` also matches before a final line end.
+priv fn line_number_of(location: str) -> Option<i32> {
+    let end = location.len()
+    for tail in ["\r\n", "\n", "\r", "\u{85}", "\u{2028}", "\u{2029}"] {
+        if location.ends_with(tail) {
+            end = end - tail.len()
+            break
+        }
+    }
+    let from = end
+    while from > 0 && std.text.is_ascii_digit(location.byte(from - 1)) { from = from - 1 }
+    if from == end || from == 0 || location.byte(from - 1) != ':' { return .None }
+    let .Some(n) = parse_i64(location[from..end]) else { return .None }
+    if n > 0x7fffffff { .None } else { .Some(n.to_i32()) }
+}
+
+@derive(Copy)
+priv struct LineEvent { address: i32, line: i32 }
+
+priv fn debug_uleb(d: [u8], mut at: u64) -> u32 fails { Failure } {
+    dex.get_uleb(d, mut at) catch {
+        dex.Bad { .. } => fail internal_error(
+            if at >= d.len() { "the debug info stream is truncated" } else { "a LEB128 value in the debug info stream is too long" },
+        )
+    }
+}
+
+/// The line table of a method, by address.
+priv fn line_events(d: [u8], code: u32) -> Vec<LineEvent> fails { Failure } {
+    let out: Vec<LineEvent> = []
+    let header = code.to_u64() + 8
+    if header + 4 > d.len() { fail internal_error("the code item is truncated") }
+    let at = std.bytes.load_u32_le(d, header).to_u64()
+    if at == 0 { return out }
+    let line = debug_uleb(d, mut at)?.to_i32()
+    for _ in 0..debug_uleb(d, mut at)? { let _ = debug_uleb(d, mut at)? }
+    let address: i32 = 0
+    while true {
+        if at >= d.len() { fail internal_error("the debug info stream is truncated") }
+        let op = d[at]
+        at = at + 1
+        match op {
+            0 => break
+            1 => address = wrapped_sum(address, debug_uleb(d, mut at)?.to_i32())
+            2 => {
+                let lines = dex.get_sleb(d, mut at) catch { dex.Bad { .. } => fail internal_error("the debug info stream is truncated") }
+                line = wrapped_sum(line, lines.to_i32())
+            }
+            // Register, name, and type, then a signature for the extended form.
+            3 | 4 => for _ in 0..op { let _ = debug_uleb(d, mut at)? }
+            5 | 6 | 9 => {
+                let _ = debug_uleb(d, mut at)?
+            }
+            7 | 8 => {}
+            _ => {
+                let special = op.to_i32() - 10
+                address = wrapped_sum(address, special / 15)
+                line = wrapped_sum(line, special % 15 - 4)
+                out.push(LineEvent { address, line })
+            }
+        }
+    }
+    out.sort_by { (x: LineEvent, y: LineEvent) -> std.Ordering => x.address.cmp(y.address) }
+    out
+}
+
+@overflow(wrap)
+priv fn wrapped_sum(a: i32, b: i32) -> i32 { a + b }
+
+priv struct FrameMethod { at: ClassRef, slot: MethodSlot, signature: str }
+
+priv fn frame_candidates(a: Apk, apk: str, f: StackFrame) -> Vec<FrameCandidate> fails { Failure } {
+    let methods: Vec<FrameMethod> = []
+    for c in a.find(f.class) {
+        let v = a.dex(c)
+        for slot in class_methods(v, c.index)? {
+            if v.string(v.method(slot.method).name) != f.method { continue }
+            let signature = "${f.class}->${v.signature(slot.method)}"
+            let known = false
+            for m in methods { if m.signature == signature { known = true } }
+            if !known { methods.push(FrameMethod { at: c, slot, signature }) }
+        }
+    }
+    methods.sort_by { (x: FrameMethod, y: FrameMethod) -> std.Ordering => cmp_utf16(x.signature, y.signature) }
+    let out: Vec<FrameCandidate> = []
+    for m in methods {
+        let candidate = FrameCandidate { signature: m.signature.clone(), how: "no_line_number", locations: [] }
+        if f.line is .Some(line) { locate_line(a, apk, f, m, line, mut candidate)? }
+        out.push(move candidate)
+    }
+    out
+}
+
+/// Reads `line` as a line of the debug table, and for an unknown source also as a code offset.
+priv fn locate_line(a: Apk, apk: str, f: StackFrame, m: FrameMethod, line: i32, mut out: FrameCandidate) -> () fails { Failure } {
+    out.how = "unresolved_source_position"
+    if m.slot.code == 0 { return }
+    let v = a.dex(m.at)
+    let events = line_events(v.data, m.slot.code)?
+    let by_offset = std.text.lower(f.location).starts_with("unknown source")
+    if events.len() == 0 && !by_offset { return }
+    let d = Disassembly.new(v, f.class, m.slot, false)?
+    let next: u64 = 0
+    let active: Option<i32> = .None
+    for i in 0..d.len() {
+        while next < events.len() {
+            if events[next].address.to_i64() > d.offsets[i].to_i64() { break }
+            active = .Some(events[next].line)
+            next = next + 1
+        }
+        if active == .Some(line) { out.locations.push(stack_frame_location(a, apk, f, m, d, i)?) }
+    }
+    if out.locations.len() > 0 {
+        out.how = "dex_debug_line_number"
+    } else if by_offset {
+        if d.index_at(line.to_i64()) is .Some(i) {
+            out.locations.push(stack_frame_location(a, apk, f, m, d, i)?)
+            out.how = "dex_pc"
+        }
+    }
+}
+
+/// The instruction as `inspect_method` shows it, with the failures that command would have, such as for
+/// a class that is defined twice.
+priv fn stack_frame_location(a: Apk, apk: str, f: StackFrame, m: FrameMethod, d: Disassembly, i: u64) -> FrameLocation fails { Failure } {
+    check_method_name(f.class, d.signature)?
+    let _ = locate_method(a, apk, f.class, d.signature)?
+    FrameLocation { offset: d.offsets[i], text: d.text(a.dex(m.at), i, true)? }
+}
+
+priv fn push_stack_frame(mut lines: Vec<str>, f: StackFrame, candidates: [FrameCandidate]) {
+    if candidates.len() == 0 { lines.push("  -> no method named ${f.method} found in ${f.class}") }
+    if candidates.len() > 1 { lines.push("  -> ambiguous: ${candidates.len()} candidate methods") }
+    for c in candidates {
+        lines.push("  -> ${c.signature}")
+        let .Some(line) = f.line else {
+            lines.push("     ${f.location}: no source line number to map")
+            continue
+        }
+        if c.locations.len() == 0 { lines.push("     ${f.location} matched neither a DEX debug line nor an instruction pc") }
+        let what = if c.how == "dex_pc" { "DEX pc $line (code units)" } else { "a DEX debug line number" }
+        for l in c.locations { lines.push("     ${f.location} interpreted as $what -> ${l.text}") }
+    }
+}
+
+priv fn stack_frame_json(f: StackFrame, line: str, candidates: [FrameCandidate]) -> str {
+    let how = if candidates.len() == 0 { "unresolved_method" } else { candidates[0].how.clone() }
+    let items: Vec<str> = []
+    for c in candidates {
+        if c.how != how { how = "mixed_line_and_pc" }
+        let locations: Vec<str> = []
+        for l in c.locations {
+            let o = Obj.new()
+            o.int("code_offset", l.offset.to_i64())
+            o.text("instruction", l.text)
+            locations.push(o.done())
+        }
+        let o = Obj.new()
+        o.text("signature", c.signature)
+        o.text("interpretation", c.how)
+        o.json("locations", array(locations))
+        items.push(o.done())
+    }
+    let o = Obj.new()
+    o.text("line", line)
+    o.text("class", f.class)
+    o.text("method", f.method)
+    o.text("location", f.location)
+    if f.line is .Some(n) { o.int("line_number", n.to_i64()) } else { o.null("line_number") }
+    o.text("interpretation", how)
+    o.bool("ambiguous", candidates.len() > 1)
+    o.json("candidates", array(items))
+    o.done()
+}

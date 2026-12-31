@@ -1,0 +1,119 @@
+namespace server
+
+/// Answers a request for anything but a forwarded command.
+pub fn dispatch(ctx: Ctx, analysis: std.sync.Semaphore, r: Request) -> Answer
+needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+    let command = canonical_command(r.command)
+    match command {
+        "ping" => {
+            let o = Obj.new()
+            o.text("status", "RUNNING")
+            o.text("socket", ctx.socket)
+            return answer(o.done(), "RUNNING")
+        }
+        "shutdown" => return Answer { shutdown: true, ..answer("\"SHUTTING DOWN\"", "SHUTTING DOWN") }
+        "trim_cache" => {
+            ctx.repo.clear()
+            // Freed pages stay with the allocator until it is asked to give them back.
+            let _ = std.mem.trim_heap()
+            return answer("{\"status\":\"CACHE_CLEARED\"}", "CACHE_CLEARED")
+        }
+        _ => {}
+    }
+    analysis.with_permit(1) {
+        if is_index(command) { return index_command(ctx, command, r.args)? }
+        if is_per_apk(command) { return for_each_apk(ctx, command, r.args)? }
+        let .Some(a) = whole_request(ctx, command, r.args)? else {
+            fail failure(
+                "UNKNOWN_COMMAND", "Unsupported command '${r.command}'.",
+                "Use an analysis command, verify_method, verify_class, index_stats, index_list, index_verify, index_gc, index_prewarm, trim_cache, ping, or shutdown.",
+            )
+        }
+        a
+    }
+}
+
+priv fn for_each_apk(ctx: Ctx, command: str, args: Args) -> Answer needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+    let apks = requested_apks(args)?
+    let table = args.bool("table", false)?
+    if apks.len() == 1 {
+        let one = per_apk(ctx, command, args.for_apk(apks[0]))?
+        if !table { return one }
+        let text = batch_table([Row { apk: apks[0].clone(), ok: true, result: one.text.clone() }])
+        return Answer { text, ..move one }
+    }
+    let json: Vec<str> = []
+    let text: Vec<str> = []
+    let rows: Vec<Row> = []
+    for apk in apks {
+        let o = Obj.new()
+        o.text("apk", apk)
+        match (try per_apk(ctx, command, args.for_apk(apk))) {
+            .Ok(a) => {
+                o.bool("ok", true)
+                o.json("result", a.json)
+                o.null("error")
+                text.push("# apk: $apk\n${if a.text == "" { "OK" } else { a.text }}")
+                rows.push(Row { apk: apk.clone(), ok: true, result: a.text })
+            }
+            .Err(f) => {
+                o.bool("ok", false)
+                o.null("result")
+                o.json("error", f.json(true))
+                text.push("# apk: $apk\n${f.text()}")
+                rows.push(Row { apk: apk.clone(), ok: false, result: "${f.code}: ${f.message}" })
+            }
+        }
+        json.push(o.done())
+    }
+    answer(array(json), if table { batch_table(rows) } else { std.text.join(text, "\n\n---\n\n") })
+}
+
+/// Commands that read the whole request themselves, including any `apks`.
+priv fn whole_request(ctx: Ctx, command: str, args: Args) -> Option<Answer> needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+    match command {
+        "check_anchor_stability" => .Some(check_anchor_stability(ctx, args)?)
+        "diff_methods" => .Some(diff_methods(ctx, args)?)
+        "dry_run_fingerprint" => .Some(dry_run_fingerprint(ctx, args)?)
+        "smali" => .Some(smali(ctx, args)?)
+        "test_patch" => .Some(test_patch(ctx, args)?)
+        "verify_diff" => .Some(verify_diff(ctx, args)?)
+        _ => .None
+    }
+}
+
+/// Commands that take one APK. A request for several runs them once per APK.
+priv fn per_apk(ctx: Ctx, command: str, args: Args) -> Answer needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+    match command {
+        "analyze_registers" => analyze_registers(ctx, args)?
+        "ctor_fields" => ctor_fields(ctx, args)?
+        "enum" => enum_constants(ctx, args)?
+        "find_references" => find_references(ctx, args)?
+        "find_text" => find_text(ctx, args)?
+        "grep_insns" => grep_insns(ctx, args)?
+        "inspect_class" => inspect_class(ctx, args)?
+        "inspect_method" => inspect_method(ctx, args)?
+        "introspect_data_class" => introspect_data_class(ctx, args)?
+        "manifest" => manifest(ctx, args)?
+        "resolve_resource" => resolve_resource(ctx, args)?
+        "search_anchors" => search_anchors(ctx, args)?
+        "search_classes" => search_classes(ctx, args)?
+        "search_color" => search_color(ctx, args)?
+        "stack" => stack(ctx, args)?
+        "trace_arg" => trace_arg(ctx, args)?
+        "verify_class" => verify_class(ctx, args)?
+        "verify_hook" => verify_hook(ctx, args)?
+        "verify_method" => verify_method(ctx, args)?
+        _ => fail internal_error("no handler for $command")
+    }
+}
+
+priv fn is_per_apk(command: str) -> bool {
+    match command {
+        "analyze_registers" | "ctor_fields" | "enum" | "find_references" | "find_text" | "grep_insns" |
+        "inspect_class" | "inspect_method" | "introspect_data_class" | "manifest" | "resolve_resource" | "search_anchors" |
+        "search_classes" | "search_color" | "stack" | "trace_arg" | "verify_class" | "verify_hook" |
+        "verify_method" => true
+        _ => false
+    }
+}

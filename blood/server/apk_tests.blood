@@ -1,0 +1,15 @@
+namespace server
+
+test "a repository opens an APK once and lends it" {
+    provide { std.sys.Host } {
+        let repo = Repository.new(2, Limits { entries: 4096, classes: 1000000 })
+        let missing = try repo.with_apk("/nonexistent/x.apk") { a => try first_class(a) }
+        assert missing.is_err()
+        Repository.close(move repo)
+    }
+}
+
+priv fn first_class(a: Apk) -> str fails { Failure } {
+    if a.sorted.len() == 0 { fail internal_error("empty") }
+    a.descriptor(a.sorted[0])
+}

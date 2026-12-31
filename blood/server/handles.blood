@@ -1,0 +1,202 @@
+namespace server
+
+// Handles: `@N` before a descriptor in compact output. The daemon stores what each number stands for
+// beside its socket, and the client replaces `@N` arguments from there.
+
+/// Past this many entries no new handles are given out.
+priv const MAX_HANDLES: u64 = 200000
+
+@derive(Copy, Eq)
+priv enum HandleKind { Method, Field, Class }
+
+@derive(Copy)
+priv struct Tag { from: u64, to: u64, kind: HandleKind }
+
+pub struct Handles { priv ids: std.SecureMap<str, u64>, priv next: u64, priv path: str }
+
+/// Reads the table of an earlier daemon on `socket`, so its numbers stay valid.
+pub fn Handles.load(socket: str) -> Handles needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let out = Handles { ids: std.SecureMap.new<str, u64>()?, next: 1, path: "$socket.handles.tsv" }
+    let text = std.sys.Fs.read_text(out.path) catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+    for line in text.lines() {
+        let tab = line.find("\t") catch { NotFound {} => continue }
+        let .Some(n) = whole_number(line[0..tab].clone()) else { continue }
+        out.ids.insert(line[tab + 1..line.len()].clone(), n)
+        if n >= out.next && n < std.u64.MAX { out.next = n + 1 }
+    }
+    out
+}
+
+priv fn Handles.id(mut h: Handles, descriptor: str, mut fresh: str) -> Option<u64> {
+    if h.ids.get_cloned_str(descriptor) is .Some(n) { return .Some(n) }
+    if h.ids.len() >= MAX_HANDLES { return .None }
+    let n = h.next
+    h.next = n + 1
+    h.ids.insert(descriptor.clone(), n)
+    fresh.push("$n\t$descriptor\n")
+    .Some(n)
+}
+
+/// Tags the descriptors in `text` and ends it with a `next:` line, unless there was nothing to tag.
+pub fn Handles.annotate(mut h: Handles, text: str) -> str needs { std.sys.Fs } {
+    let out = ""
+    let fresh = ""
+    let first: Option<(HandleKind, u64)> = .None
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.bytes.find_byte(text, at, text.len(), '\n')
+        h.annotate_line(text[at..end].clone(), mut out, mut fresh, mut first)
+        if end < text.len() { out.push("\n") }
+        at = end + 1
+    }
+    if fresh != "" { append_private(h.path, fresh) catch { std.sys.IoError { .. } => {} } }
+    let .Some((kind, n)) = first else { return text.clone() }
+    let end = out.len()
+    while end > 0 && out.byte(end - 1) == '\n' { end = end - 1 }
+    let last = end
+    while last > 0 && out.byte(last - 1) != '\n' { last = last - 1 }
+    if out[last..end].starts_with("next:") { return out }
+    if !out.ends_with("\n") { out.push("\n") }
+    out.push(
+        match kind {
+            .Method => "next: inspect-method @$n | xref @$n --depth 3"
+            .Field => "next: xref @$n --kind field"
+            .Class => "next: inspect-class @$n"
+        },
+    )
+    out
+}
+
+priv fn append_private(path: str, text: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, 0o600)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+}
+
+priv fn Handles.annotate_line(mut h: Handles, line: str, mut out: str, mut fresh: str, mut first: Option<(HandleKind, u64)>) {
+    let tags: Vec<Tag> = []
+    if leading_class(line) is .Some(t) { tags.push(t) }
+    let i: u64 = 0
+    while i < line.len() {
+        if member_at(line, i) is .Some(t) {
+            tags.push(t)
+            i = t.to
+        } else {
+            i = i + 1
+        }
+    }
+    let cursor: u64 = 0
+    for t in tags {
+        out.push(line[cursor..t.from])
+        cursor = t.to
+        // A quoted descriptor is an argument to copy, which a tag would break.
+        let quoted = t.from > 0 && (line.byte(t.from - 1) == '\'' || line.byte(t.from - 1) == '"')
+        if !quoted && !tagged_before(line, t.from) {
+            if h.id(line[t.from..t.to].clone(), mut fresh) is .Some(n) {
+                out.push("@$n ")
+                if first.is_none() { first = .Some((t.kind, n)) }
+            }
+        }
+        out.push(line[t.from..t.to])
+    }
+    out.push(line[cursor..line.len()])
+}
+
+/// Whether `@<digits> ` stands right before `at`.
+priv fn tagged_before(line: str, at: u64) -> bool {
+    if at < 3 || line.byte(at - 1) != ' ' { return false }
+    let i = at - 1
+    while i > 0 && line.byte(i - 1) >= '0' && line.byte(i - 1) <= '9' { i = i - 1 }
+    i < at - 1 && i > 0 && line.byte(i - 1) == '@'
+}
+
+/// The length of the whitespace character at `i`, or zero.
+priv fn space_at(line: str, i: u64) -> u64 {
+    if i >= line.len() { return 0 }
+    let b = line.byte(i)
+    if b < 0x80 { return if b == ' ' || (b >= 9 && b <= 13) { 1 } else { 0 } }
+    if b < 0xc0 { return 0 }
+    let c = std.text.decode_char(line, i)
+    if std.text.is_whitespace(c.c) { c.len } else { 0 }
+}
+
+priv fn one_of(b: u8, set: [u8]) -> bool { std.bytes.find_byte(set, 0, set.len(), b) < set.len() }
+
+/// The end of a run of bytes from `at` that are neither space nor `stop`.
+priv fn run_end(line: str, at: u64, stop: [u8]) -> u64 {
+    let i = at
+    while i < line.len() && !one_of(line.byte(i), stop) && space_at(line, i) == 0 { i = i + 1 }
+    i
+}
+
+/// The end of the class descriptor that starts at `at`.
+priv fn class_end(line: str, at: u64) -> Option<u64> {
+    if at >= line.len() || line.byte(at) != 'L' { return .None }
+    let end = run_end(line, at + 1, b";")
+    if end == at + 1 || end == line.len() || line.byte(end) != ';' { .None } else { .Some(end + 1) }
+}
+
+priv fn type_end(line: str, at: u64) -> Option<u64> {
+    let i = at
+    while i < line.len() && line.byte(i) == '[' { i = i + 1 }
+    if i == line.len() { return .None }
+    if one_of(line.byte(i), b"VZBSCIJFD") { .Some(i + 1) } else { class_end(line, i) }
+}
+
+/// `Lowner;->name(params)ret` or `Lowner;->name:type` at `at`.
+priv fn member_at(line: str, at: u64) -> Option<Tag> {
+    let .Some(owner) = class_end(line, at) else { return .None }
+    if owner + 2 > line.len() || line.byte(owner) != '-' || line.byte(owner + 1) != '>' { return .None }
+    let name = run_end(line, owner + 2, b"(:;")
+    if name == owner + 2 || name == line.len() { return .None }
+    let ty = name + 1
+    if line.byte(name) == '(' {
+        ty = run_end(line, ty, b")") + 1
+        if ty > line.len() || line.byte(ty - 1) != ')' { return .None }
+    } else if line.byte(name) != ':' {
+        return .None
+    }
+    let .Some(to) = type_end(line, ty) else { return .None }
+    let method = std.bytes.find_byte(line, at, to, '(') < to
+    .Some(Tag { from: at, to, kind: if method { .Method } else { .Field } })
+}
+
+priv fn skip_spaces(line: str, at: u64) -> u64 {
+    let i = at
+    while true {
+        let n = space_at(line, i)
+        if n == 0 { break }
+        i = i + n
+    }
+    i
+}
+
+/// The class a line of a listing is about, after tree lines, `#`, and modifiers.
+priv fn leading_class(line: str) -> Option<Tag> {
+    let i: u64 = 0
+    while true {
+        i = skip_spaces(line, i)
+        let rest = line[i..line.len()]
+        if !(rest.starts_with("│") || rest.starts_with("├") || rest.starts_with("└") || rest.starts_with("─")) { break }
+        i = i + "│".len()
+    }
+    if i < line.len() && line.byte(i) == '#' {
+        let next = skip_spaces(line, i + 1)
+        if next == i + 1 { return .None }
+        i = next
+    }
+    while true {
+        let end = run_end(line, i, b";")
+        match line[i..end] {
+            "public" | "private" | "protected" | "final" | "abstract" | "static" | "synthetic" | "interface" | "class" | "enum" |
+            "annotation" => {}
+            _ => break
+        }
+        let next = skip_spaces(line, end)
+        if next == end { return .None }
+        i = next
+    }
+    let .Some(to) = class_end(line, i) else { return .None }
+    if to < line.len() && space_at(line, to) == 0 { return .None }
+    .Some(Tag { from: i, to, kind: .Class })
+}

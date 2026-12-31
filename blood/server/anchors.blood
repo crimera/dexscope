@@ -1,0 +1,117 @@
+namespace server
+
+pub const DEFAULT_ANCHOR_LIMIT: i32 = 25
+priv const MAX_ANCHOR_LIMIT: i32 = 100
+
+pub fn search_anchors(ctx: Ctx, args: Args) -> Answer needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+    let apk = args.required_string(["apk"])?
+    let kind = anchor_kind(args)?
+    let anchor = anchor_value(args, kind)?
+    let package = args.optional_string(["package_filter"])?
+    let limit = args.int("limit", DEFAULT_ANCHOR_LIMIT)?
+    let cursor = args.int("cursor", 0)?
+    let page = search_page(ctx, apk, kind, anchor, package, limit, cursor)?
+    render_anchors(page, args.bool("table", false)?)
+}
+
+/// One page of matches, and the cursor of the next one. The cursor counts matches.
+pub struct AnchorPage { pub matches: Vec<AnchorMatch>, pub next: Option<u64> }
+
+pub fn search_page(
+    ctx: Ctx, apk: str, kind: AnchorKind, anchor: str, package: Option<str>, limit: i32, cursor: i32,
+) -> AnchorPage needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+    if limit < 1 || limit > MAX_ANCHOR_LIMIT {
+        fail failure(
+            "INVALID_ARGUMENT", "limit must be between 1 and $MAX_ANCHOR_LIMIT.", "Use a positive limit no greater than $MAX_ANCHOR_LIMIT.",
+        )
+    }
+    if cursor < 0 {
+        fail failure("INVALID_ARGUMENT", "cursor must not be negative.", "Use zero for the first page or the returned next_cursor.")
+    }
+    let within: Option<str> = if package is .Some(p) { .Some(strip_package_l(p)) } else { .None }
+    ctx.repo.with_apk(apk) { a => try {
+        let found = search_anchor(a, kind, anchor, within)?
+        let from = cursor.to_u64()
+        if from > found.len() {
+            fail failure(
+                "INVALID_CURSOR", "cursor is past the end of the search results.",
+                "Restart pagination from the first page by omitting cursor.",
+            )
+        }
+        let to = std.num.min(from + limit.to_u64(), found.len())
+        AnchorPage { matches: found.page(a, from, to), next: if to < found.len() { .Some(to) } else { .None } }
+    } }?
+}
+
+pub fn render_anchors(page: AnchorPage, table: bool) -> Answer {
+    let items: Vec<str> = []
+    let lines: Vec<str> = []
+    for m in page.matches {
+        items.push(anchor_match_json(m))
+        lines.push(anchor_match_line(m))
+    }
+    let o = Obj.new()
+    o.json("matches", array(items))
+    // The cursor is text in the answer, though a request gives a number.
+    if page.next is .Some(n) { o.text("next_cursor", "$n") } else { o.null("next_cursor") }
+    answer(o.done(), no_matches(std.text.join(lines, "\n"), table))
+}
+
+/// An explicit `kind`, else the first typed argument that is present.
+priv fn anchor_kind(args: Args) -> AnchorKind fails { Failure } {
+    if args.optional_string(["kind"])? is .Some(raw) { return parse_anchor_kind(raw)? }
+    if args.has("string") { return .String }
+    if args.has("type") { return .Type }
+    if args.has("method") { return .Method }
+    if args.has("integer") || args.has("resource_id") { return .Integer }
+    parse_anchor_kind(args.required_string(["kind"])?)?
+}
+
+priv fn parse_anchor_kind(value: str) -> AnchorKind fails { Failure } {
+    match std.text.lower(value) {
+        "string" => .String
+        "type" => .Type
+        "method" => .Method
+        "integer" | "resource_id" | "id" => .Integer
+        _ => fail failure(
+            "INVALID_ARGUMENT", "kind must be string, type, method, or integer.", "Use one of string, type, method, or integer.",
+        )
+    }
+}
+
+priv fn anchor_value(args: Args, kind: AnchorKind) -> str fails { Failure } {
+    if args.optional_string_or_number(["anchor", "query"])? is .Some(anchor) { return anchor }
+    match kind {
+        .String => args.required_string(["string"])?
+        .Type => args.required_string(["type"])?
+        .Method => args.required_string(["method"])?
+        .Integer => {
+            let .Some(n) = args.optional_string_or_number(["integer", "resource_id"])? else {
+                fail failure("INVALID_ARGUMENT", "integer must be provided.", "Provide --int with a valid integer.")
+            }
+            n
+        }
+    }
+}
+
+priv fn anchor_match_json(m: AnchorMatch) -> str {
+    let o = Obj.new()
+    o.text("class", m.class_descriptor)
+    o.text("method", m.method)
+    o.int("code_offset", m.code_offset.to_i64())
+    o.text("opcode", m.opcode)
+    if m.literal is .Some(literal) {
+        o.text("literal", literal)
+        if m.width_bits > 0 { o.int("width_bits", m.width_bits.to_i64()) } else { o.null("width_bits") }
+    }
+    o.done()
+}
+
+priv fn anchor_match_line(m: AnchorMatch) -> str {
+    let out = "${m.class_descriptor}->${m.method} @ 0x${short_hex(m.code_offset.to_u64())} ${m.opcode}"
+    if m.literal is .Some(literal) {
+        out.push(" $literal")
+        if m.width_bits > 0 { out.push(" (${m.width_bits}-bit)") }
+    }
+    out
+}

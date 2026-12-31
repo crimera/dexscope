@@ -1,0 +1,211 @@
+namespace churn
+
+/// What the code-editing modes did. `edits` and `skipped` describe prototypes.
+pub struct CodeEdits {
+    pub prototypes: Vec<Prototype>,
+    pub skipped: u64,
+    /// Classes with an edited method, by type symbol.
+    pub classes: Vec<u32>,
+    pub edited_methods: u64,
+    pub hoisted: u64,
+    pub padded: u64,
+}
+
+pub struct CodeModes { pub append: bool, pub prepend: bool, pub swap: bool, pub hoist: bool, pub nop: bool }
+
+const MAX_HOISTED_REGISTERS: u64 = 250
+
+/// Two-unit `move-from16` or zeroing `const/16` instructions for the hoist prologue.
+priv fn hoist_prologue(s: Symbols, key: MethodKey, flags: u32, arrival: u64, incoming: u64) -> Vec<u16> {
+    let out: Vec<u16> = []
+    let home = arrival - incoming
+    let types: Vec<u32> = []
+    if !is_static(flags) { types.push(key.class) }
+    for p in s.protos[key.proto.to_u64()].params { types.push(p) }
+    let word: u64 = 0
+    for ty in types {
+        let desc = s.bytes(ty)
+        let first = desc[0]
+        let opcode: u16 = if first == 'L' || first == '[' { 0x08 } else if width(desc) == 2 { 0x05 } else { 0x02 }
+        let to = (home + word).to_u16()
+        let from = (arrival + word).to_u16()
+        out.push(opcode | (to << 8))
+        out.push(from)
+        word = word + width(desc).to_u64()
+    }
+    for i in 0..incoming {
+        let reg = (arrival + i).to_u16()
+        out.push(0x13 | (reg << 8))
+        out.push(0)
+    }
+    out
+}
+
+/// The hoisted body, or none when the arguments cannot be copied with 8-bit registers.
+priv fn hoisted(s: Symbols, key: MethodKey, flags: u32, c: dex.Code) -> Option<dex.Code> {
+    let incoming = Symbols.incoming(s, key, flags).to_u64()
+    if incoming == 0 { return .None }
+    let arrival = c.registers.to_u64()
+    if arrival + incoming > MAX_HOISTED_REGISTERS { return .None }
+    let prologue = hoist_prologue(s, key, flags, arrival, incoming)
+    let shift = prologue.len().to_u32()
+    let new_insns = Vec.with_capacity(prologue.len() + c.insns.len())
+    for x in prologue { new_insns.push(x) }
+    for x in c.insns { new_insns.push(x) }
+    let new_tries: Vec<dex.Try> = []
+    for t in c.tries {
+        new_tries.push(dex.Try { start: t.start + shift, count: t.count, handler: t.handler })
+    }
+    let new_handlers: Vec<dex.Handler> = []
+    for h in c.handlers {
+        let catches: Vec<dex.Catch> = []
+        for x in h.catches { catches.push(dex.Catch { ty: x.ty, addr: x.addr + shift }) }
+        let catch_all = if h.catch_all == dex.NO_INDEX { dex.NO_INDEX } else { h.catch_all + shift }
+        new_handlers.push(dex.Handler { catches: move catches, catch_all })
+    }
+    .Some(dex.Code {
+        registers: (arrival + incoming).to_u16(), ins: c.ins, outs: c.outs,
+        insns: move new_insns, tries: move new_tries, handlers: move new_handlers, debug: [],
+    })
+}
+
+priv struct BodyEdit { code: Option<dex.Code>, hoisted: bool, padded: bool }
+
+priv fn insert_nops(s: Symbols, d: dex.Dex, key: MethodKey, code: dex.Code, seed: i64) -> Option<dex.Code> fails { dex.Bad } {
+    let body = dex.Body.decode(code)?
+    let total = body.len()?
+    let text = s.method_bytes(key)
+    let hash = java_hash(text).to_i64()
+    let random = Random.new(seed ^ hash)
+    let changed = false
+    let index = total
+    while index > 1 {
+        index = index - 1
+        let first = body.unit0(index)?
+        if dex.is_payload(first) { continue }
+        let op = (first & 0xff).to_u8()
+        if op == 0x0a || op == 0x0b || op == 0x0c || op == 0x0d || op == 0x00 { continue }
+        if random.below(100u64) >= 15u64 { continue }
+        body.insert_units(index, [0u16])?
+        changed = true
+    }
+    if !changed { return .None }
+    .Some(dex.Body.encode(mut body, d)?)
+}
+
+priv fn edit_body(s: Symbols, d: dex.Dex, key: MethodKey, flags: u32, code: dex.Code, modes: CodeModes, seed: i64) -> BodyEdit fails { dex.Bad } {
+    let state: Option<dex.Code> = .None
+    let was_hoisted = false
+    let was_padded = false
+    if modes.hoist {
+        if hoisted(s, key, flags, code) is .Some(nc) {
+            state = .Some(nc)
+            was_hoisted = true
+        }
+    }
+    if modes.nop {
+        let nop_edit: Option<dex.Code> = .None
+        if state is .Some(c) {
+            nop_edit = insert_nops(s, d, key, c, seed)?
+        } else {
+            nop_edit = insert_nops(s, d, key, code, seed)?
+        }
+        if nop_edit is .Some(nc) {
+            state = .Some(nc)
+            was_padded = true
+        }
+    }
+    BodyEdit { code: state, hoisted: was_hoisted, padded: was_padded }
+}
+
+priv struct EditedMethod { code: dex.Code, id: Option<u32>, hoisted: bool, padded: bool }
+
+/// The edited form of one method, or none when no mode changes it. Calls and prototypes come first,
+/// then hoisting, then padding.
+priv fn edit_method(
+    mut a: App, m: Member, scope: Scope, modes: CodeModes, plan: ProtoPlan, seed: i64, mut slots: ProtoSlots,
+) -> Option<EditedMethod> fails { dex.Bad } {
+    let unit = m.home.unit
+    let key = a.method_key(m)
+    let flags = method_at(a.class(m.home), m.at).flags
+    let in_scope = scope.has_method(a.symbols, key)
+    let original: Option<dex.Code> = .None
+    if plan.edits.len() > 0 {
+        if method_at(a.class(m.home), m.at).code is .Some(c) {
+            if plan.affected(a.units[unit], a.symbols, key, c, modes.prepend)? { original = .Some(c.clone()) }
+        }
+    }
+    if original is .Some(before) {
+        if plan.apply(mut a.units[unit], a.symbols, before, key, flags, modes.prepend, mut slots)? is .Some(done) {
+            let id: Option<u32> = .None
+            if done.changed_params { id = .Some(slots.slot_for(mut a.units[unit], a.symbols, key, done.new_key)?) }
+            let out = EditedMethod { code: done.code.clone(), id, hoisted: false, padded: false }
+            if in_scope {
+                let edit = edit_body(a.symbols, a.units[unit].dex, done.new_key, flags, done.code, modes, seed)?
+                out.hoisted = edit.hoisted
+                out.padded = edit.padded
+                if edit.code is .Some(code) { out.code = code.clone() }
+            }
+            return .Some(move out)
+        }
+    }
+    if !in_scope || !(modes.hoist || modes.nop) { return .None }
+    if method_at(a.class(m.home), m.at).code is .Some(c) {
+        let edit = edit_body(a.symbols, a.units[unit].dex, key, flags, c, modes, seed)?
+        if edit.code is .Some(code) {
+            return .Some(EditedMethod { code: code.clone(), id: .None, hoisted: edit.hoisted, padded: edit.padded })
+        }
+    }
+    .None
+}
+
+priv fn store(mut m: dex.Method, move edit: EditedMethod) {
+    if edit.id is .Some(id) {
+        m.id = id
+        m.param_annotations = []
+    }
+    let EditedMethod { code, .. } = move edit
+    m.code = .Some(move code)
+}
+
+/// Runs every requested code edit in place and marks the files that change.
+pub fn edit_code(mut a: App, scope: Scope, modes: CodeModes, seed: i64) -> CodeEdits fails { Failure, dex.Bad } {
+    let plan = ProtoPlan { edits: Map.new<MethodKey, ProtoEdit>(), skipped: 0 }
+    if modes.append || modes.prepend || modes.swap {
+        plan = plan_prototypes(mut a, scope, modes.swap, modes.append, modes.prepend, seed)?
+    }
+    let result = CodeEdits { prototypes: [], skipped: plan.skipped, classes: [], edited_methods: 0, hoisted: 0, padded: 0 }
+    for unit in 0..a.units.len() {
+        let slots = ProtoSlots.of(a, unit, plan)?
+        for class in 0..a.units[unit].dex.classes.len() {
+            let home = Home { unit, class }
+            if !a.is_loaded(home) { continue }
+            let direct = a.class(home).direct_methods.len()
+            let before = result.edited_methods
+            for at in 0..method_count(a.class(home)) {
+                let edited = edit_method(mut a, Member { home, at }, scope, modes, plan, seed, mut slots)?
+                let .Some(edit) = move edited else { continue }
+                result.edited_methods = result.edited_methods + 1
+                if edit.hoisted { result.hoisted = result.hoisted + 1 }
+                if edit.padded { result.padded = result.padded + 1 }
+                if at < direct {
+                    store(mut a.units[unit].dex.classes[class].direct_methods[at], move edit)
+                } else {
+                    store(mut a.units[unit].dex.classes[class].virtual_methods[at - direct], move edit)
+                }
+            }
+            if result.edited_methods > before {
+                result.classes.push(a.units[unit].types[a.class(home).ty.to_u64()])
+                a.units[unit].changed = true
+            }
+        }
+        slots.finish(mut a.units[unit], a.symbols)
+    }
+    for e in plan.edits.values_view() {
+        result.prototypes.push(Prototype {
+            method: e.key, parameters: e.parameters.clone(), order: e.order.clone(), appended: e.appended,
+            prepended: e.prepended, appended_index: e.appended_index,
+        })
+    }
+    result
+}

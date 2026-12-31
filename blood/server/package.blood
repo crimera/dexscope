@@ -1,0 +1,10 @@
+Package {
+    name: "server"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "dex", source: .Path { path: "../dex" } }
+        Dep { name: "view", source: .Path { path: "../view" } }
+        Dep { name: "zip", source: .Blood, caps: [] }
+        Dep { name: "regex", source: .Blood, caps: [] }
+    ]
+}

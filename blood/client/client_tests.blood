@@ -1,0 +1,137 @@
+namespace dexscope
+
+priv fn encoded(command: str, tokens: [str], json: bool) -> str needs { std.sys.Fs, std.sys.Stdio } fails { Fail } {
+    build(command, tokens, json)?.encode().trim()
+}
+
+priv fn refusal(command: str, tokens: [str]) -> str needs { std.sys.Fs, std.sys.Stdio } {
+    let _ = build(command, tokens, false) catch { Fail { message } => return message }
+    "accepted"
+}
+
+test "resource operations build explicit payloads" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        assert encoded("res", ["values", "/tmp/s.apk", "style/Theme", "--flatten"], true)?
+            == r#"{"id":"1","cmd":"resolve_resource","format":"json","apk":"/tmp/s.apk","args":{"operation":"values","target":"style/Theme","flatten":true}}"#
+        assert encoded("res", ["search", "/tmp/s.apk", "#ff0c1014", "--type", "color"], false)?
+            == r##"{"id":"1","cmd":"resolve_resource","format":"compact","apk":"/tmp/s.apk","args":{"operation":"search","value":"#ff0c1014","type":"color"}}"##
+        assert encoded("res", ["/tmp/s.apk", "0x7f060001", "0x7f060002"], false)?.contains(r#""args":{"queries":["0x7f060001","0x7f060002"]}"#)
+    }
+}
+
+test "offsets accept decimal, prefixed hex, and bare hex" {
+    assert parse_offset("133", "--offset")? == 133
+    assert parse_offset("0x85", "--offset")? == 133
+    assert parse_offset("002e", "--offset")? == 46
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        assert refusal("inspect-method", ["/tmp/s.apk", "La;->b()V", "--around-offset", "garbage"]).contains("decimal or hexadecimal offset")
+    }
+}
+
+test "integers cover the whole i64 range and nothing past it" {
+    assert parse_int("9223372036854775807", 10) == .Some(std.i64.MAX)
+    assert parse_int("9223372036854775808", 10) == .None
+    assert parse_int("-9223372036854775808", 10) == .Some(std.i64.MIN)
+    assert parse_int("-9223372036854775809", 10) == .None
+    assert parse_int("+7", 10) == .Some(7)
+    assert parse_int("", 10) == .None && parse_int("-", 10) == .None && parse_int("1a", 10) == .None
+}
+
+test "names become descriptors" {
+    assert class_descriptor("fixture.Color") == "Lfixture/Color;"
+    assert class_descriptor("[[java.lang.Object") == "[[Ljava/lang/Object;"
+    assert class_descriptor("double") == "D"
+    assert method_signature("fixture.Flow->trace()V") == "Lfixture/Flow;->trace()V"
+    assert method_signature("a.b.C.run(I)V") == "La/b/C;->run(I)V"
+    assert package_prefix("Lcom.example.") == "com/example/"
+}
+
+test "inspection commands map options to arguments" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        assert encoded("trace-arg", ["/a.apk", "fixture.Flow->trace()V", "--at-offset", "0x2a", "--reg", "v7"], false)?
+            .contains(r#""args":{"method":"Lfixture/Flow;->trace()V","register":7,"at_offset_code_units":42}"#)
+        assert encoded("verify-hook", ["/a.apk", "La;->b()V", "--expect", "x", "--expect", "y", "--at-index", "3"], true)?
+            .contains(r#""args":{"method":"La;->b()V","expect":["x","y"],"at_index":3}"#)
+        assert encoded("color", ["/a.apk", "#0C1014", "--limit", "12", "--table"], true)?
+            .contains(r##""args":{"color":"#0C1014","limit":12,"table":true}"##)
+        assert refusal("enum", ["/a.apk", "fixture.Color", "extra"]) == "enum requires exactly one class"
+        assert refusal("trace-arg", ["/a.apk", "a.B->c()V", "extra", "--at-index", "0", "--reg", "v0"]) != "accepted"
+        assert refusal("grep-insns", ["/a.apk", "extra", "--package", "a/b", "--pattern", "x"]) != "accepted"
+    }
+}
+
+test "churn and hook-diff requests" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        assert encoded("churn", ["/a.apk", "-o", "/o.apk", "--mode", "names,prepend-param", "--mode", "hoist", "--scope", "Lcom/x/", "--seed", "-7", "--map", "/m.json", "--touched-from", "/p.apk"], true)?
+            == r#"{"id":"1","cmd":"churn","format":"json","apk":"/a.apk","args":{"output":"/o.apk","modes":["names","prepend-param","hoist"],"scopes":["Lcom/x/"],"seed":-7,"touched_from":"/p.apk","map":"/m.json"}}"#
+        assert refusal("churn", ["/a.apk", "--mode", "names"]).contains("-o")
+        assert refusal("churn", ["/a.apk", "-o", "/o.apk"]).contains("--mode")
+        assert refusal("churn", ["/a.apk", "-o", "/o.apk", "--mode", "names", "--seed", "x"]).contains("--seed")
+        assert encoded("hook-diff", ["/a.apk", "/b.apk", "--map", "/m.json", "--exclude-hook", "Lapp/one/"], false)?
+            .contains(r#""hook_prefix":"Lapp/morphe/extension/","exclude_hooks":["Lapp/one/"]"#)
+        assert refusal("hook-diff", ["/a.apk", "/b.apk"]) != "accepted"
+        assert refusal("hook-diff", ["/a.apk", "--map", "/m"]) != "accepted"
+    }
+}
+
+test "failed checks are detected in both formats" {
+    assert churn_failed("FAILED: 1 missing hook call(s)", false)
+    assert !churn_failed("OK: 0 missing hook call(s)", false)
+    assert churn_failed(r#"{"status":200,"result":{"status":"REGRESSED"}}"#, true)
+    assert !churn_failed(r#"{"status":200,"result":{"status":"OK"}}"#, true)
+    assert churn_failed("not json", true)
+    assert hook_failed(r#"{"result":[{"result":{"passed":true}},{"result":{"passed":false}}]}"#, true)
+    assert !hook_failed(r#"{"result":{"passed":true}}"#, true)
+    assert verification_failed(r#"{"invalid_methods":2}"#, true) && !verification_failed(r#"{"status":"VALID"}"#, true)
+}
+
+test "dry-run scan keeps values out of the option namespace" {
+    let found = scan(["--filter", "opcode=nop", "--table", "a.apk", "--", "--name"])
+    assert found.len() == 2 && found[0].value == .Some("opcode=nop") && found[1].name == "--table"
+}
+
+test "dry-run filters follow command-line order" {
+    let objects = filter_objects(["--opcode", "invoke-virtual, return-void", "--call", "->x()", "--literal", "-1", "--field", "La;->b:I", "--filter", "string=hi,there"])?
+    assert std.text.join(objects, "")
+        == r#"{"opcode":"invoke-virtual"}{"opcode":"return-void"}{"method_call":"->x()"}{"literal":"-1"}{"field_access":"La;->b:I"}{"string":"hi,there"}"#
+    assert split_properties("opcode=const,literal=0x10,location=within:2").len() == 3
+    assert split_properties("string=a,b=c").len() == 1
+}
+
+priv fn definition_error(raw: str) -> str needs { std.sys.Fs } {
+    let _ = fingerprint_definition(raw) catch { Fail { message } => return message }
+    "accepted"
+}
+
+test "inline fingerprints map keys and refuse bad ones" {
+    provide { std.sys.MemFs } {
+        let raw = r#"{"name":"onCreate","class":"Lcom.example.","return":"V","params":["Landroid.os.Bundle"],"filters":[{"opcode":"invoke-virtual","call":"->toString()"},{"literal":4096}]}"#
+        assert fingerprint_definition(raw)?.encode()
+            == r#"{"name":"onCreate","defining_class":"Lcom/example/","return_type":"V","parameters":["Landroid/os/Bundle;"],"filters":[{"opcode":"invoke-virtual","method_call":"->toString()"},{"literal":4096}]}"#
+        assert definition_error("  ") == "--fingerprint requires JSON or a JSON file path"
+        assert definition_error("[]") == "--fingerprint JSON must be an object"
+        assert definition_error(r#"{"colour":"red"}"#) == "unsupported --fingerprint property 'colour'"
+        assert definition_error(r#"{"name":"a","NAME":"b"}"#) == "--fingerprint contains duplicate property 'NAME'"
+        assert definition_error(r#"{"name":"a","name":"b"}"#).contains("Duplicate field 'name'")
+        assert definition_error(r#"{"name":5}"#) == "--fingerprint.name must be a string"
+        assert definition_error(r#"{"strings":[" "]}"#) == "--fingerprint.strings[0] must be a non-empty string"
+        assert definition_error(r#"{"filters":[{"location":"first"}]}"#) == "--fingerprint.filters[0] must define a match property"
+        assert definition_error(r#"{"filters":[{"opcode":3}]}"#) == "--fingerprint.filters[0].opcode must be a string"
+        assert definition_error(r#"{"name":"a"} trailing"#).starts_with("--fingerprint is not valid JSON")
+    }
+}
+
+test "limits parse hex and clamp with a warning" {
+    assert clamped_limit("0x10", "--limit")?.value == 16
+    assert clamped_limit("25", "--limit")?.warning.is_none()
+    assert clamped_limit("250", "--limit")?.warning == .Some("dexscope: --limit 250 is outside 1..100; using 100")
+}
+
+test "replies decode from both wire formats" {
+    let plain = decode("OK 200\nhello\n")
+    assert plain.ok && plain.body == "hello\n"
+    let bare = decode("ERR 404 not found\nbody")
+    assert !bare.ok && bare.detail == "not found"
+    let json = decode(r#"{"ok":false,"error":{"message":"nope"}}"#)
+    assert !json.ok && json.detail == "nope"
+}

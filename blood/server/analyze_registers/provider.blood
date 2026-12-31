@@ -1,0 +1,273 @@
+namespace server
+
+// The register provider scans forward from an instruction for registers that are written before
+// they are read. It reproduces the patcher API it predicts, quirks included: a cached scan offers
+// only what it found itself, not what its branches added, a cycle sees such a scan half done, and a
+// branch at instruction 0 is an error.
+
+/// Registers below this one fit a four-bit operand.
+const FOUR_BIT_LIMIT: u32 = 16
+const MAX_SCAN_DEPTH: u64 = 20000
+
+/// What the provider sees of an instruction.
+pub struct ProviderInsn {
+    pub flow: ProviderFlow = .Next,
+    pub branch: i32 = 0,
+    pub units: i32 = 1,
+    pub registers: Vec<u32>,
+    pub written: Option<u32> = .None,
+    pub is_payload: bool = false,
+}
+
+@derive(Copy, Eq)
+pub enum ProviderFlow { Next, Exit, Switch, Goto, If }
+
+pub fn provider_insns(b: Body) -> Vec<ProviderInsn> {
+    let out: Vec<ProviderInsn> = []
+    for i in 0..b.len() {
+        let op = b.op(i)
+        let registers = b.registers_of(i)
+        let flow: ProviderFlow = if op_in(op, 0x0e, 0x11) || op == 0x27 { .Exit }
+            else if op_is_switch(op) { .Switch } else if op_is_goto(op) { .Goto } else if op_is_if(op) { .If } else { .Next }
+        // The provider does not know every opcode that writes a register.
+        let writes = op_sets_register(op) && !op_in(op, 0x2d, 0x31) && op != 0x1f && op < 0xec
+        out.push(ProviderInsn {
+            flow, branch: b.branch(i), units: std.num.max(b.info(i).format.width().to_i32(), 1),
+            written: if writes && registers.len() > 0 { .Some(registers[0]) } else { .None },
+            is_payload: b.is_payload(i), registers: move registers,
+        })
+    }
+    out
+}
+
+/// An error of the emulated provider, or a scan too deep to follow.
+priv struct ProviderError { kind: str, message: str, too_deep: bool = false }
+
+priv fn state_error(message: str) -> ProviderError { ProviderError { kind: "IllegalStateException", message: message.clone() } }
+priv fn argument_error(message: str) -> ProviderError { ProviderError { kind: "IllegalArgumentException", message: message.clone() } }
+
+priv fn ProviderError.json(e: ProviderError) -> str {
+    let o = Obj.new()
+    o.text("type", e.kind)
+    o.text("message", e.message)
+    o.done()
+}
+
+priv struct ProviderSearch {
+    registers: u32,
+    wanted: i64,
+    offsets: Vec<i32>,
+    by_offset: Map<i32, u64>,
+    label: str,
+    /// What the scan from each instruction found itself, in order, once it has started.
+    found: Vec<Option<Vec<u32>>>,
+    /// The scans under way, each waiting for the next one.
+    scans: Vec<Scan>,
+    /// The result of the scan that just ended.
+    result: Option<Vec<u32>>,
+}
+
+/// A scan that began at `start` and is at instruction `at`, past `branches` tests. `used` are the
+/// registers read or written on the way.
+priv struct Scan { start: u64, at: u64, branches: u64, own: Vec<u32>, used: Vec<bool>, taken: Option<Vec<u32>> }
+
+/// The registers free from instruction `start`, given those `used` before it.
+priv fn scan_all(insns: [ProviderInsn], mut s: ProviderSearch, start: u64, used: [bool]) -> Vec<u32> fails { ProviderError } {
+    begin_scan(insns, mut s, start, 0, used)?
+    while s.scans.try_pop() is .Some(scan) {
+        let result = std.mem.replace(mut s.result, .None)
+        step_scan(insns, mut s, move scan, result)?
+    }
+    std.mem.replace(mut s.result, .None) ?? []
+}
+
+/// Starts a scan, or answers it at once from an earlier one.
+priv fn begin_scan(insns: [ProviderInsn], mut s: ProviderSearch, start: u64, branches: u64, used: [bool]) -> () fails { ProviderError } {
+    if start >= insns.len() { fail out_of_bounds(start, insns.len()) }
+    if s.found[start] is .Some(cached) {
+        let out: Vec<u32> = []
+        for r in cached { if !is_used(used, r) { out.push(r) } }
+        s.result = .Some(move out)
+        return
+    }
+    if s.scans.len() >= MAX_SCAN_DEPTH { fail ProviderError { too_deep: true, ..state_error("") } }
+    s.found[start] = .Some([])
+    s.scans.push(Scan { start, at: start, branches, own: [], used: used.to_vec(), taken: .None })
+}
+
+priv fn out_of_bounds(start: u64, count: u64) -> ProviderError {
+    state_error("startIndex out of bounds: $start methodInstructionCount: $count")
+}
+
+priv fn is_used(used: [bool], r: u32) -> bool { r.to_u64() < used.len() && used[r.to_u64()] }
+
+priv fn use_register(mut used: Vec<bool>, r: u32) {
+    while used.len() <= r.to_u64() { used.push(false) }
+    used[r.to_u64()] = true
+}
+
+/// Takes a scan to its end or to the next branch. `result` is what the scan it waited for found.
+priv fn step_scan(insns: [ProviderInsn], mut s: ProviderSearch, move scan: Scan, result: Option<Vec<u32>>) -> () fails { ProviderError } {
+    let k = scan
+    if result is .Some(there) {
+        if insns[k.at].flow == .If {
+            let .Some(taken) = k.taken else {
+                k.taken = .Some(there.clone())
+                let (next, branches) = (k.at + 1, k.branches + 1)
+                let used = k.used.clone()
+                s.scans.push(move k)
+                return begin_scan(insns, mut s, next, branches, used)?
+            }
+            for r in taken { if there.contains(r) { add_found(mut k.own, r) } }
+        } else {
+            for r in there { add_found(mut k.own, r) }
+        }
+        s.result = .Some(k.own.clone())
+        return
+    }
+    while k.at < insns.len() {
+        let i = k.at
+        if insns[i].written is .Some(w) {
+            let named: u64 = 0
+            for r in insns[i].registers { if r == w { named = named + 1 } }
+            if !is_used(k.used, w) && named <= 1 {
+                add_found(mut k.own, w)
+                s.found[k.start] = .Some(k.own.clone())
+                let small: i64 = 0
+                for r in k.own { if r < FOUR_BIT_LIMIT { small = small + 1 } }
+                if k.branches == 0 && small >= s.wanted {
+                    s.result = .Some(k.own.clone())
+                    return
+                }
+            }
+        }
+        for r in insns[i].registers { use_register(mut k.used, r) }
+        match insns[i].flow {
+            .Next => k.at = i + 1
+            .Exit => {
+                for r in k.own { use_register(mut k.used, r) }
+                for r in 0..s.registers { if !is_used(k.used, r) { k.own.push(r) } }
+                s.found[k.start] = .Some(k.own.clone())
+                s.result = .Some(k.own.clone())
+                return
+            }
+            .Switch => {
+                s.result = .Some(k.own.clone())
+                return
+            }
+            .Goto | .If => {
+                let target = provider_target(insns, s, i)?
+                let branches = if insns[i].flow == .If { k.branches + 1 } else { k.branches }
+                let used = k.used.clone()
+                s.scans.push(move k)
+                return begin_scan(insns, mut s, target, branches, used)?
+            }
+        }
+    }
+    fail argument_error("Start index is outside normal control flow: ${k.start}")
+}
+
+priv fn add_found(mut list: Vec<u32>, r: u32) { if !list.contains(r) { list.push(r) } }
+
+priv fn provider_target(insns: [ProviderInsn], s: ProviderSearch, i: u64) -> u64 fails { ProviderError } {
+    if i == 0 { fail state_error("Invalid index: 0") }
+    let to = (s.offsets[i].to_i64() + insns[i].branch.to_i64()).to_i32()
+    if s.by_offset.lookup(to) is .Some(target) { return target }
+    fail argument_error("Could not find exact instruction offset for method: ${s.label} at offset: $to. Please file a bug report")
+}
+
+/// The outcome of asking for `wanted` registers at instruction `start` of the method `label`, as
+/// JSON.
+pub fn provider_json(
+    registers: u32, insns: [ProviderInsn], start: u64, wanted: i64, excluded: [u32], label: str,
+) -> str fails { Failure } {
+    let queue = try provider_queue(registers, insns, start, wanted, excluded, label)
+    let o = Obj.new()
+    o.int("requested_count", wanted)
+    let made = Obj.new()
+    let found: Vec<u32> = []
+    let status = "SUCCESS"
+    match move queue {
+        .Ok(list) => {
+            made.text("status", "SUCCESS")
+            made.json("candidate_queue", numbers_json(list))
+            found = move list
+        }
+        .Err(e) => {
+            if e.too_deep { fail internal_error("stack overflow while scanning register flow") }
+            made.text("status", "FAILED")
+            made.json("candidate_queue", "[]")
+            made.json("exception", e.json())
+            status = "CONSTRUCTOR_FAILED"
+        }
+    }
+    let small: i64 = 0
+    for r in found { if r < FOUR_BIT_LIMIT { small = small + 1 } }
+    let pops: Vec<str> = []
+    let allocated: Vec<u32> = []
+    if status == "SUCCESS" {
+        for k in 0..wanted.to_u64() {
+            let pop = Obj.new()
+            pop.text("api", "getFreeRegister4Bit")
+            let error: Option<ProviderError> = .None
+            if k >= found.len() {
+                error = .Some(state_error("No free registers available"))
+                pop.null("register")
+            } else {
+                allocated.push(found[k])
+                if found[k] >= FOUR_BIT_LIMIT { error = .Some(state_error("Lowest free register is: ${found[k]}")) }
+                pop.int("register", found[k].to_i64())
+            }
+            pop.bool("accepted", error.is_none())
+            if error is .Some(e) { pop.json("exception", e.json()) }
+            pops.push(pop.done())
+            if error.is_some() {
+                status = "ALLOCATION_FAILED"
+                break
+            }
+        }
+    }
+    o.int("threshold_4bit_count", small)
+    o.json("constructor", made.done())
+    o.json("pops", array(pops))
+    o.json("allocated_registers", numbers_json(allocated))
+    o.text("status", status)
+    o.done()
+}
+
+/// The free registers in the order the provider hands them out, four-bit ones first.
+priv fn provider_queue(
+    registers: u32, insns: [ProviderInsn], start: u64, wanted: i64, excluded: [u32], label: str,
+) -> Vec<u32> fails { ProviderError } {
+    if start >= insns.len() { fail out_of_bounds(start, insns.len()) }
+    let s = ProviderSearch {
+        registers, wanted, offsets: [], by_offset: Map.new<i32, u64>(), label: label.clone(), found: [], scans: [], result: .None,
+    }
+    let at: i32 = 0
+    for i in 0..insns.len() {
+        s.found.push(.None)
+        if insns[i].is_payload {
+            s.offsets.push(-1)
+        } else {
+            s.offsets.push(at)
+            s.by_offset.insert(at, i)
+            at = at + insns[i].units
+        }
+    }
+    let used: Vec<bool> = Vec.filled<bool>(registers.to_u64(), false)
+    for r in excluded {
+        // No instruction can name a higher register.
+        if r > 0xffff { continue }
+        use_register(mut used, r)
+    }
+    let found = scan_all(insns, mut s, start, used)?
+    if found.len() == 0 {
+        let shown: Vec<str> = []
+        for r in excluded { shown.push("$r") }
+        fail argument_error("Could not find a free register from startIndex: $start excluding: [${std.text.join(shown, ", ")}]")
+    }
+    let out: Vec<u32> = []
+    for r in found { if r < FOUR_BIT_LIMIT { out.push(r) } }
+    for r in found { if r >= FOUR_BIT_LIMIT { out.push(r) } }
+    out
+}

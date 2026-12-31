@@ -1,0 +1,493 @@
+namespace dex
+
+priv struct MapItem { kind: u16, size: u32, off: u32 }
+
+/// The file being written. Items other than code are shared when their bytes are equal.
+priv struct Out { buf: Vec<u8>, map: Vec<MapItem> }
+
+priv struct Shared { seen: Map<Vec<u8>, u32>, count: u32, start: u32 }
+
+pub fn Shared.at(out: Out) -> Shared {
+    Shared { seen: Map.new<Vec<u8>, u32>(), count: 0, start: out.buf.len().to_u32() }
+}
+
+/// Writes `item` unless this section already has it, and returns its offset.
+pub fn Shared.put(mut s: Shared, mut out: Out, move item: Vec<u8>, aligned: bool) -> u32 {
+    if s.seen.get_view(item) is .Some(off) { return off }
+    if aligned { align4(mut out.buf) }
+    let off = out.buf.len().to_u32()
+    out.buf.push_bytes(item)
+    s.seen.insert(move item, off)
+    s.count = s.count + 1
+    off
+}
+
+pub fn Out.section(mut out: Out, kind: u16, size: u32, off: u32) {
+    if size > 0 { out.map.push(MapItem { kind, size, off }) }
+}
+
+priv struct ClassOffsets { interfaces: u32, directory: u32, data: u32, values: u32 }
+
+/// Serializes `dex` with sorted pools, a fresh map, checksum, and signature.
+pub fn write(dex: Dex) -> Vec<u8> fails { Bad } {
+    let p = plan(dex)?
+    let r = std.mem.replace(mut p.remap, Remap.identity())
+    let sizes: [u64; 6] = [p.strings.len(), p.types.len(), p.protos.len(), p.fields.len(), p.methods.len(), dex.classes.len()]
+    let strides: [u64; 6] = [4, 4, 12, 8, 8, 32]
+    let offs: [u64; 6] = [0, 0, 0, 0, 0, 0]
+    let end: u64 = 0x70
+    for i in 0..6u64 {
+        offs[i] = end
+        end = end + sizes[i] * strides[i]
+    }
+    let sites_off = end
+    let handles_off = sites_off + dex.call_sites.len() * 4
+    let data_off = handles_off + dex.handles.len() * 8
+    let out = Out { buf: Vec.filled<u8>(data_off, 0), map: [] }
+    out.section(0x0000, 1, 0)
+    for i in 0..6u64 { out.section((i + 1).to_u16(), sizes[i].to_u32(), offs[i].to_u32()) }
+    out.section(0x0007, dex.call_sites.len().to_u32(), sites_off.to_u32())
+    out.section(0x0008, dex.handles.len().to_u32(), handles_off.to_u32())
+
+    let start = out.buf.len().to_u32()
+    for i in 0..p.strings.len() {
+        let text = dex.strings[p.strings[i].to_u64()].view_of()
+        out.buf.put_u32_le(offs[0] + i * 4, out.buf.len().to_u32())
+        put_uleb(mut out.buf, utf16_len(text))
+        out.buf.push_bytes(text)
+        out.buf.push(0)
+    }
+    out.section(0x2002, sizes[0].to_u32(), start)
+
+    for i in 0..p.types.len() {
+        out.buf.put_u32_le(offs[1] + i * 4, moved(r.strings, dex.types[p.types[i].to_u64()])?)
+    }
+    align4(mut out.buf)
+    let lists = Shared.at(out)
+    for i in 0..p.protos.len() {
+        let proto = dex.protos[p.protos[i].to_u64()]
+        let at = offs[2] + i * 12
+        let params = put_type_list(mut out, mut lists, proto.params, mut r)?
+        out.buf.put_u32_le(at, moved(r.strings, proto.shorty)?)
+        out.buf.put_u32_le(at + 4, moved(r.types, proto.ret)?)
+        out.buf.put_u32_le(at + 8, params)
+    }
+    for i in 0..p.fields.len() {
+        let f = dex.fields[p.fields[i].to_u64()]
+        let at = offs[3] + i * 8
+        out.buf.put_u16_le(at, moved(r.types, f.class)?.to_u16())
+        out.buf.put_u16_le(at + 2, moved(r.types, f.ty)?.to_u16())
+        out.buf.put_u32_le(at + 4, moved(r.strings, f.name)?)
+    }
+    for i in 0..p.methods.len() {
+        let m = dex.methods[p.methods[i].to_u64()]
+        let at = offs[4] + i * 8
+        out.buf.put_u16_le(at, moved(r.types, m.class)?.to_u16())
+        out.buf.put_u16_le(at + 2, moved(r.protos, m.proto)?.to_u16())
+        out.buf.put_u32_le(at + 4, moved(r.strings, m.name)?)
+    }
+    let placed: Vec<ClassOffsets> = []
+    for c in dex.classes {
+        let interfaces = put_type_list(mut out, mut lists, c.interfaces, mut r)?
+        placed.push(ClassOffsets { interfaces, directory: 0, data: 0, values: 0 })
+    }
+    out.section(0x1001, lists.count, lists.start)
+
+    put_annotations(mut out, dex, mut r, mut placed)?
+    let code = put_code(mut out, dex, mut r)?
+
+    let values = Shared.at(out)
+    for i in 0..dex.call_sites.len() {
+        let item: Vec<u8> = []
+        let at: u64 = 0
+        copy_array(dex.call_sites[i], mut at, mut r, 0, mut item)?
+        // Call sites must have increasing offsets, so they are not shared.
+        let off = out.buf.len().to_u32()
+        out.buf.push_bytes(item)
+        values.count = values.count + 1
+        out.buf.put_u32_le(sites_off + i * 4, off)
+    }
+    for i in 0..dex.classes.len() {
+        let item = static_values(dex, dex.classes[i], mut r)?
+        if item.len() > 0 { placed[i].values = values.put(mut out, move item, false) }
+    }
+    out.section(0x2005, values.count, values.start)
+    for i in 0..dex.handles.len() {
+        let h = dex.handles[i]
+        let at = handles_off + i * 8
+        out.buf.put_u16_le(at, h.kind)
+        out.buf.put_u16_le(at + 4, moved(if h.kind < 4 { r.fields } else { r.methods }, h.member)?.to_u16())
+    }
+
+    let data_start = out.buf.len().to_u32()
+    let data_count: u32 = 0
+    let next_code: u64 = 0
+    for i in 0..dex.classes.len() {
+        let c = dex.classes[i]
+        if c.static_fields.len() + c.instance_fields.len() + c.direct_methods.len() + c.virtual_methods.len() == 0 { continue }
+        placed[i].data = out.buf.len().to_u32()
+        data_count = data_count + 1
+        put_uleb(mut out.buf, c.static_fields.len().to_u32())
+        put_uleb(mut out.buf, c.instance_fields.len().to_u32())
+        put_uleb(mut out.buf, c.direct_methods.len().to_u32())
+        put_uleb(mut out.buf, c.virtual_methods.len().to_u32())
+        put_fields(mut out.buf, c.static_fields, mut r)?
+        put_fields(mut out.buf, c.instance_fields, mut r)?
+        put_methods(mut out.buf, c.direct_methods, mut r, code, next_code)?
+        next_code = next_code + c.direct_methods.len()
+        put_methods(mut out.buf, c.virtual_methods, mut r, code, next_code)?
+        next_code = next_code + c.virtual_methods.len()
+    }
+    out.section(0x2000, data_count, data_start)
+
+    for i in 0..dex.classes.len() {
+        let c = dex.classes[i]
+        let at = offs[5] + i * 32
+        out.buf.put_u32_le(at, moved(r.types, c.ty)?)
+        out.buf.put_u32_le(at + 4, c.flags)
+        out.buf.put_u32_le(at + 8, if c.super == NO_INDEX { c.super } else { moved(r.types, c.super)? })
+        out.buf.put_u32_le(at + 12, placed[i].interfaces)
+        out.buf.put_u32_le(at + 16, if c.source == NO_INDEX { c.source } else { moved(r.strings, c.source)? })
+        out.buf.put_u32_le(at + 20, placed[i].directory)
+        out.buf.put_u32_le(at + 24, placed[i].data)
+        out.buf.put_u32_le(at + 28, placed[i].values)
+    }
+
+    align4(mut out.buf)
+    let map_off = out.buf.len().to_u32()
+    out.section(0x1000, 1, map_off)
+    out.map.sort_by { (a: MapItem, b: MapItem) -> std.Ordering => a.off.cmp(b.off) }
+    out.buf.push_u32_le(out.map.len().to_u32())
+    for i in 0..out.map.len() {
+        let kind = out.map[i].kind
+        let size = out.map[i].size
+        let off = out.map[i].off
+        out.buf.push_u16_le(kind)
+        out.buf.push_u16_le(0)
+        out.buf.push_u32_le(size)
+        out.buf.push_u32_le(off)
+    }
+
+    let magic: [u8; 8] = b"dex\n000\0"
+    for i in 0..8u64 { out.buf[i] = magic[i] }
+    out.buf[5] = '0' + (dex.version / 10).to_u8()
+    out.buf[6] = '0' + (dex.version % 10).to_u8()
+    let total = out.buf.len()
+    out.buf.put_u32_le(0x20, total.to_u32())
+    out.buf.put_u32_le(0x24, 0x70)
+    out.buf.put_u32_le(0x28, 0x12345678)
+    out.buf.put_u32_le(0x34, map_off)
+    for i in 0..6u64 {
+        out.buf.put_u32_le(0x38 + i * 8, sizes[i].to_u32())
+        out.buf.put_u32_le(0x3c + i * 8, if sizes[i] == 0 { 0 } else { offs[i].to_u32() })
+    }
+    out.buf.put_u32_le(0x68, (total - data_off).to_u32())
+    out.buf.put_u32_le(0x6c, data_off.to_u32())
+    let sha = std.crypto.Sha1.new()
+    sha.update(out.buf.view_of()[0x20..total])
+    let digest = sha.finish()
+    for i in 0..20u64 { out.buf[0x0c + i] = digest[i] }
+    out.buf.put_u32_le(8, adler32(out.buf.view_of()[0x0c..total]))
+    let Out { buf, .. } = move out
+    buf
+}
+
+priv fn utf16_len(text: [u8]) -> u32 {
+    let n: u32 = 0
+    for b in text { if (b & 0xc0) != 0x80 { n = n + 1 } }
+    n
+}
+
+priv fn adler32(d: [u8]) -> u32 {
+    let a: u32 = 1
+    let b: u32 = 0
+    let at: u64 = 0
+    while at < d.len() {
+        // The most bytes that cannot overflow `b` before the modulo.
+        let end = std.num.min(at + 5552, d.len())
+        for i in at..end {
+            a = a + d[i].to_u32()
+            b = b + a
+        }
+        a = a % 65521
+        b = b % 65521
+        at = end
+    }
+    (b << 16) | a
+}
+
+priv fn put_type_list(mut out: Out, mut lists: Shared, types: [u32], mut r: Remap) -> u32 fails { Bad } {
+    if types.len() == 0 { return 0 }
+    let item: Vec<u8> = []
+    item.push_u32_le(types.len().to_u32())
+    for t in types { item.push_u16_le(moved(r.types, t)?.to_u16()) }
+    lists.put(mut out, move item, true)
+}
+
+priv struct Placed { id: u32, set: u32 }
+
+priv struct Annotated { class_set: u32, fields: Vec<Placed>, methods: Vec<Placed>, params: Vec<Placed> }
+
+/// Writes items, then sets, then parameter lists, then directories, each as one section.
+priv fn put_annotations(mut out: Out, dex: Dex, mut r: Remap, mut placed: Vec<ClassOffsets>) -> () fails { Bad } {
+    let items = Shared.at(out)
+    let sets: Vec<Vec<u8>> = []
+    // Set numbers are indices into `sets` plus one until the sets have offsets.
+    let classes: Vec<Annotated> = []
+    let param_lists: Vec<Vec<u32>> = []
+    for c in dex.classes {
+        let a = Annotated { class_set: 0, fields: [], methods: [], params: [] }
+        a.class_set = collect_set(mut out, mut items, mut sets, c.annotations, mut r)?
+        for f in c.static_fields {
+            let set = collect_set(mut out, mut items, mut sets, f.annotations, mut r)?
+            if set != 0 { a.fields.push(Placed { id: moved(r.fields, f.id)?, set }) }
+        }
+        for f in c.instance_fields {
+            let set = collect_set(mut out, mut items, mut sets, f.annotations, mut r)?
+            if set != 0 { a.fields.push(Placed { id: moved(r.fields, f.id)?, set }) }
+        }
+        collect_methods(mut out, mut items, mut sets, mut param_lists, mut a, c.direct_methods, mut r)?
+        collect_methods(mut out, mut items, mut sets, mut param_lists, mut a, c.virtual_methods, mut r)?
+        classes.push(move a)
+    }
+    out.section(0x2004, items.count, items.start)
+
+    align4(mut out.buf)
+    let shared_sets = Shared.at(out)
+    let set_offs: Vec<u32> = [0]
+    for s in move sets { set_offs.push(shared_sets.put(mut out, move s, true)) }
+    out.section(0x1003, shared_sets.count, shared_sets.start)
+
+    let refs = Shared.at(out)
+    let list_offs: Vec<u32> = [0]
+    for list in param_lists {
+        let item: Vec<u8> = []
+        item.push_u32_le(list.len().to_u32())
+        for s in list { item.push_u32_le(set_offs[s.to_u64()]) }
+        list_offs.push(refs.put(mut out, move item, true))
+    }
+    out.section(0x1002, refs.count, refs.start)
+
+    let directories = Shared.at(out)
+    for i in 0..classes.len() {
+        let a = classes[i]
+        if a.class_set == 0 && a.fields.len() + a.methods.len() + a.params.len() == 0 { continue }
+        let item: Vec<u8> = []
+        item.push_u32_le(set_offs[a.class_set.to_u64()])
+        item.push_u32_le(a.fields.len().to_u32())
+        item.push_u32_le(a.methods.len().to_u32())
+        item.push_u32_le(a.params.len().to_u32())
+        put_placed(mut item, a.fields, set_offs)
+        put_placed(mut item, a.methods, set_offs)
+        put_placed(mut item, a.params, list_offs)
+        placed[i].directory = directories.put(mut out, move item, true)
+    }
+    out.section(0x2006, directories.count, directories.start)
+}
+
+priv fn put_placed(mut item: Vec<u8>, xs: [Placed], offs: [u32]) {
+    let order = rank(Vec.filled<bool>(xs.len(), true)) { (a: u32, b: u32) -> std.Ordering => xs[a.to_u64()].id.cmp(xs[b.to_u64()].id) }
+    for i in order.order {
+        item.push_u32_le(xs[i.to_u64()].id)
+        item.push_u32_le(offs[xs[i.to_u64()].set.to_u64()])
+    }
+}
+
+priv fn collect_methods(
+    mut out: Out, mut items: Shared, mut sets: Vec<Vec<u8>>, mut lists: Vec<Vec<u32>>, mut a: Annotated,
+    methods: [Method], mut r: Remap,
+) -> () fails { Bad } {
+    for m in methods {
+        let set = collect_set(mut out, mut items, mut sets, m.annotations, mut r)?
+        if set != 0 { a.methods.push(Placed { id: moved(r.methods, m.id)?, set }) }
+        if m.param_annotations.len() > 0 {
+            let list: Vec<u32> = []
+            for p in m.param_annotations { list.push(collect_set(mut out, mut items, mut sets, p, mut r)?) }
+            lists.push(move list)
+            a.params.push(Placed { id: moved(r.methods, m.id)?, set: lists.len().to_u32() })
+        }
+    }
+}
+
+priv struct SetEntry { ty: u32, off: u32 }
+
+/// Writes the annotations and returns their set's number, or zero for none.
+priv fn collect_set(
+    mut out: Out, mut items: Shared, mut sets: Vec<Vec<u8>>, annotations: [Annotation], mut r: Remap,
+) -> u32 fails { Bad } {
+    if annotations.len() == 0 { return 0 }
+    let entries: Vec<SetEntry> = []
+    for a in annotations {
+        let item: Vec<u8> = [a.visibility]
+        let at: u64 = 0
+        copy_annotation(a.body, mut at, mut r, 0, mut item)?
+        let q: u64 = 1
+        let ty = get_uleb(item, mut q)?
+        entries.push(SetEntry { ty, off: items.put(mut out, move item, false) })
+    }
+    entries.sort_by { (a: SetEntry, b: SetEntry) -> std.Ordering => a.ty.cmp(b.ty) }
+    let set: Vec<u8> = []
+    set.push_u32_le(entries.len().to_u32())
+    for e in entries { set.push_u32_le(e.off) }
+    sets.push(move set)
+    sets.len().to_u32()
+}
+
+/// Writes debug info and code. Returns the code offset of every method in class order, direct
+/// methods first, with zero for none.
+priv fn put_code(mut out: Out, dex: Dex, mut r: Remap) -> Vec<u32> fails { Bad } {
+    let infos = Shared.at(out)
+    let debug: Vec<u32> = []
+    for c in dex.classes {
+        put_debug(mut out, mut infos, mut debug, c.direct_methods, mut r)?
+        put_debug(mut out, mut infos, mut debug, c.virtual_methods, mut r)?
+    }
+    out.section(0x2003, infos.count, infos.start)
+    align4(mut out.buf)
+    let start = out.buf.len().to_u32()
+    let count: u32 = 0
+    let offs: Vec<u32> = []
+    for c in dex.classes {
+        put_bodies(mut out.buf, mut offs, mut count, debug, c.direct_methods, mut r)?
+        put_bodies(mut out.buf, mut offs, mut count, debug, c.virtual_methods, mut r)?
+    }
+    out.section(0x2001, count, start)
+    offs
+}
+
+priv fn put_debug(mut out: Out, mut infos: Shared, mut offs: Vec<u32>, methods: [Method], mut r: Remap) -> () fails { Bad } {
+    for m in methods {
+        let off: u32 = 0
+        if m.code is .Some(code) {
+            if code.debug.len() > 0 {
+                let item: Vec<u8> = []
+                let at: u64 = 0
+                copy_debug(code.debug, mut at, mut r, mut item)?
+                off = infos.put(mut out, move item, false)
+            }
+        }
+        offs.push(off)
+    }
+}
+
+priv fn put_bodies(
+    mut out: Vec<u8>, mut offs: Vec<u32>, mut count: u32, debug: [u32], methods: [Method], mut r: Remap,
+) -> () fails { Bad } {
+    for m in methods {
+        let off: u32 = 0
+        if m.code is .Some(code) {
+            align4(mut out)
+            off = out.len().to_u32()
+            put_body(mut out, code, debug[offs.len()], mut r)?
+            count = count + 1
+        }
+        offs.push(off)
+    }
+}
+
+priv fn put_body(mut out: Vec<u8>, code: Code, debug: u32, mut r: Remap) -> () fails { Bad } {
+    out.push_u16_le(code.registers)
+    out.push_u16_le(code.ins)
+    out.push_u16_le(code.outs)
+    out.push_u16_le(code.tries.len().to_u16())
+    out.push_u32_le(debug)
+    out.push_u32_le(code.insns.len().to_u32())
+    copy_insns(code.insns, mut r, mut out)?
+    if code.tries.len() == 0 { return }
+    if code.insns.len() % 2 == 1 { out.push_u16_le(0) }
+    let lists: Vec<u8> = []
+    let offs: Vec<u64> = []
+    put_uleb(mut lists, code.handlers.len().to_u32())
+    for h in code.handlers {
+        offs.push(lists.len())
+        let size = h.catches.len().to_i64()
+        put_sleb(mut lists, if h.catch_all == NO_INDEX { size } else { -size })
+        for c in h.catches {
+            put_uleb(mut lists, moved(r.types, c.ty)?)
+            put_uleb(mut lists, c.addr)
+        }
+        if h.catch_all != NO_INDEX { put_uleb(mut lists, h.catch_all) }
+    }
+    for t in code.tries {
+        out.push_u32_le(t.start)
+        out.push_u16_le(t.count)
+        within(t.handler, offs.len())?
+        let off = offs[t.handler.to_u64()]
+        if off > 0xffff { fail Bad { at: off, what: "exception handlers exceed 64 KiB" } }
+        out.push_u16_le(off.to_u16())
+    }
+    out.push_bytes(lists)
+}
+
+/// New indices of `ids` with their positions, in the order class data needs.
+priv fn id_order(ids: [u32], table: [u32]) -> Vec<Placed> fails { Bad } {
+    let xs: Vec<Placed> = []
+    for i in 0..ids.len() { xs.push(Placed { id: moved(table, ids[i])?, set: i.to_u32() }) }
+    xs.sort_by { (a: Placed, b: Placed) -> std.Ordering => a.id.cmp(b.id) }
+    for i in 1..xs.len() {
+        if xs[i - 1].id == xs[i].id { fail Bad { at: xs[i].id.to_u64(), what: "class defines a member twice" } }
+    }
+    xs
+}
+
+priv fn put_fields(mut out: Vec<u8>, xs: [Field], mut r: Remap) -> () fails { Bad } {
+    let last: u32 = 0
+    for p in id_order([x.id for x in xs], r.fields)? {
+        put_uleb(mut out, p.id - last)
+        put_uleb(mut out, xs[p.set.to_u64()].flags)
+        last = p.id
+    }
+}
+
+priv fn put_methods(mut out: Vec<u8>, xs: [Method], mut r: Remap, code: [u32], first: u64) -> () fails { Bad } {
+    let last: u32 = 0
+    for p in id_order([x.id for x in xs], r.methods)? {
+        put_uleb(mut out, p.id - last)
+        put_uleb(mut out, xs[p.set.to_u64()].flags)
+        put_uleb(mut out, code[first + p.set.to_u64()])
+        last = p.id
+    }
+}
+
+/// True for no value, zero, false, and null, which a field without a value starts with anyway.
+priv fn is_default(value: [u8]) -> bool {
+    if value.len() == 0 { return true }
+    let kind = value[0] & 0x1f
+    if kind == 0x1e { return true }
+    if kind == 0x1f { return value[0] == 0x1f }
+    if kind > 0x11 { return false }
+    for i in 1..value.len() { if value[i] != 0 { return false } }
+    true
+}
+
+/// The `encoded_array` of initial values, up to the last field that needs one. Fields before it
+/// without a value get their type's default.
+priv fn static_values(dex: Dex, c: Class, mut r: Remap) -> Vec<u8> fails { Bad } {
+    let out: Vec<u8> = []
+    let xs = c.static_fields.view_of()
+    let order = id_order([x.id for x in xs], r.fields)?
+    let size: u64 = 0
+    for i in 0..order.len() { if !is_default(xs[order[i].set.to_u64()].value) { size = i + 1 } }
+    if size == 0 { return out }
+    put_uleb(mut out, size.to_u32())
+    for i in 0..size {
+        let f = xs[order[i].set.to_u64()]
+        if f.value.len() > 0 {
+            let at: u64 = 0
+            copy_value(f.value, mut at, mut r, 0, mut out)?
+        } else {
+            let descriptor = dex.strings[dex.types[dex.fields[f.id.to_u64()].ty.to_u64()].to_u64()].view_of()
+            put_default(mut out, descriptor)
+        }
+    }
+    out
+}
+
+priv fn put_default(mut out: Vec<u8>, descriptor: [u8]) {
+    let c = if descriptor.len() == 0 { 0u8 } else { descriptor[0] }
+    if c == 'Z' { out.push(0x1f); return }
+    let kind: u8 = if c == 'B' { 0x00 } else if c == 'S' { 0x02 } else if c == 'C' { 0x03 } else if c == 'I' { 0x04 }
+        else if c == 'J' { 0x06 } else if c == 'F' { 0x10 } else if c == 'D' { 0x11 } else { 0x1e }
+    out.push(kind)
+    if kind != 0x1e { out.push(0) }
+}

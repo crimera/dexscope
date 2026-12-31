@@ -1,0 +1,42 @@
+namespace churn
+
+/// Registers out of range and calls whose argument count does not match the callee, over the classes
+/// that load.
+pub fn invalid_registers(a: App) -> u64 fails { dex.Bad } {
+    let count: u64 = 0
+    for unit in 0..a.units.len() {
+        let u = a.units[unit]
+        for class in 0..u.dex.classes.len() {
+            if !a.is_loaded(Home { unit, class }) { continue }
+            let c = u.dex.classes[class]
+            for at in 0..method_count(c) {
+                let m = method_at(c, at)
+                if m.code is .Some(code) {
+                    let incoming = a.symbols.incoming(u.methods[m.id.to_u64()], m.flags)
+                    count = count + invalid_in(u, a.symbols, code, incoming)?
+                }
+            }
+        }
+    }
+    count
+}
+
+priv fn invalid_in(u: Unit, s: Symbols, code: dex.Code, incoming: u32) -> u64 fails { dex.Bad } {
+    let limit = code.registers.to_u32()
+    let count: u64 = if incoming > limit { 1 } else { 0 }
+    let at: u64 = 0
+    while at < code.insns.len() {
+        let r = dex.registers(code.insns, at)
+        let outside = false
+        for i in 0..r.len() { if r.at(i) >= limit { outside = true } }
+        if outside { count = count + 1 }
+        let op = (code.insns[at] & 0xff).to_u8()
+        if is_static_invoke(op) || is_direct_invoke(op) {
+            let words: u32 = if is_static_invoke(op) { 0 } else { 1 }
+            for p in s.protos[u.methods[code.insns[at + 1].to_u64()].proto.to_u64()].params { words = words + width(s.bytes(p)) }
+            if r.len() != words.to_u64() { count = count + 1 }
+        }
+        at = at + dex.insn_units(code.insns, at)?
+    }
+    count
+}

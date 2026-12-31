@@ -1,0 +1,784 @@
+namespace dex
+
+const NO_LOC: u32 = 0xffffffff
+
+/// One instruction or payload. Offset targets are slot ids, so edits cannot break them.
+priv enum Insn {
+    Plain { units: [u16; 5], len: u8 },
+    Offset { units: [u16; 3], len: u8, target: u32 },
+    Packed { first_key: i32, targets: Vec<u32> },
+    Sparse { keys: Vec<i32>, targets: Vec<u32> },
+    Array { units: Vec<u16> },
+    End,
+}
+
+priv struct Slot {
+    insn: Insn,
+    addr: u32,
+    referrer: u32,
+}
+
+priv struct BodyTry { start: u32, end: u32, handler: u32 }
+
+priv struct BodyCatch { ty: u32, addr: u32 }
+
+priv struct BodyHandler { catches: Vec<BodyCatch>, catch_all: u32 }
+
+/// An editable method body. Locations keep their ids across inserts and replacements.
+pub struct Body {
+    pub registers: u16,
+    pub ins: u16,
+    priv slots: Vec<Slot>,
+    priv order: Vec<u32>,
+    priv redirect: Vec<u32>,
+    priv tries: Vec<BodyTry>,
+    priv handlers: Vec<BodyHandler>,
+    priv dirty: bool,
+}
+
+priv fn resolve(b: Body, id: u32) -> u32 {
+    let cur = id
+    while b.redirect[cur.to_u64()] != cur { cur = b.redirect[cur.to_u64()] }
+    cur
+}
+
+priv fn addr_of(b: Body, id: u32) -> u32 {
+    b.slots[resolve(b, id).to_u64()].addr
+}
+
+priv fn insn_units_of(i: Insn) -> u64 {
+    match i {
+        .Plain { len, .. } => len.to_u64(),
+        .Offset { len, .. } => len.to_u64(),
+        .Packed { targets, .. } => 4 + targets.len() * 2,
+        .Sparse { targets, .. } => 2 + targets.len() * 4,
+        .Array { units } => units.len(),
+        .End => 0,
+    }
+}
+
+priv fn first_unit_of(i: Insn) -> u16 {
+    match i {
+        .Plain { units, .. } => units[0],
+        .Offset { units, .. } => units[0],
+        .Packed { .. } => 0x0100,
+        .Sparse { .. } => 0x0200,
+        .Array { units } => units[0],
+        .End => 0,
+    }
+}
+
+priv fn opcode_of(i: Insn) -> u8 {
+    match i {
+        .Plain { units, .. } => (units[0] & 0xff).to_u8(),
+        .Offset { units, .. } => (units[0] & 0xff).to_u8(),
+        .End => 0,
+        _ => 0,
+    }
+}
+
+priv fn is_nop_insn(i: Insn) -> bool {
+    match i {
+        .Plain { units, .. } => units[0] == 0,
+        _ => false,
+    }
+}
+
+priv fn new_plain(units: [u16]) -> Insn {
+    let buf: [u16; 5] = [0, 0, 0, 0, 0]
+    let n = units.len()
+    for i in 0..n { buf[i] = units[i] }
+    .Plain { units: buf, len: n.to_u8() }
+}
+
+priv fn new_plain_n(units: [u16; 5], len: u64) -> Insn {
+    .Plain { units, len: len.to_u8() }
+}
+
+priv fn new_offset(units: [u16], target: u32) -> Insn {
+    let buf: [u16; 3] = [0, 0, 0]
+    let n = units.len()
+    for i in 0..n { buf[i] = units[i] }
+    .Offset { units: buf, len: n.to_u8(), target }
+}
+
+priv fn new_offset_n(units: [u16; 5], len: u64, target: u32) -> Insn {
+    let buf: [u16; 3] = [0, 0, 0]
+    for i in 0..len { buf[i] = units[i] }
+    .Offset { units: buf, len: len.to_u8(), target }
+}
+
+priv fn is_offset_format(fmt: Format) -> bool {
+    fmt == .F10t || fmt == .F20t || fmt == .F30t || fmt == .F21t || fmt == .F22t || fmt == .F31t
+}
+
+priv fn signed32(insns: [u16], at: u64) -> i32 {
+    (insns[at].to_u32() | (insns[at + 1].to_u32() << 16)).to_i32()
+}
+
+/// Decodes a code item into an editable body.
+pub fn Body.decode(code: Code) -> Body fails { Bad } {
+    let starts = dex.starts(code.insns)?
+    let count = starts.len()
+    let sentinel: u32 = count.to_u32()
+    let slots: Vec<Slot> = []
+    let order: Vec<u32> = []
+    let redirect: Vec<u32> = []
+    let addr_slot = Map.new<u32, u32>()
+    for k in 0..count {
+        let a = starts[k].to_u32()
+        addr_slot.insert(a, k.to_u32())
+        order.push(k.to_u32())
+        redirect.push(k.to_u32())
+        slots.push(Slot { insn: .End, addr: a, referrer: NO_LOC })
+    }
+    let end_addr = code.insns.len().to_u32()
+    addr_slot.insert(end_addr, sentinel)
+    order.push(sentinel)
+    redirect.push(sentinel)
+    slots.push(Slot { insn: .End, addr: end_addr, referrer: NO_LOC })
+
+    let pending_slots: Vec<u32> = []
+    let pending_offsets: Vec<Vec<i32>> = []
+    let pending_kind: Vec<u8> = []
+    let pending_first: Vec<i32> = []
+    let pending_keys: Vec<Vec<i32>> = []
+
+    for k in 0..count {
+        let at = starts[k]
+        let units = insn_units(code.insns, at)?
+        let head = code.insns[at]
+        let id = k.to_u32()
+        if head == 0x0100 {
+            let n = code.insns[at + 1].to_u64()
+            let first_key = signed32(code.insns, at + 2)
+            let offsets: Vec<i32> = []
+            for i in 0..n { offsets.push(signed32(code.insns, at + 4 + i * 2)) }
+            pending_slots.push(id)
+            pending_offsets.push(move offsets)
+            pending_kind.push(1)
+            pending_first.push(first_key)
+            pending_keys.push([])
+        } else if head == 0x0200 {
+            let n = code.insns[at + 1].to_u64()
+            let keys: Vec<i32> = []
+            let offsets: Vec<i32> = []
+            for i in 0..n { keys.push(signed32(code.insns, at + 2 + i * 2)) }
+            for i in 0..n { offsets.push(signed32(code.insns, at + 2 + n * 2 + i * 2)) }
+            pending_slots.push(id)
+            pending_offsets.push(move offsets)
+            pending_kind.push(2)
+            pending_first.push(0)
+            pending_keys.push(move keys)
+        } else if head == 0x0300 {
+            let raw: Vec<u16> = []
+            for i in 0..units { raw.push(code.insns[at + i]) }
+            slots[id.to_u64()].insn = .Array { units: move raw }
+        } else {
+            let op = (head & 0xff).to_u8()
+            let fmt = format_of(op)
+            if is_offset_format(fmt) {
+                let off = match offset(code.insns, at) {
+                    .Some(v) => v,
+                    .None => fail Bad { at, what: "missing branch offset" },
+                }
+                let target_addr = at.to_i64() + off
+                if target_addr < 0 || target_addr > code.insns.len().to_i64() {
+                    fail Bad { at, what: "branch target outside code" }
+                }
+                let target = match addr_slot.get_view(target_addr.to_u32()) {
+                    .Some(t) => t,
+                    .None => fail Bad { at, what: "branch target is not an instruction" },
+                }
+                let buf: [u16; 3] = [0, 0, 0]
+                for i in 0..units { buf[i] = code.insns[at + i] }
+                slots[id.to_u64()].insn = .Offset { units: buf, len: units.to_u8(), target }
+            } else {
+                let buf: [u16; 5] = [0, 0, 0, 0, 0]
+                for i in 0..units { buf[i] = code.insns[at + i] }
+                slots[id.to_u64()].insn = .Plain { units: buf, len: units.to_u8() }
+            }
+        }
+    }
+
+    let body = Body {
+        registers: code.registers, ins: code.ins, slots: move slots, order: move order, redirect: move redirect,
+        tries: [], handlers: [], dirty: true,
+    }
+    // Switches and fill-array-data refer to payloads; resolve payload element targets from the
+    // referring switch's address.
+    let referrers = Map.new<u32, u32>()
+    for i in 0..count {
+        let id = i.to_u32()
+        let switch_kind: u8 = match body.slots[i].insn {
+            .Offset { units, .. } => {
+                let op = (units[0] & 0xff).to_u8()
+                if op == 0x2b || op == 0x2c { op } else { 0 }
+            }
+            _ => 0,
+        }
+        if switch_kind == 0 { continue }
+        let target = match body.slots[i].insn {
+            .Offset { target, .. } => target,
+            _ => 0,
+        }
+        if referrers.contains(target) {
+            fail Bad { at: body.slots[i].addr.to_u64(), what: "multiple switch instructions refer to one payload" }
+        }
+        referrers.insert(target, id)
+    }
+    for pi in 0..pending_slots.len() {
+        let pid = pending_slots[pi]
+        let base: i64 = if referrers.get_view(pid) is .Some(sw) {
+            body.slots[resolve(body, sw).to_u64()].addr.to_i64()
+        } else { 0 }
+        let offsets = pending_offsets[pi]
+        let targets: Vec<u32> = []
+        for o in offsets {
+            let t = base + o.to_i64()
+            if t >= 0 && t <= code.insns.len().to_i64() {
+                if addr_slot.get_view(t.to_u32()) is .Some(slot) { targets.push(slot) } else { targets.push(sentinel) }
+            } else {
+                targets.push(sentinel)
+            }
+        }
+        if pending_kind[pi] == 1 {
+            body.slots[pid.to_u64()].insn = .Packed { first_key: pending_first[pi], targets }
+        } else {
+            let keys = pending_keys[pi].clone()
+            body.slots[pid.to_u64()].insn = .Sparse { keys, targets }
+        }
+    }
+
+    for t in code.tries {
+        let start = match addr_slot.get_view(t.start) {
+            .Some(s) => s,
+            .None => fail Bad { at: t.start.to_u64(), what: "try start is not an instruction" },
+        }
+        let end_addr = t.start + t.count.to_u32()
+        let end = match addr_slot.get_view(end_addr) {
+            .Some(s) => s,
+            .None => fail Bad { at: end_addr.to_u64(), what: "try end is not an instruction" },
+        }
+        body.tries.push(BodyTry { start, end, handler: t.handler })
+    }
+    for h in code.handlers {
+        let catches: Vec<BodyCatch> = []
+        for c in h.catches {
+            let addr = match addr_slot.get_view(c.addr) {
+                .Some(s) => s,
+                .None => fail Bad { at: c.addr.to_u64(), what: "handler is not an instruction" },
+            }
+            catches.push(BodyCatch { ty: c.ty, addr })
+        }
+        let catch_all: u32 = if h.catch_all == NO_INDEX {
+            NO_LOC
+        } else {
+            match addr_slot.get_view(h.catch_all) {
+                .Some(s) => s,
+                .None => fail Bad { at: h.catch_all.to_u64(), what: "handler is not an instruction" },
+            }
+        }
+        body.handlers.push(BodyHandler { catches: move catches, catch_all })
+    }
+    body
+}
+
+priv fn recompute_from(mut b: Body, index: u64, start_addr: u32) {
+    let addr = start_addr
+    for j in index..b.order.len() {
+        let id = b.order[j]
+        b.slots[id.to_u64()].addr = addr
+        let units = insn_units_of(b.slots[id.to_u64()].insn)
+        addr = addr + units.to_u32()
+    }
+}
+
+priv fn replace_at(mut b: Body, index: u64, move insn: Insn) {
+    let id = b.order[index]
+    let addr = b.slots[id.to_u64()].addr
+    let units = insn_units_of(insn).to_u32()
+    b.slots[id.to_u64()].insn = move insn
+    recompute_from(mut b, index + 1, addr + units)
+}
+
+priv fn remove_at(mut b: Body, index: u64) {
+    let id = b.order[index]
+    let addr = b.slots[id.to_u64()].addr
+    if index + 1 < b.order.len() {
+        let next = b.order[index + 1]
+        b.redirect[id.to_u64()] = next
+    }
+    let n = b.order.len()
+    let j = index
+    while j + 1 < n {
+        b.order[j] = b.order[j + 1]
+        j = j + 1
+    }
+    b.order.truncate(n - 1)
+    recompute_from(mut b, index, addr)
+}
+
+priv fn insert_at(mut b: Body, index: u64, move insn: Insn) {
+    let units = insn_units_of(insn).to_u32()
+    // Appending at the end reuses the end location, as dexlib2 does.
+    if index + 1 == b.order.len() {
+        let end_id = b.order[index]
+        let addr = b.slots[end_id.to_u64()].addr
+        b.slots[end_id.to_u64()].insn = move insn
+        let new_id = b.slots.len().to_u32()
+        b.slots.push(Slot { insn: .End, addr: addr + units, referrer: NO_LOC })
+        b.redirect.push(new_id)
+        b.order.push(new_id)
+        return
+    }
+    let base = b.slots[b.order[index].to_u64()].addr
+    let new_id = b.slots.len().to_u32()
+    b.slots.push(Slot { insn: move insn, addr: base, referrer: NO_LOC })
+    b.redirect.push(new_id)
+    let n = b.order.len()
+    b.order.push(new_id)
+    let j = n
+    while j > index {
+        b.order[j] = b.order[j - 1]
+        j = j - 1
+    }
+    b.order[index] = new_id
+    recompute_from(mut b, index + 1, base + units)
+}
+
+priv fn first_non_nop(b: Body, start: u64) -> Option<u32> {
+    let i = start
+    let last = b.order.len() - 1
+    while i < last {
+        let id = b.order[i]
+        if !is_nop_insn(b.slots[id.to_u64()].insn) { return .Some(id) }
+        i = i + 1
+    }
+    .None
+}
+
+priv fn find_index(b: Body, id: u32) -> Option<u64> {
+    for i in 0..b.order.len() {
+        if b.order[i] == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn fix(mut b: Body) -> () fails { Bad } {
+    if !b.dirty { return }
+    loop {
+        let changed = false
+        // Associate switch instructions with their payloads.
+        let seen: Vec<u32> = []
+        for i in 0..b.order.len() {
+            let id = b.order[i]
+            let target: Option<(u8, u32)> = match b.slots[id.to_u64()].insn {
+                .Offset { units, target, .. } => {
+                    let op = (units[0] & 0xff).to_u8()
+                    if op == 0x2b || op == 0x2c { .Some((op, target)) } else { .None }
+                }
+                _ => .None,
+            }
+            if target is .Some(pair) {
+                let (op, to) = pair
+                let tslot = resolve(b, to)
+                let found: Option<u32> = .None
+                match b.slots[tslot.to_u64()].insn {
+                    .End => fail Bad { at: b.slots[id.to_u64()].addr.to_u64(), what: "switch points to end of method" },
+                    _ => {
+                        if is_nop_insn(b.slots[tslot.to_u64()].insn) {
+                            let tidx = match find_index(b, tslot) {
+                                .Some(x) => x,
+                                .None => fail Bad { at: b.slots[id.to_u64()].addr.to_u64(), what: "switch points to missing instruction" },
+                            }
+                            found = first_non_nop(b, tidx + 1)
+                            if found is .None { fail Bad { at: b.slots[id.to_u64()].addr.to_u64(), what: "switch does not refer to a payload" } }
+                        } else {
+                            found = .Some(tslot)
+                        }
+                    }
+                }
+                let payload = found ?? NO_LOC
+                let ok = match b.slots[payload.to_u64()].insn {
+                    .Packed { .. } => op == 0x2b,
+                    .Sparse { .. } => op == 0x2c,
+                    _ => false,
+                }
+                if !ok { fail Bad { at: b.slots[id.to_u64()].addr.to_u64(), what: "switch refers to the wrong payload" } }
+                for s in seen { if s == payload { fail Bad { at: b.slots[id.to_u64()].addr.to_u64(), what: "multiple switches refer to one payload" } } }
+                seen.push(payload)
+                b.slots[payload.to_u64()].referrer = id
+            }
+        }
+        // Widen gotos and align payloads until one pass changes nothing.
+        let i: u64 = 0
+        while i < b.order.len() {
+            let id = b.order[i]
+            let addr = b.slots[id.to_u64()].addr
+            let kind: u8 = match b.slots[id.to_u64()].insn {
+                .Plain { units, .. } => (units[0] & 0xff).to_u8(),
+                .Offset { units, .. } => (units[0] & 0xff).to_u8(),
+                _ => 0,
+            }
+            let is_offset = match b.slots[id.to_u64()].insn { .Offset { .. } => true, _ => false }
+            if is_offset && kind == 0x28 {
+                let target = match b.slots[id.to_u64()].insn { .Offset { target, .. } => target, _ => 0 }
+                let off = addr_of(b, target).to_i64() - addr.to_i64()
+                if off < -128 || off > 127 {
+                    if off < -32768 || off > 32767 {
+                        let old = match b.slots[id.to_u64()].insn { .Offset { units, .. } => units, _ => [0u16, 0u16, 0u16] }
+                        let u: [u16; 3] = [0x2a, old[1], old[2]]
+                        replace_at(mut b, i, new_offset(u, target))
+                    } else {
+                        let old = match b.slots[id.to_u64()].insn { .Offset { units, .. } => units, _ => [0u16, 0u16, 0u16] }
+                        let u: [u16; 2] = [0x29, old[1]]
+                        replace_at(mut b, i, move new_offset(u, target))
+                    }
+                    changed = true
+                    i = i + 1
+                    continue
+                }
+            }
+            if is_offset && kind == 0x29 {
+                let target = match b.slots[id.to_u64()].insn { .Offset { target, .. } => target, _ => 0 }
+                let off = addr_of(b, target).to_i64() - addr.to_i64()
+                if off < -32768 || off > 32767 {
+                    let old = match b.slots[id.to_u64()].insn { .Offset { units, .. } => units, _ => [0u16, 0u16, 0u16] }
+                    let u: [u16; 3] = [0x2a, old[1], old[2]]
+                    replace_at(mut b, i, new_offset(u, target))
+                    changed = true
+                    i = i + 1
+                    continue
+                }
+            }
+            let payload_kind: u8 = match b.slots[id.to_u64()].insn {
+                .Packed { .. } => 1,
+                .Sparse { .. } => 2,
+                .Array { .. } => 3,
+                _ => 0,
+            }
+            if payload_kind == 1 || payload_kind == 2 {
+                if b.slots[id.to_u64()].referrer == NO_LOC {
+                    remove_at(mut b, i)
+                    changed = true
+                    continue
+                }
+            }
+            if payload_kind != 0 {
+                if b.slots[id.to_u64()].addr % 2 == 1 {
+                    let prev_index = i - 1
+                    let prev_id = b.order[prev_index]
+                    if is_nop_insn(b.slots[prev_id.to_u64()].insn) {
+                        remove_at(mut b, prev_index)
+                        changed = true
+                        i = i + 1
+                        continue
+                    } else {
+                        insert_at(mut b, i, new_plain([0]))
+                        changed = true
+                        i = i + 2
+                        continue
+                    }
+                }
+            }
+            i = i + 1
+        }
+        if !changed { b.dirty = false; break }
+    }
+}
+
+/// Number of instructions, including payloads; the trailing end location is not counted.
+pub fn Body.len(mut b: Body) -> u64 fails { Bad } {
+    fix(mut b)?
+    b.order.len() - 1
+}
+
+/// The first code unit of the instruction at `i`.
+pub fn Body.unit0(mut b: Body, i: u64) -> u16 fails { Bad } {
+    fix(mut b)?
+    if i >= b.order.len() - 1 { fail Bad { at: i, what: "instruction index out of range" } }
+    first_unit_of(b.slots[b.order[i].to_u64()].insn)
+}
+
+/// The opcode byte of the instruction at `i`, or zero for payloads.
+pub fn Body.opcode(mut b: Body, i: u64) -> u8 fails { Bad } {
+    fix(mut b)?
+    if i >= b.order.len() - 1 { fail Bad { at: i, what: "instruction index out of range" } }
+    opcode_of(b.slots[b.order[i].to_u64()].insn)
+}
+
+/// The number of code units the instruction at `i` occupies.
+pub fn Body.unit_count(mut b: Body, i: u64) -> u64 fails { Bad } {
+    fix(mut b)?
+    if i >= b.order.len() - 1 { fail Bad { at: i, what: "instruction index out of range" } }
+    insn_units_of(b.slots[b.order[i].to_u64()].insn)
+}
+
+/// A raw code unit of the instruction at `i`; offsets are not recomputed here.
+pub fn Body.unit(mut b: Body, i: u64, k: u64) -> u16 fails { Bad } {
+    fix(mut b)?
+    if i >= b.order.len() - 1 { fail Bad { at: i, what: "instruction index out of range" } }
+    match b.slots[b.order[i].to_u64()].insn {
+        .Plain { units, len } => {
+            if k >= len.to_u64() { fail Bad { at: k, what: "code unit out of range" } }
+            units[k]
+        }
+        .Offset { units, len, .. } => {
+            if k >= len.to_u64() { fail Bad { at: k, what: "code unit out of range" } }
+            units[k]
+        }
+        .Array { units } => units[k],
+        .Packed { .. } => if k == 1 { 0x0100 } else { 0 },
+        .Sparse { .. } => if k == 1 { 0x0200 } else { 0 },
+        .End => 0,
+    }
+}
+
+/// The registers named by the instruction at `i`, in operand order.
+pub fn Body.regs(mut b: Body, i: u64) -> Registers fails { Bad } {
+    fix(mut b)?
+    if i >= b.order.len() - 1 { fail Bad { at: i, what: "instruction index out of range" } }
+    let buf: [u16; 5] = [0, 0, 0, 0, 0]
+    match b.slots[b.order[i].to_u64()].insn {
+        .Plain { units, len } => { for k in 0..len.to_u64() { buf[k] = units[k] } }
+        .Offset { units, len, .. } => { for k in 0..len.to_u64() { buf[k] = units[k] } }
+        _ => { return registers(buf, 0) }
+    }
+    registers(buf, 0)
+}
+
+/// The literal operand of the instruction at `i`.
+pub fn Body.literal_at(mut b: Body, i: u64) -> Option<i64> fails { Bad } {
+    fix(mut b)?
+    if i >= b.order.len() - 1 { fail Bad { at: i, what: "instruction index out of range" } }
+    let buf: [u16; 5] = [0, 0, 0, 0, 0]
+    match b.slots[b.order[i].to_u64()].insn {
+        .Plain { units, len } => { for k in 0..len.to_u64() { buf[k] = units[k] } }
+        .Offset { units, len, .. } => { for k in 0..len.to_u64() { buf[k] = units[k] } }
+        _ => { return .None }
+    }
+    literal(buf, 0)
+}
+
+/// The pool index operand of the instruction at `i`.
+pub fn Body.ref_index(mut b: Body, i: u64) -> u32 fails { Bad } {
+    fix(mut b)?
+    if i >= b.order.len() - 1 { fail Bad { at: i, what: "instruction index out of range" } }
+    match b.slots[b.order[i].to_u64()].insn {
+        .Plain { units, .. } => {
+            let op = (units[0] & 0xff).to_u8()
+            let kind = ref_of(op)
+            if kind == .None { return NO_INDEX }
+            if kind == .JumboString { units[1].to_u32() | (units[2].to_u32() << 16) } else { units[1].to_u32() }
+        }
+        _ => NO_INDEX,
+    }
+}
+
+/// Inserts an instruction before `index`, keeping labels on the instruction that was at `index`.
+pub fn Body.insert_units(mut b: Body, index: u64, units: [u16]) fails { Bad } {
+    if index + 1 > b.order.len() { fail Bad { at: index, what: "instruction index out of range" } }
+    let insn = new_plain(units)
+    insert_at(mut b, index, insn)
+    b.dirty = true
+}
+
+/// Raw units of the instruction at `i`, zero padded.
+pub fn Body.units5(mut b: Body, i: u64) -> [u16; 5] fails { Bad } {
+    fix(mut b)?
+    let out: [u16; 5] = [0, 0, 0, 0, 0]
+    if i >= b.order.len() - 1 { fail Bad { at: i, what: "instruction index out of range" } }
+    match b.slots[b.order[i].to_u64()].insn {
+        .Plain { units, len } => { for k in 0..len.to_u64() { out[k] = units[k] } }
+        .Offset { units, len, .. } => { for k in 0..len.to_u64() { out[k] = units[k] } }
+        .Array { units } => { for k in 0..std.num.min(5, units.len()) { out[k] = units[k] } }
+        .Packed { .. } => { out[0] = 0x0100 }
+        .Sparse { .. } => { out[0] = 0x0200 }
+        .End => {}
+    }
+    out
+}
+
+/// Replaces the instruction at `index` with fixed-size units of a given length.
+pub fn Body.replace_array(mut b: Body, index: u64, units: [u16; 5], len: u64) fails { Bad } {
+    if index + 1 >= b.order.len() { fail Bad { at: index, what: "instruction index out of range" } }
+    let id = b.order[index]
+    let old: Option<u32> = match b.slots[id.to_u64()].insn {
+        .Offset { target, .. } => .Some(target),
+        _ => .None,
+    }
+    let fmt = format_of((units[0] & 0xff).to_u8())
+    let insn = if old is .Some(target) && is_offset_format(fmt) {
+        new_offset_n(units, len, target)
+    } else {
+        new_plain_n(units, len)
+    }
+    replace_at(mut b, index, move insn)
+    b.dirty = true
+}
+
+/// Inserts fixed-size units before `index`.
+pub fn Body.insert_array(mut b: Body, index: u64, units: [u16; 5], len: u64) fails { Bad } {
+    if index + 1 > b.order.len() { fail Bad { at: index, what: "instruction index out of range" } }
+    let insn = new_plain_n(units, len)
+    insert_at(mut b, index, move insn)
+    b.dirty = true
+}
+
+/// Replaces the instruction at `index`; a branch keeps its target.
+pub fn Body.replace_units(mut b: Body, index: u64, units: [u16]) fails { Bad } {
+    if index + 1 >= b.order.len() { fail Bad { at: index, what: "instruction index out of range" } }
+    let id = b.order[index]
+    let old: Option<u32> = match b.slots[id.to_u64()].insn {
+        .Offset { target, .. } => .Some(target),
+        _ => .None,
+    }
+    let fmt = format_of((units[0] & 0xff).to_u8())
+    let insn = if old is .Some(target) && is_offset_format(fmt) {
+        new_offset(units, target)
+    } else {
+        new_plain(units)
+    }
+    replace_at(mut b, index, insn)
+    b.dirty = true
+}
+
+priv fn push_i32(mut out: Vec<u16>, v: i64) {
+    let u = v.to_u32()
+    out.push((u & 0xffff).to_u16())
+    out.push((u >> 16).to_u16())
+}
+
+priv fn encode_at(b: Body, id: u32, mut out: Vec<u16>) -> () fails { Bad } {
+    let slot = b.slots[id.to_u64()]
+    match slot.insn {
+        .Plain { units, len } => {
+            for k in 0..len.to_u64() { out.push(units[k]) }
+        }
+        .Offset { units, target, .. } => {
+            let addr = slot.addr.to_i64()
+            let target_addr = addr_of(b, target).to_i64()
+            let off = target_addr - addr
+            let op = (units[0] & 0xff).to_u8()
+            let fmt = format_of(op)
+            if fmt == .F10t {
+                if off < -128 || off > 127 { fail Bad { at: slot.addr.to_u64(), what: "branch offset out of range" } }
+                let u = (units[0] & 0x00ff) | (((off.to_i32().to_u32()) & 0xff).to_u16() << 8)
+                out.push(u)
+            } else if fmt == .F20t {
+                if off < -32768 || off > 32767 { fail Bad { at: slot.addr.to_u64(), what: "branch offset out of range" } }
+                out.push(units[0])
+                out.push((off.to_i32().to_u32() & 0xffff).to_u16())
+            } else if fmt == .F30t {
+                out.push(units[0])
+                push_i32(mut out, off)
+            } else if fmt == .F21t || fmt == .F22t {
+                if off < -32768 || off > 32767 { fail Bad { at: slot.addr.to_u64(), what: "branch offset out of range" } }
+                out.push(units[0])
+                out.push((off.to_i32().to_u32() & 0xffff).to_u16())
+            } else {
+                out.push(units[0])
+                push_i32(mut out, off)
+            }
+        }
+        .Packed { first_key, targets } => {
+            out.push(0x0100)
+            out.push(targets.len().to_u16())
+            push_i32(mut out, first_key.to_i64())
+            let base = if slot.referrer == NO_LOC { 0 } else { addr_of(b, slot.referrer) }.to_i64()
+            for t in targets {
+                let off = addr_of(b, t).to_i64() - base
+                push_i32(mut out, off)
+            }
+        }
+        .Sparse { keys, targets } => {
+            out.push(0x0200)
+            out.push(keys.len().to_u16())
+            let order = Vec.with_capacity<u64>(keys.len())
+            for idx in 0..keys.len() { order.push(idx) }
+            // Keys are written in ascending order.
+            order.sort_by { (x: u64, y: u64) -> std.Ordering => keys[x].cmp(keys[y]) }
+            for idx in order { push_i32(mut out, keys[idx].to_i64()) }
+            let base = if slot.referrer == NO_LOC { 0 } else { addr_of(b, slot.referrer) }.to_i64()
+            for idx in order {
+                let off = addr_of(b, targets[idx]).to_i64() - base
+                push_i32(mut out, off)
+            }
+        }
+        .Array { units } => {
+            for u in units { out.push(u) }
+        }
+        .End => {}
+    }
+}
+
+priv fn desc_width(desc: [u8]) -> u32 { if desc[0] == 'J' || desc[0] == 'D' { 2 } else { 1 } }
+
+priv fn outs_of(slot: Insn, d: Dex) -> u32 {
+    let head = first_unit_of(slot)
+    if head == 0x0100 || head == 0x0200 || head == 0x0300 { return 0 }
+    let op = (head & 0xff).to_u8()
+    let kind = ref_of(op)
+    if kind == .None { return 0 }
+    let buf: [u16; 5] = [0, 0, 0, 0, 0]
+        match slot {
+        .Plain { units, len } => { for k in 0..len.to_u64() { buf[k] = units[k] } }
+        .Offset { units, len, .. } => { for k in 0..len.to_u64() { buf[k] = units[k] } }
+        _ => return 0,
+    }
+    if kind == .Method {
+        let idx = buf[1].to_u32().to_u64()
+        if idx >= d.methods.len() { return 0 }
+        let mid = d.methods[idx]
+        if mid.proto.to_u64() >= d.protos.len() { return 0 }
+        let proto = d.protos[mid.proto.to_u64()]
+        let count: u32 = if op == 0x71 || op == 0x77 { 0 } else { 1 }
+        for ty_idx in proto.params {
+            let ty = d.types[ty_idx.to_u64()]
+            let desc = d.strings[ty.to_u64()]
+            count = count + desc_width(desc)
+        }
+        return count
+    }
+    if kind == .MethodAndProto || kind == .CallSite {
+        return registers(buf, 0).len().to_u32()
+    }
+    0
+}
+
+/// Encodes the body back to a code item, applying dexlib2's fix-ups and recomputing `outs`.
+pub fn Body.encode(mut b: Body, d: Dex) -> Code fails { Bad } {
+    fix(mut b)?
+    let out: Vec<u16> = []
+    let outs: u32 = 0
+    let end_index = b.order.len() - 1
+    for i in 0..end_index {
+        let id = b.order[i]
+        outs = std.num.max(outs, outs_of(b.slots[id.to_u64()].insn, d))
+        encode_at(b, id, mut out)?
+    }
+    let tries: Vec<Try> = []
+    for t in b.tries {
+        let start = addr_of(b, t.start)
+        let end = addr_of(b, t.end)
+        if end < start { fail Bad { at: start.to_u64(), what: "try range ends before it starts" } }
+        let count = end - start
+        if count > 0xffff { fail Bad { at: start.to_u64(), what: "try range too large" } }
+        tries.push(Try { start, count: count.to_u16(), handler: t.handler })
+    }
+    let handlers: Vec<Handler> = []
+    for h in b.handlers {
+        let catches: Vec<Catch> = []
+        for c in h.catches {
+            catches.push(Catch { ty: c.ty, addr: addr_of(b, c.addr) })
+        }
+        let catch_all = if h.catch_all == NO_LOC { NO_INDEX } else { addr_of(b, h.catch_all) }
+        handlers.push(Handler { catches: move catches, catch_all })
+    }
+    if outs > 0xffff { fail Bad { at: 0, what: "outs too large" } }
+    Code {
+        registers: b.registers, ins: b.ins, outs: outs.to_u16(), insns: move out,
+        tries: move tries, handlers: move handlers, debug: [],
+    }
+}

@@ -1,0 +1,499 @@
+namespace server
+
+priv const DEFAULT_TEXT_LIMIT: i32 = 20
+priv const MAX_TEXT_LIMIT: i32 = 500
+priv const SITES_PER_ID: u64 = 10
+priv const MAX_SHOWN_CHARS: u64 = 120
+priv const ANDROID_ID_ATTRIBUTE: u32 = 0x010100d0
+
+/// An archive in memory: the APK itself, or one inside a split container.
+priv struct TextArchive { data: [u8], entries: [ZipEntry] }
+
+/// A `string` resource with a matching value.
+priv struct StringHit {
+    id: u32, name: str,
+    /// The text that matched, and the qualifiers of its configuration.
+    matched: str, config: str,
+    value: Option<str>, configs: u64,
+}
+
+/// An attribute in a compiled XML file that refers to a string.
+priv struct XmlUse { file: str, tag: str, attribute: str, string: u32, view: Option<u32> }
+
+/// A resource, such as a layout, whose value is an XML file.
+priv struct FileResource { kind: str, name: str, id: u32 }
+
+priv struct ShownUse { used: XmlUse, view: Option<(str, u32)>, containers: Vec<FileResource> }
+
+/// What the resource table says about a text.
+priv struct TextResources { hits: Vec<StringHit>, total: u64, uses: Vec<ShownUse> }
+
+/// The code that loads one resource id.
+priv struct IdSites { id: u32, total: u64, shown: Vec<(str, u32)> }
+
+/// Goes from text seen in an app to the code that shows it: the string resources with the text, the XML
+/// files that use them, and the methods that load those ids or have the text as a constant.
+pub fn find_text(ctx: Ctx, args: Args) -> Answer needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+    let apk = args.required_string(["apk"])?
+    let text = args.required_string(["text"])?
+    if trim_space(text) == "" { fail invalid_argument("text must not be blank.") }
+    let exact = args.bool("exact", false)?
+    let limit = args.int("limit", DEFAULT_TEXT_LIMIT)?
+    if limit < 1 || limit > MAX_TEXT_LIMIT { fail invalid_argument("limit must be between 1 and $MAX_TEXT_LIMIT.") }
+    let matcher = TextMatcher.new(text, exact)
+    let path = resolve(apk)?
+    let _ = ctx.repo.with_apk(apk) { _ => .Ok(()) } catch {
+        f => {
+            // A split without code still has resources to search.
+            if f.code != "NO_DEX" { fail f }
+            let note = "no DEX at the top level (split container?): code and dex-string search skipped"
+            let zip = open_zip(path) catch { ZipBad { what } => fail text_read_failed(apk, what) }
+            let result = try search_resources(apk, zip, matcher, limit.to_u64(), [note])
+            zip.close()
+            let (found, notes) = result?
+            return text_answer(text, exact, limit.to_u64(), found, [], 0, [], notes)
+        }
+    }
+    let zip = open_zip(path) catch { ZipBad { what } => fail text_read_failed(apk, what) }
+    let result = try search_resources(apk, zip, matcher, limit.to_u64(), [])
+    zip.close()
+    let (found, notes) = result?
+    ctx.repo.with_apk(apk) { a => try {
+        let ids = wanted_ids(found)
+        let sites: Vec<IdSites> = if ids.len() > 0 { sites_by_id(a, ids)? } else { [] }
+        let strings = search_string_set(a, matcher)?
+        let shown: Vec<(AnchorSite, str)> = []
+        for s in move strings.sites(a, 0, std.num.min(strings.len(), limit.to_u64())) {
+            let value = a.entries[s.entry.to_u64()].dex.string(s.value.to_u32())
+            shown.push((move s, value))
+        }
+        text_answer(text, exact, limit.to_u64(), found, sites, strings.len(), shown, notes)
+    } }?
+}
+
+priv fn text_read_failed(apk: str, detail: str) -> Failure {
+    failure("RESOURCES_UNREADABLE", "Could not read resources of '$apk': $detail", "Check that the path is an APK or split container.")
+}
+
+// Resources.
+
+priv fn search_resources(apk: str, zip: ZipFile, m: TextMatcher, limit: u64, move notes: Vec<str>) -> (TextResources, Vec<str>)
+needs { std.tasks.Tasks } fails { Failure } {
+    let outer = TextArchive { data: zip.map.view_of(), entries: zip.entries.view_of() }
+    if find_entry(outer, "resources.arsc").is_some() { return (search_table(outer, m, limit, mut notes), notes) }
+    let .Some(inner) = base_apk(outer) else {
+        fail failure(
+            "NO_RESOURCES", "'$apk' has no resources.arsc and no nested APK.",
+            "Pass an APK that contains resources.arsc, or a split container with a base APK.",
+        )
+    }
+    let name = zip.entries[inner].name.clone()
+    let data = read_entry(outer, inner) catch { ZipBad { .. } => fail text_read_failed(apk, "cannot read $name") }
+    let entries = directory(data) catch { ZipBad { what } => fail text_read_failed(apk, what) }
+    notes.push("resources read from $name inside the container; other splits are not searched")
+    let found = search_table(TextArchive { data, entries }, m, limit, mut notes)
+    (found, notes)
+}
+
+priv fn find_entry(z: TextArchive, name: str) -> Option<u64> {
+    for i in 0..z.entries.len() { if z.entries[z.entries.len() - 1 - i].name == name { return .Some(z.entries.len() - 1 - i) } }
+    .None
+}
+
+/// The base APK of a split container: `base.apk`, else the first that is not a configuration split.
+priv fn base_apk(z: TextArchive) -> Option<u64> {
+    let any: Option<u64> = .None
+    let main: Option<u64> = .None
+    for i in 0..z.entries.len() {
+        let name = z.entries[i].name.clone()
+        if name == "base.apk" { return .Some(i) }
+        if !name.ends_with(".apk") { continue }
+        if any.is_none() { any = .Some(i) }
+        if main.is_none() && !name.contains("split_config") { main = .Some(i) }
+    }
+    if main.is_some() { main } else { any }
+}
+
+priv fn read_entry(z: TextArchive, i: u64) -> Vec<u8> fails { ZipBad } {
+    let e = z.entries[i]
+    if !fits(z.data, e.at, 30) { fail ZipBad { what: "invalid local file header" } }
+    let from = e.at + 30 + u16_of(z.data, e.at + 26) + u16_of(z.data, e.at + 28)
+    if !fits(z.data, from, e.packed) { fail ZipBad { what: "entry data is truncated" } }
+    let raw = z.data[from..from + e.packed]
+    if e.method != 0 && e.method != 8 { fail ZipBad { what: "unsupported compression method ${e.method}" } }
+    let out = if e.method == 0 { raw.to_vec() } else { inflate_exact(raw, e.size)? }
+    if std.hash.crc32(out) != e.crc { fail ZipBad { what: "Invalid checksum" } }
+    out
+}
+
+/// Searches the resource table of an archive. Without a readable table there are no hits and a note.
+priv fn search_table(z: TextArchive, m: TextMatcher, limit: u64, mut notes: Vec<str>) -> TextResources needs { std.tasks.Tasks } {
+    let none = TextResources { hits: [], total: 0, uses: [] }
+    let .Some(at) = find_entry(z, "resources.arsc") else {
+        notes.push("string resources unavailable: resources.arsc is unreadable")
+        return none
+    }
+    let bytes = read_entry(z, at) catch {
+        ZipBad { what } => {
+            notes.push("string resources unavailable: Could not decode resources.arsc: $what")
+            return none
+        }
+    }
+    try {
+        let table = ResTable.parse(bytes)?
+        let hits = string_hits(table, m)?
+        let total = hits.len()
+        hits.truncate(limit)
+        let ids: Vec<u32> = []
+        for h in hits { ids.push(h.id) }
+        ids.sort()
+        let uses = show_uses(table, scan_xml_files(z, ids))?
+        TextResources { hits: move hits, total, uses: move uses }
+    } catch {
+        ResBad { what } => {
+            notes.push("string resources unavailable: $what")
+            none
+        }
+    }
+}
+
+priv fn resource_name(t: ResTable, id: u32) -> Option<ResName> { t.name(id) catch { ResBad { .. } => .None } }
+
+/// The entries that hold the wanted strings, in pool order and then table order.
+priv fn uses_by_string(t: ResTable, wanted: [bool]) -> Vec<StringUse> fails { ResBad } {
+    let out = t.string_uses(wanted)?
+    out.sort_by { (x: StringUse, y: StringUse) -> std.Ordering => x.string.cmp(y.string) }
+    out
+}
+
+/// The matching `string` resources, best first: the exact text, then shorter values, then by name.
+priv fn string_hits(t: ResTable, m: TextMatcher) -> Vec<StringHit> fails { ResBad } {
+    let wanted = Vec.filled<bool>(t.strings.count.to_u64(), false)
+    let texts: Map<u32, str> = Map.new()
+    for i in 0..wanted.len() {
+        let text = t.strings.text(t.data, i.to_u32()) catch { ResBad { .. } => .None }
+        if text is .Some(s) {
+            if !m.accepts(s) { continue }
+            wanted[i] = true
+            texts.insert(i.to_u32(), s)
+        }
+    }
+    let out: Vec<StringHit> = []
+    let position: Map<u32, u64> = Map.new()
+    for u in uses_by_string(t, wanted)? {
+        let text = texts.get_view(u.string) ?? ""
+        let config = config_qualifiers(t.config(u.ty))
+        if position.index_of_opt(u.id) is .Some(k) {
+            // The default configuration is the best one to show.
+            let i = position.values_view()[k]
+            if i < out.len() && config == "" && out[i].config != "" {
+                out[i].matched = text.to_owned()
+                out[i].config = ""
+            }
+            continue
+        }
+        let .Some(name) = resource_name(t, u.id) else { continue }
+        if name.kind != "string" { continue }
+        position.insert(u.id, out.len())
+        out.push(StringHit { id: u.id, name: name.name, matched: text.to_owned(), config, value: .None, configs: 0 })
+    }
+    for i in 0..out.len() {
+        for v in t.values(out[i].id) {
+            out[i].configs = out[i].configs + 1
+            if v.value.kind == VALUE_STRING && is_default_config(t.config(v.ty)) {
+                out[i].value = t.strings.text(t.data, v.value.data) catch { ResBad { .. } => .None }
+            }
+        }
+    }
+    out.sort_by { (x: StringHit, y: StringHit) -> std.Ordering =>
+        let (p, q) = ((x.value ?? "") == m.needle, (y.value ?? "") == m.needle)
+        if p != q { return if p { .Less } else { .Greater } }
+        let c = char_count(x.matched).cmp(char_count(y.matched))
+        if c != .Equal { return c }
+        let n = x.name.cmp(y.name)
+        if n != .Equal { n } else { x.id.cmp(y.id) }
+    }
+    out
+}
+
+priv fn char_count(s: str) -> u64 {
+    let n: u64 = 0
+    let b: [u8] = s
+    for c in b { if c < 0x80 || c >= 0xc0 { n = n + 1 } }
+    n
+}
+
+/// Every reference to one of `ids`, which are sorted, in the compiled XML files under `res/`.
+priv fn scan_xml_files(z: TextArchive, ids: [u32]) -> Vec<XmlUse> needs { std.tasks.Tasks } {
+    if ids.len() == 0 { return [] }
+    let files: Vec<u64> = []
+    for i in 0..z.entries.len() {
+        if z.entries[i].name.starts_with("res/") && z.entries[i].name.ends_with(".xml") { files.push(i) }
+    }
+    let found = std.tasks.par_map_dynamic(files, 32) { i => scan_xml_file(z, i, ids) }
+    let out: Vec<XmlUse> = []
+    for list in move found { for u in move list { out.push(move u) } }
+    out
+}
+
+priv fn scan_xml_file(z: TextArchive, i: u64, ids: [u32]) -> Vec<XmlUse> {
+    let out: Vec<XmlUse> = []
+    let bytes = read_entry(z, i) catch { ZipBad { .. } => return out }
+    // Most files refer to none of the ids, and can be told apart without parsing them.
+    if !mentions_id(bytes, ids) { return out }
+    let x = Xml.parse(bytes) catch { ResBad { .. } => return out }
+    for event in x.events {
+        let .StartElement { name, .. } = event else { continue }
+        let attributes = x.attributes(event)
+        let view: Option<u32> = .None
+        for a in attributes {
+            if view.is_none() && a.value.kind == 1 && x.id_of(a.name) == ANDROID_ID_ATTRIBUTE { view = .Some(a.value.data) }
+        }
+        for a in attributes {
+            if a.value.kind != 1 || !is_listed(ids, a.value.data) { continue }
+            let space = x.text(a.ns)
+            let prefix = if space == "http://schemas.android.com/apk/res/android" {
+                "android:"
+            } else if space.ends_with("res-auto") {
+                "app:"
+            } else {
+                ""
+            }
+            out.push(XmlUse {
+                file: z.entries[i].name.clone(), tag: x.text(name), attribute: "$prefix${x.text(a.name)}", string: a.value.data, view,
+            })
+        }
+    }
+    out
+}
+
+priv fn is_listed(ids: [u32], id: u32) -> bool {
+    let lo: u64 = 0
+    let hi = ids.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if ids[mid] < id { lo = mid + 1 } else { hi = mid }
+    }
+    lo < ids.len() && ids[lo] == id
+}
+
+/// Whether the bytes of a reference to one of the ids occur: type 1, then the id.
+pub fn mentions_id(d: [u8], ids: [u32]) -> bool {
+    let at: u64 = 0
+    while at + 5 <= d.len() {
+        at = std.bytes.find_byte(d, at, d.len(), 1)
+        if at + 5 > d.len() { return false }
+        if is_listed(ids, std.bytes.load_u32_le(d, at + 1)) { return true }
+        at = at + 1
+    }
+    false
+}
+
+/// Names the views the uses are on, and the resources their files belong to.
+priv fn show_uses(t: ResTable, move uses: Vec<XmlUse>) -> Vec<ShownUse> fails { ResBad } {
+    let out: Vec<ShownUse> = []
+    if uses.len() == 0 { return out }
+    let files: Set<str> = Set.new()
+    for u in uses { let _ = files.insert(u.file.clone()) }
+    let wanted = Vec.filled<bool>(t.strings.count.to_u64(), false)
+    for i in 0..wanted.len() {
+        let text = t.strings.text(t.data, i.to_u32()) catch { ResBad { .. } => .None }
+        if text is .Some(s) { wanted[i] = s.starts_with("res/") && files.contains(s) }
+    }
+    let owners: Vec<(str, FileResource)> = []
+    for u in uses_by_string(t, wanted)? {
+        let .Some(name) = resource_name(t, u.id) else { continue }
+        let file = t.strings.text(t.data, u.string) catch { ResBad { .. } => .None }
+        owners.push((file ?? "", FileResource { kind: name.kind, name: name.name, id: u.id }))
+    }
+    for u in move uses {
+        let view: Option<(str, u32)> = .None
+        if u.view is .Some(id) { if resource_name(t, id) is .Some(name) { view = .Some((name.name, id)) } }
+        let containers: Vec<FileResource> = []
+        for o in owners { if o.0 == u.file { containers.push(o.1.clone()) } }
+        out.push(ShownUse { used: move u, view, containers: move containers })
+    }
+    out
+}
+
+// Code.
+
+priv fn wanted_ids(r: TextResources) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for h in r.hits { out.push(h.id.to_i64()) }
+    for u in r.uses {
+        if u.view is .Some(v) { out.push(v.1.to_i64()) }
+        for c in u.containers { out.push(c.id.to_i64()) }
+    }
+    out.sort()
+    out.dedup()
+    out
+}
+
+priv fn sites_by_id(a: Apk, ids: [i64]) -> Vec<IdSites> needs { std.tasks.Tasks } fails { Failure } {
+    let found = search_literals(a, ids.to_vec())?
+    let out: Vec<IdSites> = []
+    for id in ids { out.push(IdSites { id: id.to_u32(), total: 0, shown: [] }) }
+    // A class that is defined twice gives the same site twice.
+    let seen: Set<str> = Set.new()
+    for s in found.sites(a, 0, found.len()) {
+        let method = "${s.class_type}->${s.signature}"
+        if !seen.insert("${s.value} ${s.index} $method") { continue }
+        let .Some(i) = position_of(ids, s.value) else { continue }
+        out[i].total = out[i].total + 1
+        if out[i].shown.len() < SITES_PER_ID { out[i].shown.push((method, s.index)) }
+    }
+    out
+}
+
+/// The sites that load an id, or none when nothing does.
+priv fn sites_for(sites: [IdSites], id: u32) -> Option<IdSites> {
+    for s in sites { if s.id == id && s.total > 0 { return .Some(s.clone()) } }
+    .None
+}
+
+// Output.
+
+priv fn shorten(text: str) -> str {
+    let flat = text.replace("\n", "\\n")
+    let at: u64 = 0
+    for _ in 0..MAX_SHOWN_CHARS {
+        if at == flat.len() { return flat }
+        at = at + std.text.decode_char(flat, at).len
+    }
+    if at == flat.len() { flat } else { "${flat[0..at]}..." }
+}
+
+priv fn count_words(n: u64, one: str) -> str { "$n $one${if n == 1 { "" } else { "s" }}" }
+
+priv fn push_sites(mut out: str, prefix: str, label: str, sites: Option<IdSites>) {
+    let .Some(s) = sites else { return }
+    for site in s.shown { out.push("$prefix$label  ${site.0}  [${site.1}]\n") }
+    if s.total > s.shown.len() { out.push("$prefix... ${s.total - s.shown.len()} more\n") }
+}
+
+priv fn sites_json(sites: Option<IdSites>) -> str {
+    let items: Vec<str> = []
+    let total: u64 = 0
+    if sites is .Some(s) {
+        total = s.total
+        for site in s.shown {
+            let o = Obj.new()
+            o.text("method", site.0)
+            o.int("index", site.1.to_i64())
+            items.push(o.done())
+        }
+    }
+    let o = Obj.new()
+    o.int("total", total.to_i64())
+    o.json("sites", array(items))
+    o.done()
+}
+
+priv fn text_answer(
+    text: str, exact: bool, limit: u64, r: TextResources, sites: [IdSites], dex_total: u64, strings: [(AnchorSite, str)], notes: [str],
+) -> Answer {
+    let methods: Set<str> = Set.new()
+    for s in sites { for site in s.shown { let _ = methods.insert(site.0.clone()) } }
+    let out = "${count_words(r.total, "string resource")}, ${count_words(r.uses.len(), "xml use")}, ${count_words(methods.len(), "method")}, ${count_words(dex_total, "dex string")}\n"
+    let items: Vec<str> = []
+    for h in r.hits { items.push(show_hit(h, r.uses, sites, mut out)) }
+    if r.total > r.hits.len() {
+        out.push("\n... ${r.total - r.hits.len()} more string resources (raise --limit, currently $limit)\n")
+    }
+    let dex_items: Vec<str> = []
+    if dex_total > 0 {
+        out.push("\ndex strings\n")
+        for s in strings {
+            let method = "${s.0.class_type}->${s.0.signature}"
+            out.push("  $method  [${s.0.index}]  \"${shorten(s.1)}\"\n")
+            let o = Obj.new()
+            o.text("method", method)
+            o.int("index", s.0.index.to_i64())
+            o.text("string", s.1)
+            dex_items.push(o.done())
+        }
+        if dex_total > limit { out.push("  ... ${dex_total - limit} more\n") }
+    }
+    if r.total == 0 && dex_total == 0 {
+        let hint = if exact { " Try dropping --exact for a case-insensitive substring match." } else { "" }
+        out.push(
+            "\nNo match for \"${shorten(text)}\".$hint The text may come from the server, be built at runtime, live in another split or locale, or differ in whitespace; try a shorter fragment.\n",
+        )
+    }
+    for note in notes { out.push("note: $note\n") }
+    let summary = Obj.new()
+    summary.int("string_resources", r.total.to_i64())
+    summary.int("xml_uses", r.uses.len().to_i64())
+    summary.int("methods", methods.len().to_i64())
+    summary.int("dex_strings", dex_total.to_i64())
+    let o = Obj.new()
+    o.text("text", text)
+    o.bool("exact", exact)
+    o.json("summary", summary.done())
+    o.json("string_resources", array(items))
+    o.int("more_string_resources", (r.total - r.hits.len()).to_i64())
+    o.json("dex_strings", array(dex_items))
+    o.int("more_dex_strings", if dex_total > limit { (dex_total - limit).to_i64() } else { 0 })
+    o.texts("notes", notes)
+    answer(o.done(), out.trim_end())
+}
+
+/// Adds the text of one string resource and returns its JSON.
+priv fn show_hit(h: StringHit, uses: [ShownUse], sites: [IdSites], mut out: str) -> str {
+    let shown = h.value ?? h.matched
+    out.push("\n@string/${h.name}  ${hex_id(h.id)}  \"${shorten(shown)}\"  ${count_words(h.configs, "config")}\n")
+    if h.config != "" && (h.value.is_none() || shown != h.matched) { out.push("  matched in ${h.config}: \"${shorten(h.matched)}\"\n") }
+    let loads = sites_for(sites, h.id)
+    push_sites(mut out, "  ", "loads @string/${h.name}", loads)
+    let items: Vec<str> = []
+    let files: Set<str> = Set.new()
+    for u in uses {
+        if u.used.string != h.id { continue }
+        let kind = if u.containers.len() > 0 { u.containers[0].kind.clone() } else { "xml" }
+        let view = if u.view is .Some(v) { " @id/${v.0} ${hex_id(v.1)}" } else { "" }
+        out.push("  $kind ${u.used.file}  ${u.used.tag}$view  (${u.used.attribute})\n")
+        let o = Obj.new()
+        o.text("file", u.used.file)
+        o.text("tag", u.used.tag)
+        o.text("attribute", u.used.attribute)
+        if u.view is .Some(v) {
+            let loaded = sites_for(sites, v.1)
+            push_sites(mut out, "    ", "loads @id/${v.0}", loaded)
+            let w = Obj.new()
+            w.text("name", "@id/${v.0}")
+            w.text("id", hex_id(v.1))
+            w.json("code", sites_json(loaded))
+            o.json("view_id", w.done())
+        } else {
+            o.null("view_id")
+        }
+        // A file is only traced to its code at its first use.
+        let first = files.insert(u.used.file.clone())
+        let containers: Vec<str> = []
+        for c in u.containers {
+            let loaded = sites_for(sites, c.id)
+            if first {
+                let label = if c.kind == "layout" || c.kind == "menu" { "inflates ${c.kind}/${c.name}" } else { "loads @${c.kind}/${c.name}" }
+                push_sites(mut out, "    ", label, loaded)
+            }
+            let w = Obj.new()
+            w.text("resource", "@${c.kind}/${c.name}")
+            w.text("id", hex_id(c.id))
+            w.json("code", sites_json(loaded))
+            containers.push(w.done())
+        }
+        o.json("containers", array(containers))
+        items.push(o.done())
+    }
+    let o = Obj.new()
+    o.text("resource", "@string/${h.name}")
+    o.text("id", hex_id(h.id))
+    o.opt_text("value", h.value.clone())
+    o.text("matched_value", h.matched)
+    o.text("matched_config", h.config)
+    o.int("configs", h.configs.to_i64())
+    o.json("code", sites_json(loads))
+    o.json("xml_uses", array(items))
+    o.done()
+}

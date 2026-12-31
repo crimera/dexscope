@@ -1,0 +1,94 @@
+namespace server
+
+/// `ctor_fields`: which constructor parameters end up in which fields. For every `iput` into a
+/// field of the class, the object must trace back to the receiver and the value to a parameter.
+pub fn ctor_fields(ctx: Ctx, args: Args) -> Answer needs { std.sys.Fs } fails { Failure } {
+    let apk = args.required_string(["apk"])?
+    let class = class_descriptor_argument(args)?
+    if !class.starts_with("L") || !class.ends_with(";") {
+        fail failure("INVALID_ARGUMENT", "class must be a class descriptor.", "Use Lpackage/Class; syntax.")
+    }
+    ctx.repo.with_apk(apk) { a => try ctor_answer(a, class) }?
+}
+
+priv struct Ctor { signature: str, slot: MethodSlot, body: Body }
+
+priv fn ctor_answer(a: Apk, class: str) -> Answer fails { Failure } {
+    let c = trace_class(a, class)?
+    let v = a.dex(c)
+    let ctors: Vec<Ctor> = []
+    for slot in method_slots(a, c)? {
+        if slot.code == 0 || v.string(v.method(slot.method).name) != "<init>" { continue }
+        ctors.push(Ctor { signature: v.signature(slot.method), slot, body: Body.read(v, slot.code)? })
+    }
+    if ctors.len() == 0 {
+        fail failure(
+            "CONSTRUCTORS_NOT_FOUND", "No concrete constructors were found in '$class'.", "Choose a class with constructor bytecode.",
+        )
+    }
+    ctors.sort_by { (x: Ctor, y: Ctor) -> std.Ordering => cmp_utf16(x.signature, y.signature) }
+    let items: Vec<str> = []
+    let text = ""
+    for i in 0..ctors.len() {
+        let facts = method_facts(v, ctors[i].slot, ctors[i].body.registers)
+        if i > 0 { text.push("\n") }
+        text.push("# constructor $class->${facts.signature}\n")
+        let parameters = ctor_parameters(v, class, facts, ctors[i].body, mut text)?
+        let item = Obj.new()
+        item.text("signature", facts.signature)
+        item.json("parameters", array(parameters))
+        items.push(item.done())
+    }
+    let o = Obj.new()
+    o.text("class", class)
+    o.json("constructors", array(items))
+    answer(o.done(), trim_newline(text))
+}
+
+/// The JSON of each parameter. Their text goes to `text`.
+priv fn ctor_parameters(v: view.Dex, class: str, f: MethodFacts, b: Body, mut text: str) -> Vec<str> fails { Failure } {
+    let fields: Vec<Vec<str>> = []
+    for _ in 0..f.parameters.len() { fields.push([]) }
+    let flow: Option<TraceFlow> = .None
+    for i in 0..b.len() {
+        let op = b.op(i)
+        if !(op_in(op, 0x59, 0x5f) || op == 0xe4 || op == 0xe9) { continue }
+        let .Some(index) = b.ref_into(i, .Field) else { continue }
+        let id = v.field(index)
+        if v.type_text(id.class) != class { continue }
+        check_register(f, b.insns[i].regs[1])?
+        if flow is .None { flow = .Some(prepare_trace(b, v, class, f)?) }
+        let .Some(ready) = flow else { continue }
+        let from_receiver = false
+        for d in reaching(b, ready, v, f, i, b.insns[i].regs[1]).definitions { if (d.parameter ?? 0) == -1 { from_receiver = true } }
+        if !from_receiver { continue }
+        check_register(f, b.insns[i].regs[0])?
+        let field = "${v.string(id.name)}:${v.type_text(id.ty)}"
+        for d in reaching(b, ready, v, f, i, b.insns[i].regs[0]).definitions {
+            let p = d.parameter ?? -1
+            if p >= 0 { if !fields[p.to_u64()].contains(field) { fields[p.to_u64()].push(field.clone()) } }
+        }
+    }
+    let receiver: i64 = if f.is_static { 0 } else { 1 }
+    let alias = receiver
+    let register = f.register_count.to_i64() - f.parameter_registers().to_i64() + receiver
+    let out: Vec<str> = []
+    for i in 0..f.parameters.len() {
+        let width = type_words(f.parameters[i]).to_i64()
+        let name = if width == 1 { "p$alias" } else { "p$alias..p${alias + 1}" }
+        fields[i].sort_by { (x: str, y: str) -> std.Ordering => cmp_utf16(x, y) }
+        let o = Obj.new()
+        o.int("index", i.to_i64())
+        o.text("alias", name)
+        o.int("register", register)
+        o.int("width", width)
+        o.text("descriptor", f.parameters[i])
+        o.texts("fields", fields[i])
+        out.push(o.done())
+        let shown = if fields[i].len() == 0 { "<unmapped>" } else { std.text.join(fields[i], ", ") }
+        text.push("$name:${f.parameters[i]} -> $shown\n")
+        alias = alias + width
+        register = register + width
+    }
+    out
+}

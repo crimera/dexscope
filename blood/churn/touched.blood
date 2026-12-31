@@ -1,0 +1,366 @@
+namespace churn
+
+pub struct Found { pub touched: Touched, pub modified_classes: u64, pub modified_methods: u64, pub callees: u64 }
+
+@derive(Copy)
+priv struct Ins { at: u64, units: u64 }
+
+@derive(Copy, Eq)
+priv struct FieldTriple { name: u32, ty: u32, flags: u32 }
+
+/// Compares an APK with its patched copy, which must share its symbols (`App.sharing`).
+pub fn find_touched(original: App, patched: App) -> Found fails { Failure, dex.Bad } {
+    let classes = Set.new<u32>()
+    let modified = Set.new<MethodKey>()
+    let callees = Set.new<MethodKey>()
+    let modified_classes: u64 = 0
+    let symbols = original.symbols
+
+    for ui in 0..original.units.len() {
+        let unit = original.units[ui]
+        for ci in 0..unit.dex.classes.len() {
+            let bh = Home { unit: ui, class: ci }
+            if !original.is_loaded(bh) { continue }
+            let ty = unit.types[unit.dex.classes[ci].ty.to_u64()]
+            let .Some(ah) = patched.home(ty) else { continue }
+            let bc = original.class(bh)
+            let ac = patched.class(ah)
+
+            let old = Map.new<MethodKey, u64>()
+            for at in 0..method_count(bc) {
+                let m = method_at(bc, at)
+                old.insert(original.units[bh.unit].methods[m.id.to_u64()], at)
+            }
+            let new = Map.new<MethodKey, u64>()
+            for at in 0..method_count(ac) {
+                let m = method_at(ac, at)
+                new.insert(patched.units[ah.unit].methods[m.id.to_u64()], at)
+            }
+
+            let changed = !same_declaration(symbols, original, bh, patched, ah)
+            if old.len() != new.len() { changed = true }
+            for e in new.entries() {
+                if !old.contains(e.0) { changed = true }
+            }
+
+            for e in new.entries() {
+                let id = e.0
+                let new_at = e.1
+                let source = old.lookup(id)
+                let am = method_at(ac, new_at)
+                let same = false
+                if source is .Some(old_at) {
+                    let bm = method_at(bc, old_at)
+                    if bm.code.is_some() != am.code.is_some() {
+                        same = false
+                    } else if bm.code.is_none() {
+                        same = true
+                    } else if bm.code is .Some(lcode) {
+                        if am.code is .Some(rcode) {
+                            same = same_code(original.units[bh.unit], lcode, patched.units[ah.unit], rcode)?
+                        }
+                    }
+                }
+                if source.is_some() && same { continue }
+                changed = true
+                if source is .Some(old_at) {
+                    modified.insert(id)
+                    let bm = method_at(bc, old_at)
+                    add_callees(original, symbols, original.units[bh.unit], bm, mut callees)?
+                }
+                add_callees(original, symbols, patched.units[ah.unit], am, mut callees)?
+            }
+            if changed {
+                classes.insert(ty)
+                modified_classes = modified_classes + 1
+            }
+        }
+    }
+    for c in callees.items_view() {
+        classes.insert(c.class)
+    }
+    let touched_methods = Set.new<MethodKey>()
+    for m in modified.items_view() { touched_methods.insert(m) }
+    for m in callees.items_view() { touched_methods.insert(m) }
+    let callee_count: u64 = 0
+    for m in callees.items_view() {
+        if !modified.contains(m) { callee_count = callee_count + 1 }
+    }
+    Found {
+        touched: Touched { classes, methods: touched_methods },
+        modified_classes,
+        modified_methods: modified.len(),
+        callees: callee_count,
+    }
+}
+
+priv fn same_declaration(s: Symbols, a: App, ha: Home, b: App, hb: Home) -> bool {
+    let ca = a.class(ha)
+    let cb = b.class(hb)
+    if ca.flags != cb.flags { return false }
+    let sa: Option<u32> = if ca.super == dex.NO_INDEX { .None } else { .Some(a.units[ha.unit].types[ca.super.to_u64()]) }
+    let sb: Option<u32> = if cb.super == dex.NO_INDEX { .None } else { .Some(b.units[hb.unit].types[cb.super.to_u64()]) }
+    if sa != sb { return false }
+    if ca.interfaces.len() != cb.interfaces.len() { return false }
+    for i in 0..ca.interfaces.len() {
+        let ta = a.units[ha.unit].types[ca.interfaces[i].to_u64()]
+        let tb = b.units[hb.unit].types[cb.interfaces[i].to_u64()]
+        if ta != tb { return false }
+    }
+    let fa = field_triples(s, a, ha)
+    let fb = field_triples(s, b, hb)
+    if fa.len() != fb.len() { return false }
+    for i in 0..fa.len() {
+        if fa[i] != fb[i] { return false }
+    }
+    true
+}
+
+priv fn field_triples(s: Symbols, a: App, h: Home) -> Vec<FieldTriple> {
+    let out: Vec<FieldTriple> = []
+    let c = a.class(h)
+    let u = a.units[h.unit]
+    for f in c.static_fields {
+        let key = u.fields[f.id.to_u64()]
+        out.push(FieldTriple { name: key.name, ty: key.ty, flags: f.flags })
+    }
+    for f in c.instance_fields {
+        let key = u.fields[f.id.to_u64()]
+        out.push(FieldTriple { name: key.name, ty: key.ty, flags: f.flags })
+    }
+    out.sort_by { (x: FieldTriple, y: FieldTriple) -> std.Ordering =>
+        let c = dex.cmp_mutf8(s.bytes(x.name), s.bytes(y.name))
+        if c != .Equal { return c }
+        let c = dex.cmp_mutf8(s.bytes(x.ty), s.bytes(y.ty))
+        if c != .Equal { return c }
+        x.flags.cmp(y.flags)
+    }
+    let unique: Vec<FieldTriple> = []
+    for x in out {
+        if unique.len() == 0 || unique[unique.len() - 1] != x { unique.push(x) }
+    }
+    unique
+}
+
+priv fn same_code(lu: Unit, left: dex.Code, ru: Unit, right: dex.Code) -> bool fails { dex.Bad } {
+    if left.registers != right.registers { return false }
+    let li = insn_list(left.insns)?
+    let ri = insn_list(right.insns)?
+    if li.len() != ri.len() { return false }
+    let same_layout = true
+    for i in 0..li.len() {
+        if li[i].units != ri[i].units { same_layout = false }
+    }
+    for i in 0..li.len() {
+        if !same_insn(lu, left.insns, li[i].at, ru, right.insns, ri[i].at, same_layout) { return false }
+    }
+    true
+}
+
+priv fn insn_list(insns: [u16]) -> Vec<Ins> fails { dex.Bad } {
+    let out: Vec<Ins> = []
+    let at: u64 = 0
+    while at < insns.len() {
+        let units = dex.insn_units(insns, at)?
+        if insns[at] != 0 { out.push(Ins { at, units }) }
+        at = at + units
+    }
+    out
+}
+
+priv fn canonical(unit: u16) -> u32 {
+    if dex.is_payload(unit) { return unit.to_u32() }
+    let op = (unit & 0xff).to_u8()
+    if op == 0x1b { return 0x1a }
+    if op == 0x29 || op == 0x2a { return 0x28 }
+    op.to_u32()
+}
+
+priv fn regs_of(insns: [u16], at: u64) -> Vec<u32> {
+    let r = dex.registers(insns, at)
+    let out: Vec<u32> = []
+    for i in 0..r.len() { out.push(r.at(i)) }
+    out
+}
+
+priv fn same_insn(lu: Unit, li: [u16], la: u64, ru: Unit, ri: [u16], ra: u64, compare_offsets: bool) -> bool {
+    if canonical(li[la]) != canonical(ri[ra]) { return false }
+    let lr = regs_of(li, la)
+    let rr = regs_of(ri, ra)
+    if lr.len() != rr.len() { return false }
+    for i in 0..lr.len() { if lr[i] != rr[i] { return false } }
+    let ll = dex.literal(li, la)
+    let rl = dex.literal(ri, ra)
+    if ll != rl { return false }
+    if !same_reference(lu, li, la, ru, ri, ra) { return false }
+    if !same_second_reference(lu, li, la, ru, ri, ra) { return false }
+    if dex.is_payload(li[la]) {
+        if li[la] == 0x0300 { return same_array(li, la, ri, ra) }
+        return same_switch(li, la, ri, ra, compare_offsets)
+    }
+    if !compare_offsets { return true }
+    let lo = dex.offset(li, la)
+    let ro = dex.offset(ri, ra)
+    lo == ro
+}
+
+priv fn same_reference(lu: Unit, li: [u16], la: u64, ru: Unit, ri: [u16], ra: u64) -> bool {
+    if dex.is_payload(li[la]) { return true }
+    let lop = (li[la] & 0xff).to_u8()
+    let rop = (ri[ra] & 0xff).to_u8()
+    if lop == dex.THROW_VERIFICATION_ERROR || rop == dex.THROW_VERIFICATION_ERROR {
+        if lop != dex.THROW_VERIFICATION_ERROR || rop != dex.THROW_VERIFICATION_ERROR { return false }
+        let lk = li[la] >> 14
+        let rk = ri[ra] >> 14
+        if lk != rk { return false }
+        let lidx = li[la + 1].to_u64()
+        let ridx = ri[ra + 1].to_u64()
+        if lk == 0 { return lu.types[lidx] == ru.types[ridx] }
+        if lk == 1 { return lu.fields[lidx] == ru.fields[ridx] }
+        return lu.methods[lidx] == ru.methods[ridx]
+    }
+    let lkind = dex.ref_of(lop)
+    let rkind = dex.ref_of(rop)
+    if is_string_ref(lkind) || is_string_ref(rkind) {
+        if !(is_string_ref(lkind) && is_string_ref(rkind)) { return false }
+        let .Some(lidx) = dex.index_of(li, la) else { return false }
+        let .Some(ridx) = dex.index_of(ri, ra) else { return false }
+        return std.bytes.eq(lu.dex.strings[lidx.to_u64()], ru.dex.strings[ridx.to_u64()])
+    }
+    if lkind != rkind { return false }
+    if lkind == .None { return true }
+    let lidx = li[la + 1].to_u64()
+    let ridx = ri[ra + 1].to_u64()
+    match lkind {
+        .Type => lu.types[lidx] == ru.types[ridx],
+        .Field => lu.fields[lidx] == ru.fields[ridx],
+        .Method => lu.methods[lidx] == ru.methods[ridx],
+        .MethodAndProto => lu.methods[lidx] == ru.methods[ridx],
+        .Proto => lu.protos[lidx] == ru.protos[ridx],
+        .CallSite => {
+            let l = lu.dex.call_sites[lidx]
+            let r = ru.dex.call_sites[ridx]
+            std.bytes.eq(l, r)
+        }
+        .Handle => {
+            let lh = lu.dex.handles[lidx]
+            let rh = ru.dex.handles[ridx]
+            if lh.kind != rh.kind { return false }
+            if lh.kind < 4 { lu.fields[lh.member.to_u64()] == ru.fields[rh.member.to_u64()] }
+            else { lu.methods[lh.member.to_u64()] == ru.methods[rh.member.to_u64()] }
+        }
+        _ => true,
+    }
+}
+
+priv fn is_string_ref(kind: dex.Ref) -> bool {
+    kind == .String || kind == .JumboString
+}
+
+priv fn same_second_reference(lu: Unit, li: [u16], la: u64, ru: Unit, ri: [u16], ra: u64) -> bool {
+    if dex.is_payload(li[la]) { return true }
+    let op = (li[la] & 0xff).to_u8()
+    if op == 0xfa || op == 0xfb || op == 0xfc || op == 0xfd {
+        return lu.protos[li[la + 3].to_u64()] == ru.protos[ri[ra + 3].to_u64()]
+    }
+    true
+}
+
+priv fn array_payload_info(insns: [u16], at: u64) -> (u64, u64) {
+    let w = insns[at + 1]
+    if w == 0 { return (1u64, 0u64) }
+    let count = insns[at + 2].to_u64() | (insns[at + 3].to_u64() << 16)
+    (w.to_u64(), count)
+}
+
+priv fn array_value(insns: [u16], start: u64, width: u64, index: u64) -> i64 {
+    if width == 1 {
+        let byte_off = index
+        let unit = start + byte_off / 2
+        let b = if byte_off % 2 == 0 { insns[unit].to_u32() & 0xff } else { insns[unit].to_u32() >> 8 }
+        if b >= 0x80 { return b.to_i64() - 256 }
+        return b.to_i64()
+    }
+    if width == 2 {
+        let u = insns[start + index].to_u32()
+        if u >= 0x8000 { return u.to_i64() - 0x10000 }
+        return u.to_i64()
+    }
+    if width == 4 {
+        let at = start + index * 2
+        let raw = insns[at].to_u32() | (insns[at + 1].to_u32() << 16)
+        return raw.to_i32().to_i64()
+    }
+    let at = start + index * 4
+    let raw = insns[at].to_u64() | (insns[at + 1].to_u64() << 16) | (insns[at + 2].to_u64() << 32) | (insns[at + 3].to_u64() << 48)
+    raw.to_i64()
+}
+
+priv fn same_array(li: [u16], la: u64, ri: [u16], ra: u64) -> bool {
+    let (lw, lc) = array_payload_info(li, la)
+    let (rw, rc) = array_payload_info(ri, ra)
+    if lc == 0 || rc == 0 { return lc == 0 && rc == 0 }
+    if lc != rc { return false }
+    if (lw == 8) != (rw == 8) { return false }
+    for i in 0..lc {
+        if array_value(li, la + 4, lw, i) != array_value(ri, ra + 4, rw, i) { return false }
+    }
+    true
+}
+
+priv fn touched_i32_at(insns: [u16], at: u64) -> i32 {
+    (insns[at].to_u32() | (insns[at + 1].to_u32() << 16)).to_i32()
+}
+
+@overflow(wrap)
+priv fn wrap_add32(a: i32, b: i32) -> i32 { a + b }
+
+priv fn same_switch(li: [u16], la: u64, ri: [u16], ra: u64, compare_offsets: bool) -> bool {
+    let count = li[la + 1].to_u64()
+    if count != ri[ra + 1].to_u64() { return false }
+    if li[la] == 0x0100 {
+        let lfirst = touched_i32_at(li, la + 2)
+        let rfirst = touched_i32_at(ri, ra + 2)
+        for i in 0..count {
+            let lkey = wrap_add32(lfirst, i.to_u32().to_i32())
+            let rkey = wrap_add32(rfirst, i.to_u32().to_i32())
+            if lkey != rkey { return false }
+            if compare_offsets {
+                if touched_i32_at(li, la + 4 + i * 2) != touched_i32_at(ri, ra + 4 + i * 2) { return false }
+            }
+        }
+        return true
+    }
+    let targets = la + 2 + count * 2
+    let rtargets = ra + 2 + count * 2
+    for i in 0..count {
+        if touched_i32_at(li, la + 2 + i * 2) != touched_i32_at(ri, ra + 2 + i * 2) { return false }
+        if compare_offsets {
+            if touched_i32_at(li, targets + i * 2) != touched_i32_at(ri, rtargets + i * 2) { return false }
+        }
+    }
+    true
+}
+
+priv fn add_callees(original: App, _s: Symbols, u: Unit, m: dex.Method, mut callees: Set<MethodKey>) -> () fails { dex.Bad } {
+    if m.code is .Some(code) {
+        let at: u64 = 0
+        while at < code.insns.len() {
+            let units = dex.insn_units(code.insns, at)?
+            if !dex.is_payload(code.insns[at]) {
+                let op = (code.insns[at] & 0xff).to_u8()
+                let is_method = (op >= 0x6e && op <= 0x72) || (op >= 0x74 && op <= 0x78) || op == 0xfa || op == 0xfb
+                    || (op == dex.THROW_VERIFICATION_ERROR && (code.insns[at] >> 14) == 2)
+                if is_method {
+                    let key = u.methods[code.insns[at + 1].to_u64()]
+                    if original.home(key.class).is_some() {
+                        if original.resolve_method(key) is .Found(found) {
+                            callees.insert(original.method_key(found))
+                        }
+                    }
+                }
+            }
+            at = at + units
+        }
+    }
+}

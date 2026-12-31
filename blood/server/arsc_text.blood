@@ -1,0 +1,374 @@
+namespace server
+
+// Strings with a style span.
+
+@derive(Copy)
+priv struct StyleSpan { name: u32, first: u32, last: u32 }
+
+priv fn styled_text(t: ResTable, i: u32) -> Option<str> fails { ResBad } {
+    let .Some(text) = t.strings.text(t.data, i)? else { return .None }
+    if i >= t.strings.style_count { return .Some(text) }
+    let spans = style_spans(t, i)?
+    if spans.len() == 0 { return .Some(text) }
+    if spans.len() > 1 { fail layout_error() }
+    .Some(render_span(t, text, spans[0])?)
+}
+
+priv fn style_u32(d: [u8], at: u64) -> u32 fails { ResBad } {
+    if at > d.len() || d.len() - at < 4 { fail layout_error() }
+    std.bytes.load_u32_le(d, at)
+}
+
+priv fn style_spans(t: ResTable, i: u32) -> Vec<StyleSpan> fails { ResBad } {
+    let at = t.strings.end + style_u32(t.data, t.strings.style_offsets + i.to_u64() * 4)?.to_u64()
+    let out: Vec<StyleSpan> = []
+    while true {
+        let name = style_u32(t.data, at)?
+        if name == NO_STRING { break }
+        out.push(StyleSpan { name, first: style_u32(t.data, at + 4)?, last: style_u32(t.data, at + 8)? })
+        at = at + 12
+    }
+    out
+}
+
+priv fn render_span(t: ResTable, text: str, span: StyleSpan) -> str fails { ResBad } {
+    if span.first > 0x7fffffff || span.last > 0x7fffffff { fail layout_error() }
+    let units = text_units(text)
+    let first = span.first.to_u64()
+    let last = span.last.to_u64()
+    if first > units.len() || last > units.len() { return text.clone() }
+    let .Some(tag) = t.strings.text(t.data, span.name)? else { fail layout_error() }
+    let name = tag[0..tag.find(";") catch { NotFound {} => tag.find(" ") catch { NotFound {} => tag.len() } }].clone()
+    if name == "" || name.contains(":") { fail layout_error() }
+    let open = "<$name"
+    if split_attribute(tag) is .Some(encoded) { for a in span_attributes(encoded) { open.push(" ${a.name}=\"${a.value}\"") } }
+    let all = units.view_of()
+    let head = utf16_text(all[0..first])
+    if first >= last { return "$head$open />${utf16_text(all[first..])}" }
+    let end = std.num.min(last + 1, units.len())
+    "$head$open>${utf16_text(all[first..end])}</$name>${utf16_text(all[end..])}"
+}
+
+/// The UTF-16 code units of `text`.
+pub fn text_units(text: str) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity<u16>(text.len())
+    for c in text.chars() {
+        let v: u32 = c
+        if v < 0x10000 { out.push(v.to_u16()) } else {
+            out.push((0xd800 + ((v - 0x10000) >> 10)).to_u16())
+            out.push((0xdc00 + ((v - 0x10000) & 0x3ff)).to_u16())
+        }
+    }
+    out
+}
+
+/// The attributes part of a style tag such as `font;color=red`.
+priv fn split_attribute(tag: str) -> Option<str> {
+    let raw = if tag.starts_with(" ") { trim_space(tag) } else { tag.clone() }
+    let semicolon = raw.find(";") catch { NotFound {} => raw.len() }
+    let space = raw.find(" ") catch { NotFound {} => raw.len() }
+    let at = std.num.min(semicolon, space)
+    if at + 1 >= raw.len() { .None } else { .Some(raw[at + 1..].clone()) }
+}
+
+priv struct SpanAttribute { name: str, value: str }
+
+/// Reads `name=value;name=value`. A part that does not start a new pair continues the previous value.
+priv fn span_attributes(encoded: str) -> Vec<SpanAttribute> {
+    let out: Vec<SpanAttribute> = []
+    let b: [u8] = encoded
+    let at: u64 = 0
+    while true {
+        let name: Option<str> = .None
+        let equals = std.bytes.find_byte(b, at, b.len(), '=')
+        if equals + 1 < b.len() {
+            if is_span_name(b[at..equals]) && (out.len() == 0 || std.bytes.cmp(b[at..equals], out[out.len() - 1].name) != .Less) {
+                name = .Some(encoded[at..equals].clone())
+                at = equals + 1
+            }
+        }
+        let value: Option<str> = .None
+        if at < b.len() {
+            let end = std.bytes.find_byte(b, at, b.len(), ';')
+            // A semicolon that ends the text belongs to the value.
+            if end + 1 >= b.len() { end = b.len() }
+            value = .Some(encoded[at..end].clone())
+            at = std.num.min(end + 1, b.len())
+        }
+        if name.is_none() && value.is_none() { return out }
+        if name is .Some(n) { if value is .Some(v) {
+            out.push(SpanAttribute { name: n.clone(), value: v.clone() })
+            continue
+        } }
+        if out.len() == 0 { return [SpanAttribute { name: "raw_style_tag_attribute", value: encoded.clone() }] }
+        let last = out.len() - 1
+        out[last].value.push(";")
+        if value is .Some(v) { out[last].value.push(v) }
+        if name is .Some(n) { out[last].value.push("$n=") }
+    }
+    out
+}
+
+priv fn is_span_name(b: [u8]) -> bool {
+    if b.len() == 0 || !std.text.is_ascii_alpha(b[0]) { return false }
+    for c in b { if !std.text.is_ascii_alnum(c) && c != '_' { return false } }
+    true
+}
+
+// ---------------------------------------------------------------------------------------------
+// Configurations. Offsets below are into the configuration without its size field.
+
+priv fn config_body(config: [u8]) -> [u8] { if config.len() > 4 { config[4..] } else { config[0..0] } }
+priv fn config_byte(config: [u8], at: u64) -> u32 { if at + 4 < config.len() { config[at + 4].to_u32() } else { 0 } }
+priv fn config_word(config: [u8], at: u64) -> u32 { config_byte(config, at) | (config_byte(config, at + 1) << 8) }
+
+priv fn trim_zeros(b: [u8]) -> [u8] {
+    let end = b.len()
+    while end > 0 && b[end - 1] == 0 { end = end - 1 }
+    b[0..end]
+}
+
+pub fn is_default_config(config: [u8]) -> bool { trim_zeros(config_body(config)).len() == 0 }
+
+pub fn same_config(a: [u8], b: [u8]) -> bool { std.bytes.eq(trim_zeros(config_body(a)), trim_zeros(config_body(b))) }
+
+/// Whether `config` matches everything `other` asks for.
+pub fn more_specific(config: [u8], other: [u8]) -> bool {
+    let have = trim_zeros(config_body(config))
+    let want = trim_zeros(config_body(other))
+    if want.len() > have.len() { return false }
+    for i in 0..want.len() { if want[i] != 0 && want[i] != have[i] { return false } }
+    true
+}
+
+pub fn has_region(config: [u8]) -> bool {
+    config_byte(config, 6) >= 128 || (config_byte(config, 6) != 0 && config_byte(config, 7) != 0)
+}
+
+/// `config` without its region, script, and variant.
+pub fn without_region(config: [u8]) -> Vec<u8> {
+    let out = config.to_vec()
+    for at in 0..out.len() { if (at >= 10 && at < 12) || (at >= 36 && at < 48) { out[at] = 0 } }
+    out
+}
+
+/// Two packed letters, or three packed into 15 bits when the high bit is set.
+priv fn locale_part(first: u32, second: u32, base: u32) -> str {
+    let out = ""
+    if first >= 128 {
+        out.push_scalar((second & 31) + base)
+        out.push_scalar((second >> 5) + ((first & 3) << 3) + base)
+        out.push_scalar(((first & 124) >> 2) + base)
+    } else if first != 0 && second != 0 {
+        out.push_scalar(first)
+        out.push_scalar(second)
+    }
+    out
+}
+
+/// The characters of a script or variant, padded with `#`.
+priv fn locale_tag(config: [u8], from: u64, to: u64, width: u64) -> str {
+    let out = ""
+    if config.len() < to + 4 { return out }
+    let raw = trim_zeros(config[from + 4..to + 4])
+    if raw.len() == 0 { return out }
+    for c in raw { out.push_scalar(c.to_u32()) }
+    for _ in raw.len()..std.num.max(width, raw.len()) { out.push("#") }
+    out
+}
+
+/// One of `names`, a space-separated list, by number from one; `-` marks a gap.
+priv fn push_named(mut out: str, value: u32, names: str) {
+    if value == 0 { return }
+    let i: u32 = 0
+    for name in std.text.split_views(names, " ") {
+        i = i + 1
+        if i == value && name != "-" { out.push("-$name") }
+    }
+}
+
+priv fn density_name(density: u32) -> str {
+    match density {
+        120 => "ldpi"
+        160 => "mdpi"
+        213 => "tvdpi"
+        240 => "hdpi"
+        320 => "xhdpi"
+        480 => "xxhdpi"
+        640 => "xxxhdpi"
+        65534 => "anydpi"
+        65535 => "nodpi"
+        _ => "${density}dpi"
+    }
+}
+
+priv fn push_number(mut out: str, prefix: str, value: u32, suffix: str) { if value != 0 { out.push("-$prefix$value$suffix") } }
+
+/// The configuration in parentheses, such as `(night-v26)`, or `()` for the default one.
+pub fn config_label(config: [u8]) -> str fails { ResBad } {
+    // Bytes past the known fields have no name.
+    if trim_zeros(config_body(config)).len() > 48 { fail layout_error() }
+    let out = ""
+    push_number(mut out, "mcc", config_word(config, 0), "")
+    push_number(mut out, "mnc", config_word(config, 2), "")
+    let language = locale_part(config_byte(config, 4), config_byte(config, 5), 0x61)
+    let area = locale_part(config_byte(config, 6), config_byte(config, 7), 0x30)
+    if language != "" || area != "" {
+        let script = locale_tag(config, 32, 36, 3)
+        let variant = locale_tag(config, 36, 44, 5)
+        let long_region = config_byte(config, 6) >= 128
+        let tagged = script != "" || variant != "" || long_region
+        let separator = if tagged { "+" } else { "-" }
+        if tagged { out.push("-b") }
+        if language != "" { out.push("$separator$language") }
+        if area != "" { out.push("$separator${if long_region { "" } else { "r" }}$area") }
+        if script != "" { out.push("$separator$script") }
+        if variant != "" { out.push("$separator${std.text.upper(variant)}") }
+    }
+    let layout = config_byte(config, 24)
+    let mode = config_byte(config, 25)
+    let round = config_byte(config, 44)
+    let color = config_byte(config, 45)
+    let keys = config_byte(config, 14)
+    push_named(mut out, config_byte(config, 15) & 3, "neuter feminine masculine")
+    push_named(mut out, layout >> 6, "ldltr ldrtl")
+    push_number(mut out, "sw", config_word(config, 26), "dp")
+    push_number(mut out, "w", config_word(config, 28), "dp")
+    push_number(mut out, "h", config_word(config, 30), "dp")
+    push_named(mut out, layout & 15, "small normal large xlarge")
+    push_named(mut out, (layout >> 4) & 3, "notlong long")
+    push_named(mut out, round & 3, "notround round")
+    push_named(mut out, color & 3, "nowidecg widecg")
+    push_named(mut out, (color >> 2) & 3, "lowdr highdr")
+    push_named(mut out, config_byte(config, 8) & 15, "port land square")
+    push_named(mut out, mode & 15, "normal desk car television appliance watch vrheadset - - - godzillaui smallui mediumui largeui hugeui")
+    push_named(mut out, (mode >> 4) & 3, "notnight night")
+    if config_word(config, 10) != 0 { out.push("-${density_name(config_word(config, 10))}") }
+    push_named(mut out, config_byte(config, 9) & 15, "notouch stylus finger")
+    push_named(mut out, keys & 3, "keysexposed keyshidden keyssoft")
+    push_named(mut out, config_byte(config, 12) & 15, "nokeys qwerty 12key")
+    push_named(mut out, (keys >> 2) & 3, "navexposed navhidden")
+    push_named(mut out, config_byte(config, 13) & 15, "nonav dpad trackball wheel")
+    push_size(mut out, config)
+    push_number(mut out, "v", config_word(config, 20), "")
+    let from: u64 = 0
+    while from < out.len() && out.byte(from) == '-' { from = from + 1 }
+    "(${out[from..]})"
+}
+
+priv fn push_size(mut out: str, config: [u8]) {
+    let width = config_word(config, 16)
+    let height = config_word(config, 18)
+    if width != 0 || height != 0 { out.push("-${width}x$height") }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Values.
+
+pub fn is_color_kind(kind: u8) -> bool { kind >= 0x1c && kind <= 0x1f }
+
+/// Whether the value is a resource reference, plain or dynamic.
+pub fn is_reference_kind(kind: u8) -> bool { kind == 1 || kind == 7 }
+
+/// Whether the type byte is one Android defines.
+pub fn is_known_kind(kind: u8) -> bool { kind <= 8 || (kind >= 0x10 && kind <= 0x12) || is_color_kind(kind) }
+
+/// A number, boolean, dimension, or fraction as text. Other types have none.
+pub fn scalar_text(value: ResValue) -> Option<str> {
+    match value.kind {
+        0x12 => .Some(if value.data == 0 { "false" } else { "true" })
+        0x10 => .Some("${value.data.to_i32()}")
+        0x11 => .Some(hex_id(value.data))
+        4 => .Some(float_to_string(std.f32.from_bits(value.data)))
+        5 => .Some(complex_text(value.data, false))
+        6 => .Some(complex_text(value.data, true))
+        _ => .None
+    }
+}
+
+priv fn complex_text(data: u32, fraction: bool) -> str {
+    let radix = (data >> 4) & 3
+    let scales: [f32; 4] = [0.00390625, 3.0517578e-5, 1.1920929e-7, 4.656613e-10]
+    let value = (data & 0xffffff00).to_i32().to_f32() * scales[radix.to_u64()]
+    let negative = value < 0.0
+    if negative { value = -value }
+    let scale: f32 = [1.0f32, 100.0, 10000.0, 1000000.0][radix.to_u64()]
+    let scaled = value * scale
+    let whole = scaled.to_i32()
+    if scaled - whole.to_f32() >= 0.5 { whole = whole + 1 }
+    value = whole.to_f32() / scale
+    if negative { value = -value }
+    if fraction { value = value * 100.0 }
+    let unit = match data & 15 {
+        0 => if fraction { "%" } else { "px" }
+        1 => if fraction { "%p" } else { "dp" }
+        2 => if fraction { "null" } else { "sp" }
+        3 => if fraction { "null" } else { "pt" }
+        4 => if fraction { "null" } else { "in" }
+        5 => if fraction { "null" } else { "mm" }
+        _ => "null"
+    }
+    "${float_to_string(value)}$unit"
+}
+
+/// The text of a script, variant, or numbering system in `config`, up to the first zero byte.
+priv fn config_text(config: [u8], from: u64, to: u64) -> str {
+    let out = ""
+    for at in from..to {
+        if at >= config.len() || config[at] == 0 { break }
+        out.push_scalar(config[at].to_u32())
+    }
+    out
+}
+
+/// The language and region as resource directories spell them, or as a `b+` tag when a script, a
+/// variant, or a numbering system needs one. `config` includes its size field.
+priv fn locale_qualifier(config: [u8]) -> str {
+    let language = locale_part(config_byte(config, 4), config_byte(config, 5), 0x61)
+    let area = locale_part(config_byte(config, 6), config_byte(config, 7), 0x30)
+    if language == "" && area == "" { return "" }
+    // A script that Android derived from the language is not a qualifier.
+    let script = if config_byte(config, 48) == 0 { config_text(config, 36, 40) } else { "" }
+    let variant = config_text(config, 40, 48)
+    let numbering = config_text(config, 53, 61)
+    if script == "" && variant == "" && numbering == "" { return if area == "" { language } else { "$language-r$area" } }
+    let out = "b+$language"
+    for part in [script, area, variant] { if part != "" { out.push("+$part") } }
+    if numbering != "" { out.push("+u+nu+$numbering") }
+    out
+}
+
+/// The qualifiers of a configuration as resource directories spell them, such as `sw600dp-v13`.
+pub fn config_qualifiers(config: [u8]) -> str {
+    let out = ""
+    let layout = config_byte(config, 24)
+    let mode = config_byte(config, 25)
+    let keys = config_byte(config, 14)
+    let color = config_byte(config, 45)
+    push_number(mut out, "mcc", config_word(config, 0), "")
+    if config_word(config, 2) == 0xffff { out.push("-mnc00") } else { push_number(mut out, "mnc", config_word(config, 2), "") }
+    let locale = locale_qualifier(config)
+    if locale != "" { out.push("-$locale") }
+    push_named(mut out, config_byte(config, 15), "neuter feminine masculine")
+    push_named(mut out, layout >> 6, "ldltr ldrtl")
+    push_number(mut out, "sw", config_word(config, 26), "dp")
+    push_number(mut out, "w", config_word(config, 28), "dp")
+    push_number(mut out, "h", config_word(config, 30), "dp")
+    push_named(mut out, layout & 15, "small normal large xlarge")
+    push_named(mut out, (layout >> 4) & 3, "notlong long")
+    push_named(mut out, config_byte(config, 44) & 3, "notround round")
+    push_named(mut out, color & 3, "nowidecg widecg")
+    push_named(mut out, (color >> 2) & 3, "lowdr highdr")
+    push_named(mut out, config_byte(config, 8), "port land square")
+    push_named(mut out, mode & 15, "- desk car television appliance watch vrheadset")
+    push_named(mut out, (mode >> 4) & 3, "notnight night")
+    if config_word(config, 10) != 0 { out.push("-${density_name(config_word(config, 10))}") }
+    push_named(mut out, config_byte(config, 9), "notouch stylus finger")
+    push_named(mut out, keys & 3, "keysexposed keyshidden keyssoft")
+    push_named(mut out, config_byte(config, 12), "nokeys qwerty 12key")
+    push_named(mut out, (keys >> 2) & 3, "navexposed navhidden")
+    push_named(mut out, config_byte(config, 13), "nonav dpad trackball wheel")
+    push_size(mut out, config)
+    push_number(mut out, "v", config_word(config, 20), "")
+    if out == "" { out } else { out[1..].clone() }
+}

@@ -1,0 +1,22 @@
+namespace server
+
+test "only names that start with a dot are relative to the package" {
+    assert full_class_name("com.example", ".Main") == "com.example.Main"
+    assert full_class_name("com.example", "com.other.Main") == "com.other.Main"
+    assert full_class_name("com.example", "Main") == "Main"
+}
+
+test "target names" {
+    assert manifest_target(.Some("Activities"))? == .Activities
+    assert manifest_target(.None)? == .All
+    let bogus = try manifest_target(.Some("bogus"))
+    assert bogus.is_err()
+}
+
+test "matching ignores case" {
+    assert contains_ignore_case("android.intent.action.VIEW", "view")
+    assert !contains_ignore_case("https", "http ")
+    assert folds_equal("HTTPS", "https")
+    assert !folds_equal("http", "https")
+    assert full_lower("\u{3a3}\u{39f}\u{3a3} A") == "\u{3c3}\u{3bf}\u{3c2} a"
+}

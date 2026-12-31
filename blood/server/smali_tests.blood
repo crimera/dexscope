@@ -1,0 +1,38 @@
+namespace server
+
+priv fn call_site_number(value: f64) -> str {
+    let out = std.bytes.Bytes.new()
+    smali_number(mut out, double_value_text(value), value)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+test "call site numbers" {
+    assert call_site_number(1.0) == "1.0" && call_site_number(-2.5) == "-2.5" && call_site_number(0.0) == "0.0"
+    assert call_site_number(0.0005) == "0.0005" && call_site_number(0.0001) == "0.0001" && call_site_number(0.00001) == "1e-5"
+    assert call_site_number(12345678.0) == "12345678.0" && call_site_number(1e15) == "1000000000000000.0" && call_site_number(1e16) == "1e16"
+    assert call_site_number(12345678.5) == "12345678.5" && call_site_number(-1.25e-7) == "-1.25e-7"
+    assert call_site_number(std.f64.NEG_INFINITY) == "-Infinity"
+}
+
+priv fn typed(name: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    push_smali_type(mut out, name) catch { dex.Bad { .. } => return "refused" }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+test "types are quoted part by part and checked" {
+    assert typed(b"Lcom/a/B;") == "Lcom/a/B;" && typed(b"[[I") == "[[I"
+    assert typed(b"[Lcom/a b/C;") == "[Lcom/`a b`/C;"
+    for bad in ["", "[", "II", "L;", "Lcom", "Lcom//B;", "La;b;", "X"] { assert typed(bad) == "refused" }
+}
+
+test "margins go before the first character of a line" {
+    let w = SmaliOut { done: std.bytes.Bytes.new(), pending: std.bytes.Bytes.new(), margin: 0, fresh: true }
+    w.put("a = {\n")
+    w.indent()
+    w.put("\nb,\nc")
+    w.outdent()
+    w.put("\n}\n")
+    w.flush()
+    assert std.text.from_utf8_lossy(w.done.view_of()) == "a = {\n\n    b,\n    c\n}\n"
+}

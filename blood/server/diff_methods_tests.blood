@@ -1,0 +1,49 @@
+namespace server
+
+priv fn script(source: [str], target: [str]) -> str {
+    let out = ""
+    for e in shortest_edits(source, target) {
+        out.push(match e.kind { .Equal => "=${e.source}${e.target} ", .Delete => "-${e.source} ", .Insert => "+${e.target} " })
+    }
+    out
+}
+
+test "the edit script is the shortest" {
+    assert script(["a", "b", "c"], ["a", "c"]) == "=00 -1 =21 "
+    assert script([], ["x"]) == "+0 "
+    assert script(["x"], []) == "-0 "
+    assert script([], []) == ""
+}
+
+test "full method descriptors" {
+    assert full_method_descriptor("com.a.B.run()V", .None)? == "Lcom/a/B;->run()V"
+    assert full_method_descriptor("->run()V", .Some("La/B;"))? == "La/B;->run()V"
+    assert parse_full_descriptor("Lcom/a/B;->run(I)V").is_some()
+    for bad in ["Lcom/a/B;->run", "Lcom/a/B;->run()", "com/a/B;->run()V"] { assert parse_full_descriptor(bad).is_none() }
+}
+
+test "a tie in the fourth place rounds up" {
+    assert std.text.fmt_f64_fixed(0.03125, 4) == "0.0313"
+    assert std.text.fmt_f64_fixed(0.84375, 4) == "0.8438"
+}
+
+priv fn bare_side(parameters: Vec<str>, registers: u32) -> DiffSide {
+    DiffSide {
+        apk: "a.apk", method: "La;->m()V", registers, units: 0, parameters: parameters.clone(), is_static: false, returns: "V",
+        tokens: [], facts: [],
+    }
+}
+
+test "parameters that Compose adds" {
+    let source = bare_side(["I"], 4)
+    let target = bare_side(["I", COMPOSER_TYPE.clone(), "I", "I"], 5)
+    let additions: Vec<ParameterChange> = []
+    for i in 1..4u64 {
+        additions.push(ParameterChange { index: i, descriptor: target.parameters[i].clone(), synthetic: synthetic_kind(target, i) })
+    }
+    let notes = DiffNotes { seen: Set.new<str>(), items: [] }
+    note_signature(mut notes, source, target, additions, [])
+    assert notes.items.len() == 4
+    assert notes.items[0].contains("COMPOSE_COMPOSER_ADDED") && notes.items[1].contains("Parameter p3 (type 'I')")
+    assert notes.items[3].contains("Method allocated 1 additional register\"")
+}

@@ -1,0 +1,116 @@
+namespace server
+
+const DEFAULT_GREP_LIMIT: i32 = 100
+const MAX_GREP_LIMIT: i32 = 10000
+
+priv struct GrepRequest {
+    /// The start of a descriptor, without its `L`.
+    prefix: str,
+    class_filter: Option<str>,
+    method_name: Option<str>,
+    pattern: CompatRegex,
+    limit: u64,
+}
+
+/// `grep_insns`: searches the instruction text of all methods under a package.
+pub fn grep_insns(ctx: Ctx, args: Args) -> Answer needs { std.sys.Fs } fails { Failure } {
+    let apk = args.required_string(["apk"])?
+    let raw_prefix = args.required_string(["package_prefix", "package"])?
+    let class_filter = args.optional_string(["class_filter"])?
+    let method_name = args.optional_string(["method_name"])?
+    let pattern = args.required_string(["pattern"])?
+    let limit = args.int("limit", DEFAULT_GREP_LIMIT)?
+    let allow_broad = args.bool("allow_broad", false)?
+
+    let prefix = grep_prefix(raw_prefix)
+    if prefix == "" { fail bad_grep("--package must provide a non-empty class or package prefix.") }
+    if !allow_broad && is_broad_prefix(prefix) {
+        fail failure(
+            "BROAD_PACKAGE_PREFIX", "Package/class prefix '$raw_prefix' is too broad for grep-insns.",
+            "Use a more specific prefix (for example Lcom/example/) or pass --allow-broad explicitly.",
+        )
+    }
+    if limit < 1 || limit > MAX_GREP_LIMIT { fail bad_grep("--limit must be between 1 and $MAX_GREP_LIMIT.") }
+    let request = GrepRequest {
+        prefix, class_filter, method_name, limit: limit.to_u64(),
+        pattern: compile_pattern(pattern, "Correct the regular expression and retry.")?,
+    }
+    ctx.repo.with_apk(apk) { a => try grep_answer(a, request) }?
+}
+
+priv fn bad_grep(message: str) -> Failure { failure("INVALID_ARGUMENT", message, "Correct the grep-insns arguments and retry.") }
+
+/// Without a leading `L`, a trailing `;`, and slashes around it.
+priv fn grep_prefix(raw: str) -> str {
+    let text = kotlin_trimmed(raw)
+    let from: u64 = if text.starts_with("L") { 1 } else { 0 }
+    let to = if text.len() > from && text.ends_with(";") { text.len() - 1 } else { text.len() }
+    while from < to && text.byte(from) == '/' { from = from + 1 }
+    while to > from && text.byte(to - 1) == '/' { to = to - 1 }
+    text[from..to].clone().replace(".", "/")
+}
+
+/// Whether a prefix has under three characters or a single path segment.
+priv fn is_broad_prefix(prefix: str) -> bool {
+    let segments: u64 = 0
+    for part in prefix.split("/") { if part != "" { segments = segments + 1 } }
+    segments < 2 || utf16_len(prefix) < 3
+}
+
+priv fn grep_answer(a: Apk, r: GrepRequest) -> Answer fails { Failure } {
+    let items: Vec<str> = []
+    let text = ""
+    let truncated = grep_classes(a, r, mut items, mut text)?
+    let o = Obj.new()
+    o.text("package", r.prefix)
+    o.json("matches", array(items))
+    o.int("limit", r.limit.to_i64())
+    o.bool("truncated", truncated)
+    answer(o.done(), if items.len() == 0 { "NO_MATCH" } else { text })
+}
+
+/// Adds the matches up to the limit. Answers whether there are more.
+priv fn grep_classes(a: Apk, r: GrepRequest, mut items: Vec<str>, mut text: str) -> bool fails { Failure } {
+    let wanted = dex.mutf8("L${r.prefix}")
+    let filter: Option<str> = if r.class_filter is .Some(f) { .Some(std.text.lower(f)) } else { .None }
+    let line = ""
+    for at in a.lower_bound(wanted)..a.sorted.len() {
+        let c = a.sorted[at]
+        if !std.bytes.starts_with(a.descriptor_bytes(c), wanted) { break }
+        let class = a.descriptor(c)
+        if filter is .Some(f) { if !std.text.lower(class).contains(f) { continue } }
+        let v = a.dex(c)
+        let methods: Vec<(MethodSlot, str)> = []
+        for m in class_methods(v, c.index)? {
+            if r.method_name is .Some(name) { if v.string(v.method(m.method).name) != name { continue } }
+            methods.push((m, v.signature(m.method)))
+        }
+        methods.sort_by { (x: (MethodSlot, str), y: (MethodSlot, str)) -> std.Ordering => cmp_utf16(x.1, y.1) }
+        for k in 0..methods.len() {
+            if methods[k].0.code == 0 { continue }
+            let d = Disassembly.new(v, class, methods[k].0, false)?
+            // Every instruction must render, even after the last match in the method.
+            let found: Vec<u64> = []
+            for i in 0..d.len() {
+                d.text_into(v, i, false, mut line)?
+                if r.pattern.is_match(line) { found.push(i) }
+            }
+            for i in found {
+                if items.len() == r.limit { return true }
+                let shown = d.text(v, i, false)?
+                let o = Obj.new()
+                o.text("class", class)
+                o.text("method", methods[k].1)
+                o.int("offset", d.offsets[i].to_i64())
+                o.text("instruction", shown)
+                items.push(o.done())
+                if text != "" { text.push("\n") }
+                text.push("$class->${methods[k].1} @ 0x")
+                std.text.push_hex_u64(mut text, d.offsets[i].to_u64(), 4)
+                text.push(" ")
+                text.push(shown)
+            }
+        }
+    }
+    false
+}

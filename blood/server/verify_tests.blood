@@ -1,0 +1,49 @@
+namespace server
+
+priv fn bytes_of(units: [u16]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for u in units { out.push_u16_le(u) }
+    out
+}
+
+test "invoke-polymorphic is decoded as its real form" {
+    // invoke-polymorphic {v0, v1}, method 5, proto 3
+    let i = decode_one(bytes_of([0x20fa, 5, 0x0010, 3]), 0)?
+    assert i.info.smali() == "invoke-polymorphic" && i.units == 4
+    assert i.registers() == [0, 1] && i.reference == .Method && i.index == 5
+    // invoke-polymorphic/range {v2 .. v4}, method 7, proto 1
+    let r = decode_one(bytes_of([0x03fb, 7, 2, 1]), 0)?
+    assert r.info.smali() == "invoke-polymorphic/range" && r.registers() == [2, 3, 4]
+}
+
+test "a read past the end is an internal error" {
+    let result = try decode_one(bytes_of([0x0014]), 0)
+    assert result is .Err(Failure { code, status, .. }) && code == "INTERNAL_ERROR" && status == 500
+}
+
+priv fn verified(registers: u16, insns: [u16]) -> MethodResult needs { std.sys.Clock } fails { Failure, TimedOut, dex.Bad } {
+    let v = dex_with_body(registers, insns, [], [])?
+    verify_body(v, "La;", v.class(0).ty, only_slot(v)?, Deadline.after(10000))?
+}
+
+test "a sound method is valid" {
+    provide { std.sys.Clock.Live } {
+        // const/4 v0; if-eqz v0, +2; return-void
+        let r = verified(4, [0x0012, 0x0038, 2, 0x000e])?
+        assert r.status == .Valid && r.instructions == 3 && r.diagnostics.len() == 0
+    }
+}
+
+test "type errors and frame errors are reported" {
+    provide { std.sys.Clock.Live } {
+        // return v0, which is not set, from a void method; then neg-long v0, v0
+        let r = verified(4, [0x007d, 0x000e])?
+        assert r.status == .Invalid
+        assert r.diagnostics[0].message == "Register v0 is read before it is initialized."
+        let wild = verified(4, [0x0912, 0x000e])?
+        assert wild.diagnostics[0].message == "const/4 references v9 outside register count 4."
+        assert wild.instructions == 0 && !wild.checked
+        let jump = verified(4, [0x0528, 0x000e])?
+        assert jump.diagnostics[0].code == "BRANCH_TARGET_INVALID" && jump.instructions == 2
+    }
+}

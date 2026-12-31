@@ -1,0 +1,1099 @@
+namespace churn
+
+priv struct Churned {
+    result: ChurnResult,
+    app: App,
+    input: App,
+    map: ChurnMap,
+}
+
+priv fn method_key(mut s: Symbols, class: str, name: str, parameters: [str], ret: str) -> MethodKey {
+    let cls = s.of(mutf8(class))
+    let nm = s.of(mutf8(name))
+    let params: Vec<u32> = []
+    for p in parameters { params.push(s.of(mutf8(p))) }
+    let r = s.of(mutf8(ret))
+    let proto = s.proto(r, params.view_of())
+    MethodKey { class: cls, name: nm, proto }
+}
+
+priv fn hook_key(mut s: Symbols) -> MethodKey {
+    method_key(mut s, "Lapp/ext/Hook;", "on", ["Ljava/lang/Object;"], "V")
+}
+
+priv fn fixture(name: str) -> App needs { std.sys.Fs } fails { std.sys.IoError, dex.Bad } {
+    let a = App.new()
+    let raw = std.sys.Fs.read("tests/fixtures/churn/${name}.dex")?
+    let u = Unit.read("classes.dex", move raw, mut a.symbols)?
+    a.add(move u)
+    // Seed the hook so every app in a test assigns it the same symbol ids.
+    let _ = hook_key(mut a.symbols)
+    a
+}
+
+priv fn load_into(path: str, symbols: Symbols) -> App needs { std.sys.Fs } fails { std.sys.IoError, dex.Bad } {
+    let a = App.sharing(symbols)
+    let raw = std.sys.Fs.read(path)?
+    let u = Unit.read("classes.dex", move raw, mut a.symbols)?
+    a.add(move u)
+    a
+}
+
+priv fn load_units(units: [Unit], symbols: Symbols) -> App fails { dex.Bad } {
+    let a = App.sharing(symbols)
+    for unit in units {
+        let u = Unit.read(unit.name, unit.raw.clone(), mut a.symbols)?
+        a.add(move u)
+    }
+    a
+}
+
+priv fn churn_core(
+    name: str, modes: [str], scopes: [str], patched: Option<App>, touched: Option<str>,
+) -> Churned needs { std.sys.Fs } fails { Failure, dex.Bad, std.sys.IoError } {
+    let path = "tests/fixtures/churn/${name}.dex"
+    let input_app = fixture(name)?
+    let base = input_app.symbols.clone()
+    let result = run(move input_app, patched, ChurnRequest {
+        apk: path.clone(), output: "churned.dex".clone(), map: .None, modes: modes.to_vec(), scopes: scopes.to_vec(), seed: 7,
+        repack_to: .None, touched_from: touched.clone(),
+    })?
+    let collector = App.sharing(base.clone())
+    for unit in result.units {
+        let u = Unit.read(unit.name, unit.raw.clone(), mut collector.symbols)?
+        collector.add(move u)
+    }
+    let full = collector.symbols.clone()
+    let map = decode_map(result.map, "memory.json", mut full)?
+    let app = load_units(result.units, full.clone())?
+    let input = load_into(path, full.clone())?
+    Churned { result, app, input, map }
+}
+
+priv fn churn_fixture(name: str, modes: [str]) -> Churned needs { std.sys.Fs } fails { Failure, dex.Bad, std.sys.IoError } {
+    churn_core(name, modes, ["com.x."], .None, .None)?
+}
+
+priv fn churn_scoped(name: str, modes: [str], scopes: [str]) -> Churned needs { std.sys.Fs } fails { Failure, dex.Bad, std.sys.IoError } {
+    churn_core(name, modes, scopes, .None, .None)?
+}
+
+priv fn churn_touched(name: str, modes: [str], scopes: [str], patched: App, label: str) -> Churned needs { std.sys.Fs } fails { Failure, dex.Bad, std.sys.IoError } {
+    churn_core(name, modes, scopes, .Some(patched.clone()), .Some(label.clone()))?
+}
+
+priv fn valid(r: ChurnResult) -> bool { r.unresolved == 0 && r.invalid_registers == 0 }
+
+priv fn assert_valid(r: ChurnResult) {
+    assert r.unresolved == 0 && r.invalid_registers == 0
+}
+
+priv fn count_of(r: ChurnResult, name: str) -> u64 {
+    for c in r.counts { if c.name == name { return c.value } }
+    0
+}
+
+priv fn sym(a: App, text: str) -> Option<u32> { a.symbols.find(mutf8(text)) }
+
+priv fn class_home(a: App, desc: str) -> Home {
+    let id = sym(a, desc).unwrap_or(0)
+    a.home(id).unwrap_or(Home { unit: 0u64, class: 0u64 })
+}
+
+priv fn has_class(a: App, desc: str) -> bool {
+    if sym(a, desc) is .Some(id) { a.home(id).is_some() } else { false }
+}
+
+priv fn find_method_key(a: App, desc: str, name: str) -> MethodKey {
+    let h = class_home(a, desc)
+    let c = a.class(h)
+    let u = a.units[h.unit]
+    let nm = a.symbols.find(mutf8(name)).unwrap_or(0)
+    for at in 0..method_count(c) {
+        let key = u.methods[method_at(c, at).id.to_u64()]
+        if key.name == nm { return key }
+    }
+    MethodKey { class: 0, name: 0, proto: 0 }
+}
+
+priv struct MethodCode {
+    registers: u32,
+    insns: Vec<u16>,
+    starts: Vec<u64>,
+    tries: Vec<dex.Try>,
+}
+
+priv fn code_of(a: App, desc: str, name: str) -> MethodCode fails { dex.Bad } {
+    let h = class_home(a, desc)
+    let c = a.class(h)
+    let nm = a.symbols.find(mutf8(name)).unwrap_or(0)
+    for at in 0..method_count(c) {
+        let m = method_at(c, at)
+        if a.units[h.unit].methods[m.id.to_u64()].name == nm {
+            if m.code is .Some(code) {
+                let starts = dex.starts(code.insns)?
+                let tries: Vec<dex.Try> = []
+                for t in code.tries { tries.push(t) }
+                return MethodCode { registers: code.registers.to_u32(), insns: code.insns.clone(), starts, tries }
+            }
+        }
+    }
+    MethodCode { registers: 0, insns: [], starts: [], tries: [] }
+}
+
+priv fn MethodCode.opcode(c: MethodCode, i: u64) -> u8 {
+    (c.insns[c.starts[i]] & 0xff).to_u8()
+}
+
+priv fn MethodCode.regs(c: MethodCode, i: u64) -> Vec<u32> {
+    registers_of(c.insns.view_of(), c.starts[i])
+}
+
+priv fn MethodCode.literal(c: MethodCode, i: u64) -> Option<i64> {
+    dex.literal(c.insns.view_of(), c.starts[i])
+}
+
+priv fn MethodCode.first_op(c: MethodCode, op: u8) -> u64 {
+    for i in 0..c.starts.len() {
+        if c.opcode(i) == op { return i }
+    }
+    assert false
+    0
+}
+
+priv fn MethodCode.only_op(c: MethodCode, op: u8) -> u64 {
+    let found: u64 = 0
+    let seen: u64 = 0
+    for i in 0..c.starts.len() {
+        if c.opcode(i) == op {
+            found = i
+            seen = seen + 1
+        }
+    }
+    assert seen == 1
+    found
+}
+
+priv fn called(a: App, desc: str, name: str, i: u64) -> MethodKey fails { dex.Bad } {
+    let h = class_home(a, desc)
+    let c = a.class(h)
+    let nm = a.symbols.find(mutf8(name)).unwrap_or(0)
+    for at in 0..method_count(c) {
+        let m = method_at(c, at)
+        if a.units[h.unit].methods[m.id.to_u64()].name == nm {
+            if m.code is .Some(code) {
+                let starts = dex.starts(code.insns)?
+                let .Some(key) = a.units[h.unit].invoked(code.insns.view_of(), starts[i]) else {
+                    return MethodKey { class: 0, name: 0, proto: 0 }
+                }
+                return key
+            }
+        }
+    }
+    MethodKey { class: 0, name: 0, proto: 0 }
+}
+
+priv fn invoked_all(a: App, desc: str, name: str) -> Vec<MethodKey> fails { dex.Bad } {
+    let h = class_home(a, desc)
+    let c = a.class(h)
+    let u = a.units[h.unit]
+    let nm = a.symbols.find(mutf8(name)).unwrap_or(0)
+    let out: Vec<MethodKey> = []
+    for at in 0..method_count(c) {
+        let m = method_at(c, at)
+        if u.methods[m.id.to_u64()].name == nm {
+            if m.code is .Some(code) {
+                let starts = dex.starts(code.insns)?
+                for pos in starts {
+                    if u.invoked(code.insns.view_of(), pos) is .Some(key) { out.push(key) }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn params_text(s: Symbols, params: [u32]) -> str {
+    let out = ""
+    for i in 0..params.len() {
+        if i > 0 { out.push(",") }
+        out.push(s.text(params[i]))
+    }
+    out
+}
+
+priv fn assert_passes_false(c: MethodCode, i: u64, register: u32) {
+    if c.literal(i) is .Some(v) { assert v == 0 } else { assert false }
+    let regs = c.regs(i)
+    assert regs.len() == 1 && regs[0] == register
+}
+
+priv fn patch(
+    mut source: App, at: u64, register: Option<u32>, targets: [MethodKey], name: Option<str>,
+) -> App fails { dex.Bad } {
+    let hook = hook_key(mut source.symbols)
+    for ui in 0..source.units.len() {
+        let hook_idx = source.units[ui].method(source.symbols, hook)
+        let class_count = source.units[ui].dex.classes.len()
+        for ci in 0..class_count {
+            let direct = source.units[ui].dex.classes[ci].direct_methods.len()
+            let virtual = source.units[ui].dex.classes[ci].virtual_methods.len()
+            for mi in 0..direct + virtual {
+                let key = if mi < direct {
+                    let id = source.units[ui].dex.classes[ci].direct_methods[mi].id
+                    source.units[ui].methods[id.to_u64()]
+                } else {
+                    let id = source.units[ui].dex.classes[ci].virtual_methods[mi - direct].id
+                    source.units[ui].methods[id.to_u64()]
+                }
+                let chosen = has_method(targets, key)
+                if name is .Some(n) {
+                    if std.bytes.eq(source.symbols.bytes(key.name), mutf8(n)) { chosen = true }
+                }
+                if !chosen { continue }
+                let code: Option<dex.Code> = if mi < direct {
+                    source.units[ui].dex.classes[ci].direct_methods[mi].code.clone()
+                } else {
+                    source.units[ui].dex.classes[ci].virtual_methods[mi - direct].code.clone()
+                }
+                if code is .Some(c) {
+                    let body = dex.Body.decode(c)?
+                    let arg = if register is .Some(r) { r } else { c.registers.to_u32() - 1 }
+                    let units: Vec<u16> = []
+                    if arg < 16 {
+                        units.push(0x1071)
+                        units.push(hook_idx.to_u16())
+                        units.push(arg.to_u16())
+                    } else {
+                        units.push(0x0177)
+                        units.push(hook_idx.to_u16())
+                        units.push(arg.to_u16())
+                    }
+                    body.insert_units(at, units.view_of())?
+                    let new_code = dex.Body.encode(mut body, source.units[ui].dex)?
+                    if mi < direct {
+                        source.units[ui].dex.classes[ci].direct_methods[mi].code = .Some(new_code)
+                    } else {
+                        source.units[ui].dex.classes[ci].virtual_methods[mi - direct].code = .Some(new_code)
+                    }
+                    source.units[ui].changed = true
+                }
+            }
+        }
+    }
+    let out = App.sharing(source.symbols.clone())
+    for ui in 0..source.units.len() {
+        let raw = if source.units[ui].changed {
+            dex.write(source.units[ui].dex)?
+        } else {
+            source.units[ui].raw.clone()
+        }
+        let u = Unit.read(source.units[ui].name, move raw, mut out.symbols)?
+        out.add(move u)
+    }
+    out
+}
+
+priv fn has_method(xs: [MethodKey], key: MethodKey) -> bool {
+    for x in xs { if x == key { return true } }
+    false
+}
+
+priv fn method_code_key(a: App, key: MethodKey) -> MethodCode fails { dex.Bad } {
+    for ui in 0..a.units.len() {
+        let unit = a.units[ui]
+        for ci in 0..unit.dex.classes.len() {
+            let h = Home { unit: ui, class: ci }
+            let cl = a.class(h)
+            for at in 0..method_count(cl) {
+                let m = method_at(cl, at)
+                if unit.methods[m.id.to_u64()] == key {
+                    if m.code is .Some(code) {
+                        let starts = dex.starts(code.insns)?
+                        let tries: Vec<dex.Try> = []
+                        for t in code.tries { tries.push(t) }
+                        return MethodCode { registers: code.registers.to_u32(), insns: code.insns.clone(), starts, tries }
+                    }
+                }
+            }
+        }
+    }
+    MethodCode { registers: 0, insns: [], starts: [], tries: [] }
+}
+
+priv fn hook_after(source: App, method: MethodKey, writer_op: u8) -> App fails { dex.Bad } {
+    let code = method_code_key(source, method)?
+    let at = code.first_op(writer_op)
+    let regs = code.regs(at)
+    let src = source.clone()
+    patch(mut src, at + 1, .Some(regs[0]), [method], .None)?
+}
+
+priv fn hook_diff_app(
+    baseline: App, churned: App, map: ChurnMap, excluded: [str],
+) -> DiffResult fails { Failure, dex.Bad } {
+    hook_diff(baseline, churned, map, DiffRequest {
+        baseline_apk: "baseline.dex".clone(), churned_apk: "churned.dex".clone(),
+        hook_prefix: "Lapp/ext/".clone(), excluded: excluded.to_vec(), limit: 100,
+    })?
+}
+
+priv fn hook_diff_code(
+    baseline: App, churned: App, map: ChurnMap, excluded: [str],
+) -> str {
+    let _ = hook_diff_app(baseline, churned, map, excluded) catch {
+        Failure { code, .. } => return code.clone(),
+        dex.Bad { .. } => return "BAD".clone(),
+    }
+    "OK".clone()
+}
+
+priv fn diff_json(d: DiffResult) -> std.json.Value fails { std.json.Bad } {
+    let text = d.json.clone()
+    text.push("}")
+    std.json.Value.parse(text)?
+}
+
+priv fn jget(v: std.json.Value, key: str) -> std.json.Value {
+    if v.get_view(key) is .Some(x) { x.to_owned() } else { std.json.Value.from_u64(0) }
+}
+
+priv fn jstr(v: std.json.Value, key: str) -> str {
+    let x = jget(v, key)
+    if x.as_str() is .Some(s) { s } else { "".clone() }
+}
+
+priv fn ju64(v: std.json.Value, key: str) -> u64 {
+    let x = jget(v, key)
+    if x.as_u64() is .Some(n) { n } else { 0 }
+}
+
+priv fn jbool(v: std.json.Value, key: str) -> bool {
+    let x = jget(v, key)
+    if x.as_bool() is .Some(b) { b } else { false }
+}
+
+priv fn jelem(v: std.json.Value, key: str, i: u64) -> std.json.Value {
+    let arr = jget(v, key)
+    if arr.at_view(i) is .Some(x) { x.to_owned() } else { std.json.Value.from_u64(0) }
+}
+
+priv fn jlen(v: std.json.Value, key: str) -> u64 { jget(v, key).len() }
+
+priv fn same_interfaces(a: App, ha: Home, hb: Home) -> bool {
+    let ca = a.class(ha)
+    let cb = a.class(hb)
+    if ca.interfaces.len() != cb.interfaces.len() { return false }
+    for i in 0..ca.interfaces.len() {
+        let ta = a.units[ha.unit].types[ca.interfaces[i].to_u64()]
+        let tb = a.units[hb.unit].types[cb.interfaces[i].to_u64()]
+        if ta != tb { return false }
+    }
+    true
+}
+
+priv fn instance_field_pairs(a: App, h: Home) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    let c = a.class(h)
+    for f in c.instance_fields {
+        let fk = a.units[h.unit].fields[f.id.to_u64()]
+        out.push((fk.name, fk.ty))
+    }
+    out
+}
+
+priv fn all_methods(a: App) -> Vec<MethodKey> {
+    let out: Vec<MethodKey> = []
+    for ui in 0..a.units.len() {
+        let unit = a.units[ui]
+        for ci in 0..unit.dex.classes.len() {
+            let h = Home { unit: ui, class: ci }
+            let cl = a.class(h)
+            for at in 0..method_count(cl) {
+                out.push(unit.methods[method_at(cl, at).id.to_u64()])
+            }
+        }
+    }
+    out
+}
+
+priv fn churn_touched_code(name: str, modes: [str], scopes: [str], patched: App, label: str) -> str needs { std.sys.Fs } {
+    let _ = churn_touched(name, modes, scopes, patched, label) catch {
+        Failure { code, .. } => return code.clone(),
+        dex.Bad { .. } => return "BAD".clone(),
+        std.sys.IoError { .. } => return "IO".clone(),
+    }
+    "OK".clone()
+}
+
+priv fn map_code(text: str) -> str {
+    let s = Symbols.new()
+    let _ = decode_map(text, "map.json", mut s) catch { Failure { code, .. } => return code.clone() }
+    "OK".clone()
+}
+
+priv fn parse_code(values: [str]) -> str {
+    let _ = parse_modes(values) catch { Failure { code, .. } => return code.clone() }
+    "OK".clone()
+}
+
+priv fn run_code(modes: [str], repack_to: Option<str>) -> str needs { std.sys.Fs } {
+    let a = fixture("base") catch { dex.Bad { .. } => return "BAD".clone(), std.sys.IoError { .. } => return "IO".clone() }
+    let out = run(move a, .None, ChurnRequest {
+        apk: "tests/fixtures/churn/base.dex".clone(), output: "o.dex".clone(), map: .None,
+        modes: modes.to_vec(), scopes: ["com.x."].to_vec(), seed: 7, repack_to: repack_to.clone(), touched_from: .None,
+    }) catch {
+        Failure { code, .. } => return code.clone(),
+        dex.Bad { .. } => return "BAD".clone(),
+    }
+    let _ = out
+    "OK".clone()
+}
+
+test "names mode renames every minified class in scope and resolves all references" {
+    provide { std.sys.Host } {
+        let c = churn_fixture("base", ["names"])?
+        assert valid(c.result)
+        let classes = c.map.classes
+        assert classes.len() == 3
+        let names: Vec<str> = []
+        for k in classes.keys_view() { names.push(c.app.symbols.text(k)) }
+        names.sort()
+        assert std.text.join(names, ",") == "Lcom/x/a;,Lcom/x/b;,Lcom/x/c;"
+        for k in classes.keys_view() {
+            assert classes.get_view(k) != .Some(k)
+            let to = match classes.get_view(k) { .Some(v) => v, .None => 0 }
+            assert classes.contains(to)
+        }
+        let outside = c.app
+        assert has_class(outside, "Lcom/x/Screen;")
+        let invoked = invoked_all(c.app, "Lorg/other/a;", "go")?
+        let target = sym(c.app, "Lcom/x/a;").unwrap_or(0)
+        let renamed = classes.lookup(target).unwrap_or(target)
+        let any = false
+        for m in invoked { if m.class == renamed { any = true } }
+        assert any
+    }
+}
+
+test "same seed is deterministic and the input is untouched" {
+    provide { std.sys.Host } {
+        let before = std.sys.Fs.read("tests/fixtures/churn/base.dex")?
+        let all = ["names", "members", "repack", "append-i", "prepend-param", "swap", "hoist", "decoy", "nop"]
+        let one = churn_fixture("base", all)?
+        let two = churn_fixture("base", all)?
+        let a = load_units(one.result.units, one.app.symbols.clone())?
+        let b = load_units(two.result.units, two.app.symbols.clone())?
+        assert a.units.len() == b.units.len()
+        for i in 0..a.units.len() {
+            assert std.bytes.eq(a.units[i].raw.view_of(), b.units[i].raw.view_of())
+        }
+        let after = std.sys.Fs.read("tests/fixtures/churn/base.dex")?
+        assert std.bytes.eq(before.view_of(), after.view_of())
+    }
+}
+
+test "swap reorders the callee and every caller" {
+    provide { std.sys.Host } {
+        let c = churn_fixture("base", ["swap"])?
+        assert valid(c.result)
+        let target = method_key(mut c.app.symbols, "Lcom/x/a;", "a", ["I", "Ljava/lang/String;", "Ljava/lang/Object;"], "V")
+        assert c.map.prototypes.contains(target)
+        if c.map.prototypes.get_view(target) is .Some(edit) {
+            assert params_text(c.app.symbols, edit.parameters) == "I,Ljava/lang/Object;,Ljava/lang/String;"
+            if edit.order is .Some(o) {
+                assert o.len() == 3 && o[0] == 0 && o[1] == 2 && o[2] == 1
+            } else { assert false }
+            assert !edit.appended
+        }
+        assert_valid(c.result)
+        let code = code_of(c.app, "Lcom/x/Screen;", "draw")?
+        let at = code.first_op(0x71)
+        let regs = code.regs(at)
+        assert regs.len() == 3 && regs[0] == 0 && regs[1] == 2 && regs[2] == 1
+    }
+}
+
+test "append int passes an extra int and grows full calls into range calls" {
+    provide { std.sys.Host } {
+        let c = churn_fixture("base", ["append-i"])?
+        assert valid(c.result)
+        let target = method_key(mut c.app.symbols, "Lcom/x/a;", "a", ["I", "Ljava/lang/String;", "Ljava/lang/Object;"], "V")
+        assert c.map.prototypes.contains(target)
+        if c.map.prototypes.get_view(target) is .Some(edit) { assert edit.appended }
+        assert_valid(c.result)
+        let wide = code_of(c.app, "Lcom/x/Screen;", "wide")?
+        let call = wide.only_op(0x77)
+        let callee = called(c.app, "Lcom/x/Screen;", "wide", call)?
+        let params = c.app.symbols.protos[callee.proto.to_u64()].params
+        assert params_text(c.app.symbols, params) == "I,J,Ljava/lang/String;,Ljava/lang/Object;,I"
+        assert wide.regs(call).len() == 6
+    }
+}
+
+test "prepend param shifts static helpers and passes false" {
+    provide { std.sys.Host } {
+        let c = churn_fixture("base", ["prepend-param"])?
+        assert valid(c.result)
+        let target = method_key(mut c.app.symbols, "Lcom/x/a;", "a", ["I", "Ljava/lang/String;", "Ljava/lang/Object;"], "V")
+        assert c.map.prototypes.contains(target)
+        if c.map.prototypes.get_view(target) is .Some(edit) {
+            assert params_text(c.app.symbols, edit.parameters) == "Z,I,Ljava/lang/String;,Ljava/lang/Object;"
+            assert edit.prepended
+            assert !edit.appended
+        }
+        assert_valid(c.result)
+        let before = code_of(c.input, "Lcom/x/a;", "a")?
+        let length = code_of(c.app, "Lcom/x/a;", "a")?
+        let before_regs = before.regs(0)
+        assert before_regs.len() == 1 && before_regs[0] == 3
+        let length_regs = length.regs(0)
+        assert length_regs.len() == 1 && length_regs[0] == 4
+        let draw = code_of(c.app, "Lcom/x/Screen;", "draw")?
+        let position = draw.first_op(0x71)
+        let draw_regs = draw.regs(position)
+        assert draw_regs.len() == 4 && draw_regs[0] == 3 && draw_regs[1] == 0 && draw_regs[2] == 1 && draw_regs[3] == 2
+        assert_passes_false(draw, position - 1, 3)
+        let wide = code_of(c.app, "Lcom/x/Screen;", "wide")?
+        let call = wide.only_op(0x77)
+        let wide_regs = wide.regs(call)
+        assert wide_regs.len() == 6
+        for i in 0..6 { assert wide_regs[i] == i.to_u32() }
+        assert_passes_false(wide, 0, 0)
+        for k in c.map.prototypes.keys_view() {
+            let text = c.app.symbols.method_text(k)
+            assert !text.contains("->draw(") && !text.contains("->wide(")
+        }
+    }
+}
+
+test "prepend param shifts lambda constructors after the receiver" {
+    provide { std.sys.Host } {
+        let c = churn_fixture("lambda", ["prepend-param"])?
+        assert valid(c.result)
+        assert_valid(c.result)
+        let ctors: Vec<str> = []
+        for k in c.map.prototypes.keys_view() {
+            let text = c.app.symbols.method_text(k)
+            if text.contains("<init>") { ctors.push(text) }
+        }
+        ctors.sort()
+        assert ctors.len() == 2
+        assert ctors[0] == "Lcom/x/l;-><init>(Lkotlin/jvm/functions/Function3;J)V"
+        assert ctors[1] == "Lcom/x/m;-><init>(JJ)V"
+        assert count_of(c.result, "prepended_constructors") == 2
+        let lambda = method_key(mut c.app.symbols, "Lcom/x/l;", "<init>", ["Lkotlin/jvm/functions/Function3;", "J"], "V")
+        assert c.map.prototypes.contains(lambda)
+        if c.map.prototypes.get_view(lambda) is .Some(edit) {
+            assert params_text(c.app.symbols, edit.parameters) == "Z,Lkotlin/jvm/functions/Function3;,J"
+        }
+        let constructor = code_of(c.app, "Lcom/x/l;", "<init>")?
+        let r0 = constructor.regs(0)
+        assert r0.len() == 1 && r0[0] == 0
+        let r1 = constructor.regs(1)
+        assert r1.len() == 2 && r1[0] == 2 && r1[1] == 0
+        let r2 = constructor.regs(2)
+        assert r2.len() >= 2 && r2[0] == 3 && r2[1] == 0
+        let short = code_of(c.app, "Lcom/x/Maker;", "make")?
+        let direct = short.first_op(0x70)
+        let direct_regs = short.regs(direct)
+        assert direct_regs.len() == 5
+        for i in 0..5 { assert direct_regs[i] == i.to_u32() }
+        assert_passes_false(short, direct - 1, 1)
+        let names = ["grow", "high"]
+        let scratch = [1u32, 20u32]
+        for i in 0..2 {
+            let code = code_of(c.app, "Lcom/x/Maker;", names[i])?
+            let call = code.only_op(0x76)
+            let call_regs = code.regs(call)
+            assert call_regs[0] == scratch[i]
+            assert_passes_false(code, call - 3, scratch[i] + 1)
+        }
+    }
+}
+
+test "prepend param skips signatures that are taken and bodies that cannot shift" {
+    provide { std.sys.Host } {
+        let c = churn_fixture("skips", ["prepend-param"])?
+        assert valid(c.result)
+        assert_valid(c.result)
+        let edited: Vec<str> = []
+        for k in c.map.prototypes.keys_view() {
+            let text = c.app.symbols.method_text(k)
+            if text.starts_with("Lcom/x/s;") { edited.push(text) }
+        }
+        assert edited.len() == 1 && edited[0] == "Lcom/x/s;->k(Z)V"
+        assert count_of(c.result, "skipped_prototypes") >= 2
+    }
+}
+
+test "widening an instruction before a switch payload keeps the payload aligned" {
+    provide { std.sys.Host } {
+        let c = churn_fixture("switch", ["prepend-param"])?
+        assert valid(c.result)
+        let key = method_key(mut c.app.symbols, "Lcom/x/w;", "g", ["I"], "V")
+        assert c.map.prototypes.contains(key)
+        assert_valid(c.result)
+        let code = code_of(c.app, "Lcom/x/w;", "g")?
+        assert code.opcode(1) == 0x13
+        let payload: u64 = 0
+        let found = false
+        for i in 0..code.starts.len() {
+            if code.insns[code.starts[i]] == 0x0100 { payload = i; found = true; break }
+        }
+        assert found
+        assert code.starts[payload] % 2 == 0
+    }
+}
+
+test "hook diff follows prepended parameters" {
+    provide { std.sys.Host } {
+        let c = churn_fixture("lambda", ["prepend-param", "names"])?
+        let targets: Vec<MethodKey> = [
+            find_method_key(c.input, "Lcom/x/a;", "a"),
+            find_method_key(c.input, "Lcom/x/l;", "<init>"),
+        ]
+        for t in targets {
+            if c.map.prototypes.get_view(t) is .Some(edit) {
+                assert edit.parameters.len() > 0
+                assert c.app.symbols.text(edit.parameters[0]) == "Z"
+            } else { assert false }
+        }
+        let baseline_src = c.input.clone()
+        let baseline = patch(mut baseline_src, 1, .None, targets, .None)?
+        let lookup = c.map.lookup(mut c.app.symbols)
+        let churned_targets: Vec<MethodKey> = []
+        for t in targets { churned_targets.push(lookup.churned_method(mut c.app.symbols, t)) }
+        let churned_src = c.app.clone()
+        let churned = patch(mut churned_src, 1, .None, churned_targets, .None)?
+        let diff = hook_diff_app(baseline, churned, c.map, [])?
+        assert diff.passed
+        let j = diff_json(diff)?
+        assert ju64(j, "churned_calls") == 2
+        assert jlen(j, "added") == 0
+    }
+}
+
+test "a method called through its subclass keeps its prototype" {
+    provide { std.sys.Host } {
+        let c = churn_fixture("base", ["swap"])?
+        assert valid(c.result)
+        for k in c.map.prototypes.keys_view() {
+            assert !c.app.symbols.method_text(k).contains("->i(")
+        }
+    }
+}
+
+test "hoist copies arguments then clears their registers and moves the try table" {
+    provide { std.sys.Host } {
+        let c = churn_fixture("base", ["hoist"])?
+        assert valid(c.result)
+        assert c.result.mutated_methods == count_of(c.result, "hoisted_methods")
+        assert_valid(c.result)
+        let before = code_of(c.input, "Lcom/x/a;", "a")?
+        let after = code_of(c.app, "Lcom/x/a;", "a")?
+        assert after.registers == before.registers + 3
+        assert after.opcode(0) == 0x02
+        assert after.opcode(1) == 0x08
+        assert after.opcode(2) == 0x08
+        for i in 3..6 { assert after.opcode(i) == 0x13 }
+        let first = after.regs(0)
+        assert first.len() == 2 && first[1] == before.registers
+        assert before.tries.len() == 1 && after.tries.len() == 1
+        assert after.tries[0].start == before.tries[0].start + 12
+    }
+}
+
+test "repack only moves classes whose package access survives" {
+    provide { std.sys.Host } {
+        let c = churn_fixture("base", ["repack"])?
+        assert valid(c.result)
+        let c_sym = sym(c.app, "Lcom/x/c;").unwrap_or(0)
+        assert !c.map.classes.contains(c_sym)
+        assert count_of(c.result, "skipped_illegal_moves") == 1
+        let a_sym = sym(c.app, "Lcom/x/a;").unwrap_or(0)
+        let moved = c.map.classes.lookup(a_sym).unwrap_or(0)
+        assert c.app.symbols.text(moved).starts_with("Lcom/x/r8repacked/")
+    }
+}
+
+test "decoy adds a sibling with the same shape" {
+    provide { std.sys.Host } {
+        let c = churn_fixture("base", ["decoy"])?
+        assert valid(c.result)
+        let model = sym(c.app, "Lcom/x/b;").unwrap_or(0)
+        let decoy: u32 = 0
+        let found = false
+        for k in c.map.decoys.keys_view() {
+            if c.map.decoys.lookup(k) == .Some(model) {
+                decoy = k
+                found = true
+            }
+        }
+        assert found
+        let model_text = c.app.symbols.text(model)
+        let decoy_text = c.app.symbols.text(decoy)
+        let mh = class_home(c.app, model_text)
+        let dh = class_home(c.app, decoy_text)
+        assert same_interfaces(c.app, mh, dh)
+        assert instance_field_pairs(c.app, mh) == instance_field_pairs(c.app, dh)
+        assert_valid(c.result)
+    }
+}
+
+test "all modes compose and the map inverts them" {
+    provide { std.sys.Host } {
+        let all = ["names", "members", "repack", "append-i", "prepend-param", "swap", "hoist", "decoy", "nop"]
+        let c = churn_fixture("base", all)?
+        assert valid(c.result)
+        let churned = Set.new<MethodKey>()
+        for m in all_methods(c.app) { churned.insert(m) }
+        let lookup = c.map.lookup(mut c.app.symbols)
+        for method in all_methods(c.input) {
+            let renamed = lookup.churned_method(mut c.app.symbols, method)
+            assert churned.contains(renamed)
+            assert lookup.original_method(mut c.app.symbols, renamed) == method
+        }
+        assert_valid(c.result)
+    }
+}
+
+test "dangling references in the input are not blamed on the churn" {
+    provide { std.sys.Host } {
+        let c = churn_fixture("dangling", ["names"])?
+        assert c.result.unresolved == 0
+    }
+}
+
+test "invalid requests are rejected before anything is written" {
+    provide { std.sys.Host } {
+        let before = std.sys.Fs.read("tests/fixtures/churn/base.dex")?
+        assert run_code(["names"], .Some("com.y")) == "INVALID_ARGUMENT"
+        assert run_code(["rename"], .None) == "INVALID_ARGUMENT"
+        assert run_code([], .None) == "INVALID_ARGUMENT"
+        assert parse_code(["rename"]) == "INVALID_ARGUMENT"
+        assert parse_code([]) == "INVALID_ARGUMENT"
+        let after = std.sys.Fs.read("tests/fixtures/churn/base.dex")?
+        assert std.bytes.eq(before.view_of(), after.view_of())
+    }
+}
+
+test "hook diff passes when hooks follow their methods through every rename" {
+    provide { std.sys.Host } {
+        let c = churn_fixture("base", ["names", "swap"])?
+        let target = find_method_key(c.input, "Lcom/x/a;", "a")
+        let baseline_src = c.input.clone()
+        let baseline = patch(mut baseline_src, 0, .None, [target], .None)?
+        let lookup = c.map.lookup(mut c.app.symbols)
+        let churned_target = lookup.churned_method(mut c.app.symbols, target)
+        let churned_src = c.app.clone()
+        let churned = patch(mut churned_src, 0, .Some(3), [churned_target], .None)?
+        let diff = hook_diff_app(baseline, churned, c.map, [])?
+        assert diff.passed
+        let j = diff_json(diff)?
+        assert ju64(j, "baseline_calls") == 1
+        assert ju64(j, "churned_calls") == 1
+    }
+}
+
+test "hook diff reports a dropped hook under its original name" {
+    provide { std.sys.Host } {
+        let c = churn_fixture("base", ["names"])?
+        let target = find_method_key(c.input, "Lcom/x/a;", "a")
+        let screen = find_method_key(c.input, "Lcom/x/Screen;", "draw")
+        let selectors: Vec<MethodKey> = [target, screen]
+        let baseline_src = c.input.clone()
+        let baseline = patch(mut baseline_src, 0, .None, selectors, .None)?
+        let lookup = c.map.lookup(mut c.app.symbols)
+        let churned_screen = lookup.churned_method(mut c.app.symbols, screen)
+        let churned_src = c.app.clone()
+        let churned = patch(mut churned_src, 0, .None, [churned_screen], .Some("wide"))?
+        let diff = hook_diff_app(baseline.clone(), churned.clone(), c.map, [])?
+        assert !diff.passed
+        let j = diff_json(diff)?
+        assert jlen(j, "missing") == 1
+        let missing = jelem(j, "missing", 0)
+        assert jstr(missing, "method") == "Lcom/x/a;->a(ILjava/lang/String;Ljava/lang/Object;)V"
+        let churned_target = lookup.churned_method(mut c.app.symbols, target)
+        assert jstr(missing, "churned_method") == c.app.symbols.method_text(churned_target)
+        assert ju64(missing, "hook_calls_remaining") == 2
+        assert jlen(j, "added") == 1
+        let added = jelem(j, "added", 0)
+        let method_text = jstr(added, "method")
+        let parts = method_text.split("->")
+        assert parts.len() == 2
+        let after = parts[1].split("(")
+        assert after[0] == "wide"
+        assert diff.text.starts_with("FAILED: 1 missing hook call(s) in 1 method(s)")
+        assert jstr(j, "status") == "REGRESSED"
+
+        let excluded_diff = hook_diff_app(baseline.clone(), churned.clone(), c.map, ["Lapp/ext/Unrelated;"])?
+        let ej = diff_json(excluded_diff)?
+        assert jlen(ej, "missing") == 1
+        assert hook_diff_code(baseline, churned, c.map, ["Lapp/ext/Hook;"]) == "NO_HOOKS_FOUND"
+    }
+}
+
+test "hook diff flags reads of cleared arguments but not of live copies" {
+    provide { std.sys.Host } {
+        let c = churn_fixture("base", ["hoist"])?
+        let target = find_method_key(c.input, "Lcom/x/a;", "a")
+        let arrival = 5u32
+        let baseline_src = c.input.clone()
+        let baseline = patch(mut baseline_src, 0, .Some(3), [target], .None)?
+        let stale_src = c.app.clone()
+        let stale = patch(mut stale_src, 6, .Some(arrival + 1), [target], .None)?
+        let clobbered = hook_diff_app(baseline.clone(), stale, c.map, [])?
+        assert !clobbered.passed
+        let j = diff_json(clobbered)?
+        assert jlen(j, "clobbered") == 1
+        let read = jelem(j, "clobbered", 0)
+        assert jstr(read, "method") == "Lcom/x/a;->a(ILjava/lang/String;Ljava/lang/Object;)V"
+        assert ju64(read, "instruction_index") == 6
+        assert ju64(read, "argument_word") == 1
+        assert jstr(read, "hook") == "Lapp/ext/Hook;->on(Ljava/lang/Object;)V"
+        assert jlen(j, "argument_mismatches") == 0
+        let live_src = c.app.clone()
+        let live = patch(mut live_src, 6, .Some(3), [target], .None)?
+        let live_diff = hook_diff_app(baseline.clone(), live, c.map, [])?
+        assert live_diff.passed
+        let early_src = c.app.clone()
+        let early = patch(mut early_src, 0, .Some(arrival + 1), [target], .None)?
+        let early_diff = hook_diff_app(baseline, early, c.map, [])?
+        assert early_diff.passed
+    }
+}
+
+test "hook diff reports arguments that come from another parameter" {
+    provide { std.sys.Host } {
+        let c = churn_fixture("base", ["names", "swap"])?
+        let target = find_method_key(c.input, "Lcom/x/a;", "a")
+        let baseline_src = c.input.clone()
+        let baseline = patch(mut baseline_src, 0, .Some(4), [target], .None)?
+        let lookup = c.map.lookup(mut c.app.symbols)
+        let churned_target = lookup.churned_method(mut c.app.symbols, target)
+        let churned_src = c.app.clone()
+        let churned = patch(mut churned_src, 0, .Some(4), [churned_target], .None)?
+        let diff = hook_diff_app(baseline, churned, c.map, [])?
+        assert !diff.passed
+        let j = diff_json(diff)?
+        assert jlen(j, "missing") == 0 && jlen(j, "clobbered") == 0
+        assert jlen(j, "argument_mismatches") == 1
+        let mismatch = jelem(j, "argument_mismatches", 0)
+        assert jstr(mismatch, "method") == "Lcom/x/a;->a(ILjava/lang/String;Ljava/lang/Object;)V"
+        assert jstr(mismatch, "argument") == "0"
+        assert jstr(mismatch, "baseline_origin") == "parameter 2 (Ljava/lang/Object;)"
+        assert jstr(mismatch, "churned_origin") == "parameter 1 (Ljava/lang/String;)"
+        assert ju64(j, "argument_mismatch_count") == 1
+        assert diff.text.contains("ARGUMENT 0 of Lapp/ext/Hook;->on(Ljava/lang/Object;)V in Lcom/x/a;->a(ILjava/lang/String;Ljava/lang/Object;)V @0")
+    }
+}
+
+test "hook diff traces fields constants and calls through every mode" {
+    provide { std.sys.Host } {
+        let modes = ["names", "members", "repack", "append-i", "prepend-param", "swap", "hoist", "nop"]
+        let c = churn_fixture("origins", modes)?
+        let target = find_method_key(c.input, "Lcom/x/o;", "run")
+        assert valid(c.result)
+        let ops = [0x54u8, 0x1au8, 0x0cu8]
+        let baselines: Vec<App> = []
+        for op in ops { baselines.push(hook_after(c.input, target, op)?) }
+        let lookup = c.map.lookup(mut c.app.symbols)
+        let churned_target = lookup.churned_method(mut c.app.symbols, target)
+        for i in 0..3 {
+            let churned = hook_after(c.app, churned_target, ops[i])?
+            for j in 0..3 {
+                let diff = hook_diff_app(baselines[j].clone(), churned.clone(), c.map, [])?
+                assert diff.passed == (i == j)
+                if i != j {
+                    let dj = diff_json(diff)?
+                    assert jlen(dj, "argument_mismatches") == 1
+                }
+            }
+        }
+        let final_churned = hook_after(c.app, churned_target, ops[2])?
+        let origins_diff = hook_diff_app(baselines[0].clone(), final_churned, c.map, [])?
+        let oj = diff_json(origins_diff)?
+        let origins = jelem(oj, "argument_mismatches", 0)
+        assert jstr(origins, "baseline_origin") == "field Lcom/x/b;->a:Ljava/lang/String; of parameter 0 (Lcom/x/b;)"
+        assert jstr(origins, "churned_origin") == "result of Lcom/x/o;->f(ILjava/lang/String;Ljava/lang/Object;)Ljava/lang/String; with (constant 3, field Lcom/x/b;->a:Ljava/lang/String; of parameter 0 (Lcom/x/b;), parameter 0 (Lcom/x/b;))"
+    }
+}
+
+test "hook diff groups missing calls by extension class" {
+    provide { std.sys.Host } {
+        let c = churn_fixture("base", ["names"])?
+        let target = find_method_key(c.input, "Lcom/x/a;", "a")
+        let baseline_src = c.input.clone()
+        let baseline = patch(mut baseline_src, 0, .None, [target], .Some("draw"))?
+        let partial_src = c.app.clone()
+        let partial = patch(mut partial_src, 0, .None, [], .Some("draw"))?
+        let diff = hook_diff_app(baseline.clone(), partial, c.map, [])?
+        let j = diff_json(diff)?
+        assert jlen(j, "missing_by_class") == 1
+        let group = jelem(j, "missing_by_class", 0)
+        assert jstr(group, "extension_class") == "Lapp/ext/Hook;"
+        assert ju64(group, "baseline_calls") == 2
+        assert ju64(group, "churned_calls") == 1
+        assert ju64(group, "missing_calls") == 1
+        assert !jbool(group, "all_lost")
+        assert diff.text.contains("silent drop")
+
+        let failed = hook_diff_app(baseline, c.app.clone(), c.map, [])?
+        let fj = diff_json(failed)?
+        assert jlen(fj, "missing_by_class") == 1
+        let fgroup = jelem(fj, "missing_by_class", 0)
+        assert jbool(fgroup, "all_lost")
+        assert failed.text.contains("lost all 2 call(s)")
+        assert c.map.classes.len() > 0
+    }
+}
+
+test "presets expand and combine with modes" {
+    provide { std.sys.Host } {
+        let strict = parse_modes(["strict"])?
+        assert std.text.join(strict, "|") == "names|append-i|hoist|decoy"
+        let stress = parse_modes([" Stress "])?
+        assert std.text.join(stress, "|") == "names|append-i|prepend-param|swap|hoist|decoy"
+        let combined = parse_modes(["strict", "nop", "names"])?
+        assert std.text.join(combined, "|") == "names|append-i|hoist|decoy|nop"
+        assert parse_code(["strict", "lenient"]) == "INVALID_ARGUMENT"
+    }
+}
+
+test "prepend param leaves merged class dispatchers alone" {
+    provide { std.sys.Host } {
+        let c = churn_fixture("merged", ["prepend-param"])?
+        assert valid(c.result)
+        let ctors: Vec<str> = []
+        for k in c.map.prototypes.keys_view() {
+            let text = c.app.symbols.method_text(k)
+            if text.contains("<init>") { ctors.push(text) }
+        }
+        assert ctors.len() == 1 && ctors[0] == "Lcom/x/r;-><init>(II)V"
+    }
+}
+
+test "append int goes before the default mask of a composable" {
+    provide { std.sys.Host } {
+        let c = churn_fixture("compose", ["append-i"])?
+        assert valid(c.result)
+        assert_valid(c.result)
+        let composer = "Landroidx/compose/runtime/Composer;"
+        let both_key = method_key(mut c.app.symbols, "Lcom/x/e;", "a", ["Ljava/lang/String;", composer.clone(), "I", "I"], "I")
+        assert c.map.prototypes.contains(both_key)
+        if c.map.prototypes.get_view(both_key) is .Some(edit) {
+            assert edit.appended_index == .Some(3u64)
+        }
+        let lookup = c.map.lookup(mut c.app.symbols)
+        let both_churned = lookup.churned_method(mut c.app.symbols, both_key)
+        let both_sources = lookup.parameter_sources(mut c.app.symbols, both_churned)
+        assert both_sources.len() == 5
+        assert both_sources[0] == .Some(0u64) && both_sources[1] == .Some(1u64)
+        assert both_sources[2] == .Some(2u64) && both_sources[3] == .None && both_sources[4] == .Some(3u64)
+
+        let single_key = method_key(mut c.app.symbols, "Lcom/x/e;", "b", ["Ljava/lang/String;", composer.clone(), "I"], "V")
+        assert c.map.prototypes.contains(single_key)
+        let single_churned = lookup.churned_method(mut c.app.symbols, single_key)
+        let single_sources = lookup.parameter_sources(mut c.app.symbols, single_churned)
+        assert single_sources.len() == 4
+        assert single_sources[0] == .Some(0u64) && single_sources[1] == .Some(1u64)
+        assert single_sources[2] == .Some(2u64) && single_sources[3] == .None
+
+        let a_code = code_of(c.app, "Lcom/x/e;", "a")?
+        let ret_regs = a_code.regs(0)
+        assert ret_regs.len() == 1 && ret_regs[0] == 4
+        let short = code_of(c.app, "Lcom/x/Host;", "draw")?
+        let call = short.first_op(0x71)
+        let short_regs = short.regs(call)
+        assert short_regs.len() == 5
+        assert short_regs[0] == 0 && short_regs[1] == 1 && short_regs[2] == 2 && short_regs[3] == 2 && short_regs[4] == 3
+        let wide = code_of(c.app, "Lcom/x/Host;", "wide")?
+        let wide_call = wide.first_op(0x77)
+        assert_passes_false(wide, wide_call - 2, 4)
+        let before_regs = wide.regs(wide_call - 1)
+        assert before_regs.len() >= 1 && before_regs[0] == 5
+    }
+}
+
+test "touched from limits the churn to modified methods and their callees" {
+    provide { std.sys.Host } {
+        let setup = fixture("base")?
+        let go = method_key(mut setup.symbols, "Lorg/other/a;", "go", ["Ljava/lang/String;"], "V")
+        let baseline = patch(mut setup, 0, .None, [go], .None)?
+        let hoisted = churn_touched("base", ["hoist"], [], baseline.clone(), "baseline.dex")?
+        assert valid(hoisted.result)
+        if hoisted.map.touched is .Some(t) {
+            let mtexts: Vec<str> = []
+            for m in t.methods.items_view() { mtexts.push(hoisted.app.symbols.method_text(m)) }
+            mtexts.sort()
+            assert mtexts.len() == 2
+            assert mtexts[0] == "Lcom/x/a;->a(ILjava/lang/String;Ljava/lang/Object;)V"
+            assert mtexts[1] == "Lorg/other/a;->go(Ljava/lang/String;)V"
+            let ctexts: Vec<str> = []
+            for cl in t.classes.items_view() { ctexts.push(hoisted.app.symbols.text(cl)) }
+            ctexts.sort()
+            assert std.text.join(ctexts, ",") == "Lcom/x/a;,Lorg/other/a;"
+        } else { assert false }
+        assert count_of(hoisted.result, "modified_classes") == 1
+        assert count_of(hoisted.result, "modified_methods") == 1
+        assert count_of(hoisted.result, "direct_callees") == 1
+        assert count_of(hoisted.result, "hoisted_methods") == 2
+        let b_code = code_of(hoisted.app, "Lcom/x/a;", "b")?
+        assert b_code.opcode(0) != 0x02
+
+        let renamed = churn_touched("base", ["names"], [], baseline.clone(), "baseline.dex")?
+        assert valid(renamed.result)
+        let class_texts: Vec<str> = []
+        for k in renamed.map.classes.keys_view() { class_texts.push(renamed.app.symbols.text(k)) }
+        let has_org = false
+        let has_xa = false
+        for text in class_texts {
+            if text == "Lorg/other/a;" { has_org = true }
+            if text == "Lcom/x/a;" { has_xa = true }
+        }
+        assert has_org && has_xa
+        let lookup = renamed.map.lookup(mut renamed.app.symbols)
+        let churned_go = lookup.churned_method(mut renamed.app.symbols, go)
+        let churned_src = renamed.app.clone()
+        let churned_patched = patch(mut churned_src, 0, .None, [churned_go], .None)?
+        let follow_diff = hook_diff_app(baseline.clone(), churned_patched, renamed.map, [])?
+        assert follow_diff.passed
+
+        let narrowed = churn_touched("base", ["hoist"], ["com.x."], baseline.clone(), "baseline.dex")?
+        assert std.text.join(narrowed.map.scopes, ",") == "Lcom/x/"
+        let prefixes: Vec<Vec<u8>> = []
+        for sc in narrowed.map.scopes { prefixes.push(mutf8(sc)) }
+        let scope = Scope { prefixes, touched: narrowed.map.touched.clone() }
+        let org = sym(narrowed.app, "Lorg/other/a;").unwrap_or(0)
+        let xa = sym(narrowed.app, "Lcom/x/a;").unwrap_or(0)
+        assert !scope.has_type(narrowed.app.symbols, org)
+        assert scope.has_type(narrowed.app.symbols, xa)
+
+        let unchanged = fixture("base")?
+        assert churn_touched_code("base", ["hoist"], ["com.x."], unchanged, "copy.dex") == "NOTHING_TOUCHED"
+    }
+}
+
+test "code outside the scope that resembles the hoisted prologue is ignored" {
+    provide { std.sys.Host } {
+        let c = churn_fixture("lookalike", ["hoist"])?
+        let target = find_method_key(c.input, "Lcom/x/a;", "a")
+        let baseline_src = c.input.clone()
+        let baseline = patch(mut baseline_src, 0, .None, [target], .None)?
+        let lookup = c.map.lookup(mut c.app.symbols)
+        let churned_target = lookup.churned_method(mut c.app.symbols, target)
+        let churned_src = c.app.clone()
+        let churned = patch(mut churned_src, 0, .None, [churned_target], .None)?
+        let diff = hook_diff_app(baseline, churned, c.map, [])?
+        assert diff.passed
+    }
+}
+
+test "hook diff rejects an unpatched baseline and a foreign map" {
+    provide { std.sys.Host } {
+        let c = churn_fixture("base", ["names"])?
+        assert hook_diff_code(c.input.clone(), c.input.clone(), c.map, []) == "NO_HOOKS_FOUND"
+        assert map_code("{\"format\":\"other\"}") == "INVALID_CHURN_MAP"
+    }
+}

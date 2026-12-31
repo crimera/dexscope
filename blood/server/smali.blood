@@ -1,0 +1,606 @@
+namespace server
+
+// One class as baksmali 3.0 writes it with its default options. Input that baksmali answers with
+// commented-out or repeated output (duplicate members, shared or unused switch payloads, hidden-API
+// flags, names with spaces in operands) is refused.
+
+priv const MAX_SMALI_APKS: u64 = 32
+
+pub fn smali(ctx: Ctx, args: Args) -> Answer needs { std.sys.Fs } fails { Failure } {
+    let apk = smali_apk(args)?
+    let descriptor = smali_descriptor(args.required_string(["class_descriptor", "class", "descriptor"])?)
+    ctx.repo.with_apk(apk) { a => try smali_answer(a, descriptor, apk) }?
+}
+
+priv fn smali_answer(a: Apk, descriptor: str, apk: str) -> Answer fails { Failure } {
+    let class = smali_find(a, descriptor, apk)?
+    let text = smali_class(a.dex(class), class.index) catch {
+        dex.Bad { .. } => fail failure(
+            "SMALI_DISASSEMBLY_FAILED", "Could not disassemble class: the class uses constructs this dump does not support.",
+            "Replace or re-obtain the APK, then retry the smali dump.",
+        )
+    }
+    let o = Obj.new()
+    o.text("apk", apk)
+    o.text("class_descriptor", a.descriptor(class))
+    o.text("smali", text)
+    Answer { json: o.done(), text }
+}
+
+/// The one APK of `apk` or `apks`.
+priv fn smali_apk(args: Args) -> str needs { std.sys.Fs } fails { Failure } {
+    if args.has("apk") && args.has("apks") {
+        fail failure("INVALID_ARGUMENT", "Provide either apk or apks, not both.", "Use apk for one APK or apks for a list of APK paths.")
+    }
+    let values = if args.has("apks") { args.string_list("apks")? } else { [args.required_string(["apk"])?].to_vec() }
+    if values.is_empty() {
+        fail failure("INVALID_ARGUMENT", "apks must contain at least one APK path.", "Provide one or more explicit APK paths.")
+    }
+    if values.len() > MAX_SMALI_APKS {
+        fail failure(
+            "INVALID_ARGUMENT", "apks contains ${values.len()} APKs, exceeding the maximum of $MAX_SMALI_APKS.",
+            "Provide at most $MAX_SMALI_APKS APK paths in one request.",
+        )
+    }
+    let paths: Vec<str> = []
+    for value in values { paths.push(normalize(value)?) }
+    for i in 0..paths.len() {
+        for k in 0..i {
+            if paths[i] == paths[k] {
+                fail failure("INVALID_ARGUMENT", "apks contains duplicate paths after normalization.", "Provide each APK path only once.")
+            }
+        }
+    }
+    if paths.len() != 1 {
+        fail failure("INVALID_ARGUMENT", "smali requires exactly one APK.", "Provide one APK path, either positionally or with --apk.")
+    }
+    paths[0].clone()
+}
+
+/// `Lpkg/Cls;` from any of `Lpkg/Cls;`, `Lpkg.Cls;`, `Lpkg/Cls`, `pkg.Cls`, and `pkg/Cls;`.
+priv fn smali_descriptor(value: str) -> str {
+    let name = trim_space(value).replace(".", "/")
+    "${if name.starts_with("L") { "" } else { "L" }}$name${if name.ends_with(";") { "" } else { ";" }}"
+}
+
+priv fn smali_find(a: Apk, descriptor: str, apk: str) -> ClassRef fails { Failure } {
+    let found = a.find(descriptor)
+    if found.len() == 1 { return found[0] }
+    if found.len() == 0 {
+        fail failure(
+            "CLASS_NOT_FOUND", "Class '$descriptor' was not found in APK '$apk'.",
+            "Check the package prefix and spelling, then use search-classes to discover the exact class descriptor.",
+        )
+    }
+    fail failure(
+        "CLASS_AMBIGUOUS", "Class '$descriptor' appears in multiple DEX entries in APK '$apk'.",
+        "Inspect APK packaging and use an APK with one unique definition for the requested class.",
+    )
+}
+
+priv fn smali_refuse() -> dex.Bad { dex.Bad { at: 0, what: "not supported in smali output" } }
+
+/// Text with baksmali's indentation: a line's margin is the indent at its first character, and empty
+/// lines have none. `pending` is the text since the indent last changed.
+pub struct SmaliOut { done: std.bytes.Bytes, pending: std.bytes.Bytes, margin: u64, fresh: bool }
+
+pub fn SmaliOut.put(mut w: SmaliOut, text: str) { w.pending.push_str(text) }
+
+pub fn SmaliOut.flush(mut w: SmaliOut) {
+    let text = w.pending.view_of()
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.bytes.find_byte(text, at, text.len(), '\n')
+        if end > at {
+            if w.fresh { for _ in 0..w.margin { w.done.push_byte(' ') } }
+            w.done.push_bytes(text[at..end])
+            w.fresh = false
+        }
+        if end < text.len() {
+            w.done.push_byte('\n')
+            w.fresh = true
+        }
+        at = end + 1
+    }
+    w.pending.clear()
+}
+
+pub fn SmaliOut.indent(mut w: SmaliOut) {
+    w.flush()
+    w.margin = w.margin + 4
+}
+
+pub fn SmaliOut.outdent(mut w: SmaliOut) {
+    w.flush()
+    w.margin = w.margin - 4
+}
+
+// Names and literals.
+
+priv fn smali_space(c: u32) -> bool {
+    c == 0x20 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x202f || c == 0x205f || c == 0x3000
+}
+
+/// Whether every byte is ASCII and none is a space, so no quoting or decoding is needed.
+priv fn smali_plain(name: [u8]) -> bool {
+    for b in name { if b >= 0x80 || b == ' ' { return false } }
+    true
+}
+
+priv fn smali_has_space(name: [u8]) -> bool {
+    if smali_plain(name) { return false }
+    for c in view.text(name).chars() { if smali_space(c) { return true } }
+    false
+}
+
+priv fn push_raw(mut out: std.bytes.Bytes, name: [u8]) {
+    if smali_plain(name) { out.push_bytes(name) } else { out.push_str(view.text(name)) }
+}
+
+/// A member name, in backticks if it has a space.
+priv fn push_smali_name(mut out: std.bytes.Bytes, name: [u8]) {
+    let quoted = smali_has_space(name)
+    if quoted { out.push_byte('`') }
+    push_raw(mut out, name)
+    if quoted { out.push_byte('`') }
+}
+
+/// A descriptor, with backticks around each part of a class name that has a space.
+priv fn push_smali_type(mut out: std.bytes.Bytes, name: [u8]) fails { dex.Bad } {
+    let at: u64 = 0
+    while at < name.len() && name[at] == '[' { at = at + 1 }
+    if at == name.len() { fail smali_refuse() }
+    if name[at] != 'L' {
+        let primitive = match name[at] {
+            'Z' | 'B' | 'S' | 'C' | 'I' | 'J' | 'F' | 'D' | 'V' => true
+            _ => false
+        }
+        if !primitive || at + 1 != name.len() { fail smali_refuse() }
+        out.push_bytes(name)
+        return
+    }
+    out.push_bytes(name[0..at + 1])
+    let start = at + 1
+    // `/` and `;` are never part of a longer MUTF-8 sequence.
+    for i in start..name.len() {
+        if name[i] != '/' && name[i] != ';' { continue }
+        if i == start || (name[i] == ';' && i + 1 != name.len()) { fail smali_refuse() }
+        push_smali_name(mut out, name[start..i])
+        out.push_byte(name[i])
+        start = i + 1
+    }
+    if start != name.len() || name[start - 1] != ';' { fail smali_refuse() }
+}
+
+priv fn push_smali_unit(mut out: std.bytes.Bytes, unit: u32) {
+    if unit >= 0x20 && unit < 0x7f {
+        let b = unit.to_u8()
+        if b == '\'' || b == '"' || b == '\\' { out.push_byte('\\') }
+        out.push_byte(b)
+        return
+    }
+    match unit {
+        0x0a => out.push_str("\\n")
+        0x0d => out.push_str("\\r")
+        0x09 => out.push_str("\\t")
+        _ => {
+            out.push_str("\\u")
+            out.push_hex(unit.to_u64(), 4, .Lower)
+        }
+    }
+}
+
+priv fn push_smali_string(mut out: std.bytes.Bytes, text: [u8]) {
+    out.push_byte('"')
+    let i: u64 = 0
+    while i < text.len() { push_smali_unit(mut out, dex.utf16_unit(text, mut i)) }
+    out.push_byte('"')
+}
+
+/// `0x1f` or `-0x1`.
+@overflow(wrap)
+priv fn push_smali_hex(mut out: std.bytes.Bytes, value: i64) {
+    let magnitude = value.to_u64()
+    if value < 0 {
+        out.push_byte('-')
+        magnitude = 0u64 - magnitude
+    }
+    out.push_str("0x")
+    out.push_hex(magnitude, 1, .Lower)
+}
+
+/// With an `L` only when an int cannot hold the value.
+priv fn push_smali_literal(mut out: std.bytes.Bytes, value: i64) {
+    push_smali_hex(mut out, value)
+    if value < -2147483648 || value > 2147483647 { out.push_byte('L') }
+}
+
+priv fn push_float_hint(mut out: std.bytes.Bytes, value: i32) {
+    if !is_likely_float(value) { return }
+    let f = std.f32.from_bits((value.to_i64() & 0xffffffff).to_u32())
+    out.push_str("    # ")
+    out.push_str(match f.to_bits() {
+        0x7f800000 => "Float.POSITIVE_INFINITY"
+        0xff800000 => "Float.NEGATIVE_INFINITY"
+        0x7f7fffff => "Float.MAX_VALUE"
+        0x40490fdb => "(float)Math.PI"
+        0x402df854 => "(float)Math.E"
+        _ => if std.f32.is_nan(f) { "Float.NaN" } else { "${float_to_string(f)}f" }
+    })
+}
+
+priv fn push_double_hint(mut out: std.bytes.Bytes, value: i64) {
+    if !is_likely_double(value) { return }
+    let d = std.f64.from_bits(value.to_u64())
+    out.push_str("    # ")
+    out.push_str(match value.to_u64() {
+        0x7ff0000000000000 => "Double.POSITIVE_INFINITY"
+        0xfff0000000000000 => "Double.NEGATIVE_INFINITY"
+        0x7fefffffffffffff => "Double.MAX_VALUE"
+        0x400921fb54442d18 => "Math.PI"
+        0x4005bf0a8b145769 => "Math.E"
+        _ => if std.f64.is_nan(d) { "Double.NaN" } else { double_to_string(d) }
+    })
+}
+
+// References outside instructions.
+
+priv fn push_smali_proto(v: view.Dex, mut out: std.bytes.Bytes, proto: u32) fails { dex.Bad } {
+    out.push_byte('(')
+    for p in v.params(proto) { push_smali_type(mut out, v.type_bytes(p))? }
+    out.push_byte(')')
+    push_smali_type(mut out, v.type_bytes(v.proto(proto).ret))?
+}
+
+priv fn push_smali_field(v: view.Dex, mut out: std.bytes.Bytes, field: u32) fails { dex.Bad } {
+    let f = v.field(field)
+    push_smali_type(mut out, v.type_bytes(f.class))?
+    out.push_str("->")
+    push_smali_name(mut out, v.string_bytes(f.name))
+    out.push_byte(':')
+    push_smali_type(mut out, v.type_bytes(f.ty))?
+}
+
+priv fn push_smali_method(v: view.Dex, mut out: std.bytes.Bytes, method: u32) fails { dex.Bad } {
+    let m = v.method(method)
+    push_smali_type(mut out, v.type_bytes(m.class))?
+    out.push_str("->")
+    push_smali_name(mut out, v.string_bytes(m.name))
+    push_smali_proto(v, mut out, m.proto)?
+}
+
+// Declarations.
+
+priv const SMALI_CLASS_FLAGS: [(u32, str); 10] = [
+    (0x1, "public "), (0x2, "private "), (0x4, "protected "), (0x8, "static "), (0x10, "final "), (0x200, "interface "),
+    (0x400, "abstract "), (0x1000, "synthetic "), (0x2000, "annotation "), (0x4000, "enum "),
+]
+priv const SMALI_FIELD_FLAGS: [(u32, str); 9] = [
+    (0x1, "public "), (0x2, "private "), (0x4, "protected "), (0x8, "static "), (0x10, "final "), (0x40, "volatile "),
+    (0x80, "transient "), (0x1000, "synthetic "), (0x4000, "enum "),
+]
+priv const SMALI_METHOD_FLAGS: [(u32, str); 14] = [
+    (0x1, "public "), (0x2, "private "), (0x4, "protected "), (0x8, "static "), (0x10, "final "), (0x20, "synchronized "),
+    (0x40, "bridge "), (0x80, "varargs "), (0x100, "native "), (0x400, "abstract "), (0x800, "strictfp "),
+    (0x1000, "synthetic "), (0x10000, "constructor "), (0x20000, "declared-synchronized "),
+]
+
+priv fn push_flags(mut out: std.bytes.Bytes, flags: u32, names: [(u32, str)]) {
+    for i in 0..names.len() { if flags & names[i].0 != 0 { out.push_str(names[i].1) } }
+}
+
+/// Whether the file marks members as hidden API, which baksmali prints.
+priv fn smali_hidden_api(v: view.Dex) -> bool fails { dex.Bad } {
+    if v.version < 39 { return false }
+    let at: u64 = 0x34
+    at = dex.get_u32(v.data, mut at)?.to_u64()
+    if at == 0 { return false }
+    for _ in 0..dex.get_u32(v.data, mut at)? {
+        if dex.get_u16(v.data, mut at)? == 0xf000 { return true }
+        at = at + 10
+    }
+    false
+}
+
+/// The smali text of a class. Fails for damaged input and for what baksmali would write differently.
+priv fn smali_class(v: view.Dex, index: u32) -> str fails { dex.Bad } {
+    if smali_hidden_api(v)? { fail smali_refuse() }
+    let class = v.class(index)
+    let notes = v.annotations(class)?
+    let members = v.members(class)?
+    let values = v.values(class.values)?
+    if values.len() > members.static_fields.len() { fail smali_refuse() }
+
+    let w = SmaliOut { done: std.bytes.Bytes.new(), pending: std.bytes.Bytes.new(), margin: 0, fresh: true }
+    w.put(".class ")
+    push_flags(mut w.pending, class.flags, SMALI_CLASS_FLAGS)
+    push_smali_type(mut w.pending, v.type_bytes(class.ty))?
+    w.put("\n")
+    if class.super != dex.NO_INDEX {
+        w.put(".super ")
+        push_smali_type(mut w.pending, v.type_bytes(class.super))?
+        w.put("\n")
+    }
+    if class.source != dex.NO_INDEX {
+        w.put(".source ")
+        push_smali_string(mut w.pending, v.string_bytes(class.source))
+        w.put("\n")
+    }
+    let interfaces = v.type_list(class.interfaces)
+    if !interfaces.is_empty() { w.put("\n# interfaces\n") }
+    for ty in interfaces {
+        w.put(".implements ")
+        push_smali_type(mut w.pending, v.type_bytes(ty))?
+        w.put("\n")
+    }
+    if !notes.class.is_empty() {
+        w.put("\n\n# annotations\n")
+        smali_annotations(v, mut w, notes.class)?
+    }
+
+    let assigned = smali_assigned(v, class, members.direct_methods)?
+    let names: Set<u64> = Set.new<u64>()
+    for i in 0..members.static_fields.len() + members.instance_fields.len() {
+        let statics = members.static_fields.len()
+        if i == 0 && statics > 0 { w.put("\n\n# static fields") }
+        if i == statics { w.put("\n\n# instance fields") }
+        let field = if i < statics { members.static_fields[i] } else { members.instance_fields[i - statics] }
+        w.put("\n")
+        let id = v.field(field.id)
+        if !names.insert((id.name.to_u64() << 32) | id.ty.to_u64()) { fail smali_refuse() }
+        smali_field(v, mut w, field, if i < statics { values.get_view(i) } else { .None }, assigned.contains(field.id), notes)?
+    }
+
+    names.clear()
+    let insns: Vec<u16> = []
+    for i in 0..members.direct_methods.len() + members.virtual_methods.len() {
+        let directs = members.direct_methods.len()
+        if i == 0 && directs > 0 { w.put("\n\n# direct methods") }
+        if i == directs { w.put("\n\n# virtual methods") }
+        let method = if i < directs { members.direct_methods[i] } else { members.virtual_methods[i - directs] }
+        w.put("\n")
+        let id = v.method(method.id)
+        if !names.insert((id.name.to_u64() << 32) | id.proto.to_u64()) { fail smali_refuse() }
+        smali_method(v, mut w, method, notes, mut insns)?
+    }
+    w.flush()
+    std.bytes.Bytes.into_str_lossy(move w.done)
+}
+
+/// The fields of the class that its static constructor sets.
+priv fn smali_assigned(v: view.Dex, class: view.Class, methods: [view.Member]) -> Set<u32> fails { dex.Bad } {
+    let out: Set<u32> = Set.new<u32>()
+    let insns: Vec<u16> = []
+    for m in methods {
+        if m.code == 0 || !std.bytes.eq(v.string_bytes(v.method(m.id).name), b"<clinit>") { continue }
+        v.insns_into(v.code(m.code)?, mut insns)
+        let at: u64 = 0
+        while at < insns.len() {
+            let op = insns[at] & 0xff
+            let units = dex.insn_units(insns, at)?
+            if op >= 0x67 && op <= 0x6d {
+                let field = insns[at + 1].to_u32()
+                if v.field(field).class == class.ty { out.insert(field) }
+            }
+            at = at + units
+        }
+    }
+    out
+}
+
+priv fn smali_field(
+    v: view.Dex, mut w: SmaliOut, field: view.Member, value: Option<view view.Value>, assigned: bool, notes: view.Directory,
+) fails { dex.Bad } {
+    let shown = value.is_some()
+    if value is .Some(initial) {
+        if assigned && field.flags & 0x18 == 0x18 {
+            shown = !smali_default(initial)
+            if shown { w.put("# The value of this static final field might be set in the static constructor\n") }
+        }
+    }
+    let id = v.field(field.id)
+    w.put(".field ")
+    push_flags(mut w.pending, field.flags, SMALI_FIELD_FLAGS)
+    push_smali_name(mut w.pending, v.string_bytes(id.name))
+    w.put(":")
+    push_smali_type(mut w.pending, v.type_bytes(id.ty))?
+    if value is .Some(initial) {
+        if shown {
+            w.put(" = ")
+            smali_value(v, mut w, initial)?
+        }
+    }
+    w.put("\n")
+    for i in 0..notes.fields.len() {
+        if notes.fields[i].id != field.id { continue }
+        if !notes.fields[i].annotations.is_empty() {
+            w.indent()
+            smali_annotations(v, mut w, notes.fields[i].annotations)?
+            w.outdent()
+            w.put(".end field\n")
+        }
+        break
+    }
+}
+
+priv fn smali_default(value: view.Value) -> bool {
+    match value {
+        .Boolean { value } => !value
+        .Byte { value } | .Short { value } | .Int { value } | .Long { value } => value == 0
+        .Char { value } => value == 0
+        .Float { value } => value == 0.0
+        .Double { value } => value == 0.0
+        .Null => true
+        _ => false
+    }
+}
+
+priv fn smali_annotations(v: view.Dex, mut w: SmaliOut, items: [view.Annotation]) fails { dex.Bad } {
+    for i in 0..items.len() {
+        if i > 0 { w.put("\n") }
+        w.put(".annotation ")
+        w.put(match items[i].visibility {
+            0 => "build "
+            1 => "runtime "
+            2 => "system "
+            _ => fail smali_refuse()
+        })
+        push_raw(mut w.pending, v.type_bytes(items[i].ty))
+        w.put("\n")
+        smali_elements(v, mut w, items[i].elements)?
+        w.put(".end annotation\n")
+    }
+}
+
+priv fn smali_elements(v: view.Dex, mut w: SmaliOut, elements: [view.Element]) fails { dex.Bad } {
+    w.indent()
+    for e in elements {
+        push_smali_name(mut w.pending, v.string_bytes(e.name))
+        w.put(" = ")
+        smali_value(v, mut w, e.value)?
+        w.put("\n")
+    }
+    w.outdent()
+}
+
+priv fn smali_value(v: view.Dex, mut w: SmaliOut, value: view.Value) fails { dex.Bad } {
+    match value {
+        .Boolean { value } => w.put(if value { "true" } else { "false" })
+        .Byte { value } => {
+            push_smali_hex(mut w.pending, value)
+            w.put("t")
+        }
+        .Short { value } => {
+            push_smali_hex(mut w.pending, value)
+            w.put("s")
+        }
+        .Char { value } => {
+            w.put("'")
+            push_smali_unit(mut w.pending, value)
+            w.put("'")
+        }
+        .Int { value } => push_smali_hex(mut w.pending, value)
+        .Long { value } => {
+            push_smali_hex(mut w.pending, value)
+            w.put("L")
+        }
+        .Float { value } => {
+            w.put(float_to_string(value))
+            w.put("f")
+        }
+        .Double { value } => w.put(double_to_string(value))
+        .Annotation { annotation } => {
+            w.put(".subannotation ")
+            push_smali_type(mut w.pending, v.type_bytes(annotation.ty))?
+            w.put("\n")
+            smali_elements(v, mut w, annotation.elements)?
+            w.put(".end subannotation")
+        }
+        .Array { items } => {
+            if items.is_empty() {
+                w.put("{}")
+                return
+            }
+            w.put("{\n")
+            w.indent()
+            for i in 0..items.len() {
+                if i > 0 { w.put(",\n") }
+                smali_value(v, mut w, items[i])?
+            }
+            w.outdent()
+            w.put("\n}")
+        }
+        .String { index } => push_smali_string(mut w.pending, v.string_bytes(index))
+        .Field { index } => push_smali_field(v, mut w.pending, index)?
+        .Enum { field } => {
+            w.put(".enum ")
+            push_smali_field(v, mut w.pending, field)?
+        }
+        .Method { index } => push_smali_method(v, mut w.pending, index)?
+        .Type { index } => push_smali_type(mut w.pending, v.type_bytes(index))?
+        .MethodType { proto } => push_smali_proto(v, mut w.pending, proto)?
+        .MethodHandle { .. } => fail smali_refuse()
+        .Null => w.put("null")
+    }
+}
+
+priv fn smali_method(v: view.Dex, mut w: SmaliOut, method: view.Member, notes: view.Directory, mut insns: Vec<u16>) fails { dex.Bad } {
+    let id = v.method(method.id)
+    let params = v.params(id.proto)
+    let first: u32 = if method.flags & 0x8 != 0 { 0 } else { 1 }
+    let words = first
+    for p in params { words = words + smali_words(v, p) }
+
+    w.put(".method ")
+    push_flags(mut w.pending, method.flags, SMALI_METHOD_FLAGS)
+    let name = v.string_bytes(id.name)
+    let ret = v.type_bytes(v.proto(id.proto).ret)
+    if method.code != 0 { push_smali_name(mut w.pending, name) } else { push_raw(mut w.pending, name) }
+    w.put("(")
+    for p in params { push_smali_type(mut w.pending, v.type_bytes(p))? }
+    w.put(")")
+    if method.code != 0 { push_smali_type(mut w.pending, ret)? } else { push_raw(mut w.pending, ret) }
+    w.put("\n")
+    w.indent()
+
+    let code: Option<view.Code> = if method.code == 0 { .None } else { .Some(v.code(method.code)?) }
+    let debug = v.debug(if code is .Some(c) { c.debug } else { 0 })?
+    if code is .Some(c) {
+        if c.ins.to_u32() != words || c.registers < c.ins { fail smali_refuse() }
+        w.put(".registers ${c.registers}\n")
+    }
+    smali_params(v, mut w, method, params, debug.params, first, notes)?
+    for i in 0..notes.methods.len() {
+        if notes.methods[i].id != method.id { continue }
+        smali_annotations(v, mut w, notes.methods[i].annotations)?
+        break
+    }
+    if code is .Some(c) {
+        w.put("\n")
+        v.insns_into(c, mut insns)
+        let frame = SmaliFrame { total: c.registers.to_u32(), locals: (c.registers - c.ins).to_u32() }
+        smali_body(v, mut w, method, params, c, frame, debug, insns)?
+    }
+    w.outdent()
+    w.put(".end method\n")
+}
+
+/// Registers a value of the type takes.
+priv fn smali_words(v: view.Dex, ty: u32) -> u32 {
+    let d = v.type_bytes(ty)
+    if d.len() == 1 && (d[0] == 'J' || d[0] == 'D') { 2 } else { 1 }
+}
+
+priv fn smali_params(
+    v: view.Dex, mut w: SmaliOut, method: view.Member, params: [u32], names: [u32], first: u32, notes: view.Directory,
+) fails { dex.Bad } {
+    let entry = notes.params.len()
+    for i in 0..notes.params.len() {
+        if notes.params[i].id == method.id {
+            entry = i
+            break
+        }
+    }
+    let register = first
+    for i in 0..params.len() {
+        let name = if i < names.len() { names[i] } else { dex.NO_INDEX }
+        let noted = entry < notes.params.len() && i < notes.params[entry].params.len() && !notes.params[entry].params[i].is_empty()
+        if name != dex.NO_INDEX || noted {
+            w.put(".param p$register")
+            if name != dex.NO_INDEX {
+                w.put(", ")
+                push_smali_string(mut w.pending, v.string_bytes(name))
+            }
+            w.put("    # ")
+            push_smali_type(mut w.pending, v.type_bytes(params[i]))?
+            w.put("\n")
+            if noted {
+                w.indent()
+                smali_annotations(v, mut w, notes.params[entry].params[i])?
+                w.outdent()
+                w.put(".end param\n")
+            }
+        }
+        register = register + smali_words(v, params[i])
+    }
+}

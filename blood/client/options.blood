@@ -1,0 +1,167 @@
+namespace dexscope
+
+pub struct Given { name: str, value: str }
+
+pub struct Options { positionals: Vec<str>, values: Vec<Given>, flags: Vec<str> }
+
+priv fn listed(names: [str], name: str) -> bool {
+    for n in names { if n == name { return true } }
+    false
+}
+
+/// The last value given for `name`.
+pub fn Options.value(o: Options, name: str) -> Option<str> {
+    let found: Option<str> = .None
+    for g in o.values { if g.name == name { found = .Some(g.value.clone()) } }
+    found
+}
+
+pub fn Options.all(o: Options, name: str) -> Vec<str> {
+    [g.value.clone() for g in o.values if g.name == name]
+}
+
+pub fn Options.flag(o: Options, name: str) -> bool { listed(o.flags, name) }
+
+pub fn Options.required(o: Options, name: str, message: str) -> str fails { Fail } {
+    let .Some(v) = o.value(name) else { fail Fail { message: message.clone() } }
+    v
+}
+
+priv fn parse_options(tokens: [str], value_names: [str], flag_names: [str]) -> Options fails { Fail } {
+    let out = Options { positionals: [], values: [], flags: [] }
+    let i: u64 = 0
+    let positional_only = false
+    while i < tokens.len() {
+        let token = tokens[i].clone()
+        i = i + 1
+        if positional_only || token == "-" || !token.starts_with("-") {
+            out.positionals.push(token)
+            continue
+        }
+        if token == "--" {
+            positional_only = true
+            continue
+        }
+        let equals = index_of(token, "=")
+        let name = if equals is .Some(at) { token[0..at].clone() } else { token.clone() }
+        if listed(flag_names, name) {
+            if equals.is_some() { fail Fail { message: "option '$name' does not take a value" } }
+            out.flags.push(name)
+        } else if !listed(value_names, name) {
+            fail Fail { message: "unknown option '$name'" }
+        } else if equals is .Some(at) {
+            out.values.push(Given { name, value: token[at + 1..token.len()].clone() })
+        } else {
+            if i == tokens.len() || (tokens[i].starts_with("-") && !is_signed_number(tokens[i])) {
+                fail Fail { message: "option '$name' requires a value" }
+            }
+            out.values.push(Given { name, value: tokens[i].clone() })
+            i = i + 1
+        }
+    }
+    out
+}
+
+/// Digits in `radix` with an optional sign, or none when malformed or out of range.
+priv fn parse_int(s: str, radix: u64) -> Option<i64> {
+    let i: u64 = 0
+    let negative = s.starts_with("-")
+    if negative || s.starts_with("+") { i = 1 }
+    if i == s.len() { return .None }
+    let limit: u64 = if negative { 0x8000000000000000 } else { 0x7fffffffffffffff }
+    let total: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        let digit: u64 = if b >= '0' && b <= '9' { (b - '0').to_u64() }
+            else if b >= 'a' && b <= 'f' { (b - 'a').to_u64() + 10 }
+            else if b >= 'A' && b <= 'F' { (b - 'A').to_u64() + 10 }
+            else { 99 }
+        if digit >= radix || total > (limit - digit) / radix { return .None }
+        total = total * radix + digit
+        i = i + 1
+    }
+    if !negative { return .Some(total.to_i64()) }
+    if total == limit { .Some(std.i64.MIN) } else { .Some(-(total.to_i64())) }
+}
+
+priv fn has_hex_prefix(s: str) -> bool { s.starts_with("0x") || s.starts_with("0X") }
+
+priv fn is_signed_number(s: str) -> bool {
+    if !s.starts_with("+") && !s.starts_with("-") { return false }
+    let rest = s[1..s.len()].clone()
+    let hex = has_hex_prefix(rest)
+    if hex { rest = rest[2..rest.len()].clone() }
+    parse_int(rest, if hex { 16 } else { 10 }).is_some()
+}
+
+priv fn non_negative(value: str, option: str) -> i64 fails { Fail } {
+    if parse_int(value, 10) is .Some(n) { if n >= 0 { return n } }
+    fail Fail { message: "$option must be non-negative" }
+}
+
+priv fn parse_offset(value: str, option: str) -> i64 fails { Fail } {
+    let prefixed = has_hex_prefix(value)
+    let digits = if prefixed { value[2..value.len()].clone() } else { value.clone() }
+    let hex = digits != ""
+    let letters = false
+    for i in 0..digits.len() {
+        let b = digits.byte(i)
+        if (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') { letters = true }
+        else if b < '0' || b > '9' { hex = false }
+    }
+    if !hex {
+        fail Fail { message: "$option must be a non-negative decimal or hexadecimal offset (use 0x prefix for hex)" }
+    }
+    // Bare hex such as 002e is an older spelling.
+    let .Some(n) = parse_int(digits, if prefixed || letters { 16 } else { 10 }) else {
+        fail Fail { message: "$option is out of range" }
+    }
+    n
+}
+
+priv fn parse_register(value: str, option: str) -> i64 fails { Fail } {
+    let digits = value.len() > 1 && value.starts_with("v")
+    for i in 1..std.num.max(value.len(), 1) {
+        if value.byte(i) < '0' || value.byte(i) > '9' { digits = false }
+    }
+    if !digits { fail Fail { message: "$option values must be physical registers in vN form" } }
+    let .Some(n) = parse_int(value[1..value.len()].clone(), 10) else {
+        fail Fail { message: "$option register '$value' is out of range" }
+    }
+    n
+}
+
+pub struct Inputs { apks: Vec<str>, rest: Vec<str> }
+
+priv fn apk_options(o: Options) -> Vec<str> fails { Fail } {
+    let singular = o.all("--apk")
+    let plural = o.all("--apks")
+    if singular.len() > 0 && plural.len() > 0 {
+        fail Fail { message: "provide APKs with --apk or --apks, not both" }
+    }
+    if singular.len() > 0 { singular } else { plural }
+}
+
+priv fn apk_paths(raw: [str]) -> Vec<str> needs { std.sys.Fs } fails { Fail } {
+    let out: Vec<str> = []
+    for path in raw { out.push(apk_path(path)?) }
+    out
+}
+
+/// The APKs, from `--apk` or else the first of at least `expected` positionals, and what follows.
+priv fn inputs(o: Options, expected: u64) -> Inputs needs { std.sys.Fs } fails { Fail } {
+    let given = apk_options(o)?
+    if given.len() > 0 { return Inputs { apks: apk_paths(given)?, rest: o.positionals.clone() } }
+    if o.positionals.len() < expected { fail Fail { message: "requires APK" } }
+    Inputs { apks: [apk_path(o.positionals[0])?], rest: o.positionals.slice(1, o.positionals.len()) }
+}
+
+pub fn Inputs.last(i: Inputs, message: str) -> str fails { Fail } {
+    if i.rest.len() == 0 { fail Fail { message: message.clone() } }
+    i.rest[i.rest.len() - 1].clone()
+}
+
+pub fn Inputs.only(i: Inputs, message: str) -> str fails { Fail } {
+    if i.rest.len() != 1 { fail Fail { message: message.clone() } }
+    i.rest[0].clone()
+}

@@ -1,0 +1,71 @@
+namespace dex
+
+pub fn need(d: [u8], at: u64, n: u64) -> () fails { Bad } {
+    if at > d.len() || d.len() - at < n { fail Bad { at, what: "read past the end" } }
+}
+
+pub fn get_u8(d: [u8], mut at: u64) -> u8 fails { Bad } {
+    need(d, at, 1)?
+    let v = d[at]
+    at = at + 1
+    v
+}
+
+pub fn get_u16(d: [u8], mut at: u64) -> u16 fails { Bad } {
+    need(d, at, 2)?
+    let v = std.bytes.load_u16_le(d, at)
+    at = at + 2
+    v
+}
+
+pub fn get_u32(d: [u8], mut at: u64) -> u32 fails { Bad } {
+    need(d, at, 4)?
+    let v = std.bytes.load_u32_le(d, at)
+    at = at + 4
+    v
+}
+
+pub fn get_uleb(d: [u8], mut at: u64) -> u32 fails { Bad } {
+    let v: u64 = 0
+    for i in 0..5u64 {
+        let b = get_u8(d, mut at)?.to_u64()
+        v = v | ((b & 0x7f) << (i * 7))
+        if b < 0x80 { return (v & 0xffffffff).to_u32() }
+    }
+    fail Bad { at, what: "LEB128 longer than five bytes" }
+}
+
+pub fn get_sleb(d: [u8], mut at: u64) -> i64 fails { Bad } {
+    let v: i64 = 0
+    for i in 0..5u64 {
+        let b = get_u8(d, mut at)?.to_i64()
+        v = v | ((b & 0x7f) << (i * 7).to_i64())
+        if b < 0x80 {
+            if (b & 0x40) != 0 { v = v - (1i64 << (i * 7 + 7).to_i64()) }
+            return v
+        }
+    }
+    fail Bad { at, what: "LEB128 longer than five bytes" }
+}
+
+priv fn put_uleb(mut out: Vec<u8>, v: u32) {
+    let rest = v
+    while rest >= 0x80 {
+        out.push((rest & 0x7f).to_u8() | 0x80)
+        rest = rest >> 7
+    }
+    out.push(rest.to_u8())
+}
+
+priv fn put_sleb(mut out: Vec<u8>, v: i64) {
+    let rest = v
+    while rest < -64 || rest > 63 {
+        out.push((rest & 0x7f).to_u8() | 0x80)
+        rest = rest >> 7
+    }
+    out.push((rest & 0x7f).to_u8())
+}
+
+priv fn align4(mut out: Vec<u8>) {
+    while out.len() % 4 != 0 { out.push(0) }
+}

@@ -1,0 +1,488 @@
+namespace churn
+
+/// Text and prototypes shared by every DEX of an APK, so members compare as numbers across files.
+///
+/// A symbol is an index into `texts`: a type descriptor or a member name, in MUTF-8.
+pub struct Symbols {
+    pub texts: Vec<Vec<u8>>,
+    priv ids: Map<Vec<u8>, u32>,
+    pub protos: Vec<Proto>,
+    priv proto_ids: Map<Vec<u32>, u32>,
+}
+
+/// `ret` and `params` are symbols.
+pub struct Proto { pub ret: u32, pub params: Vec<u32> }
+
+/// A method by symbols; `proto` is an index into `Symbols.protos`. Equal keys mean the same method.
+@derive(Copy, Eq, Hash)
+pub struct MethodKey { pub class: u32, pub name: u32, pub proto: u32 }
+
+@derive(Copy, Eq, Hash)
+pub struct FieldKey { pub class: u32, pub name: u32, pub ty: u32 }
+
+pub fn Symbols.new() -> Symbols {
+    Symbols { texts: [], ids: Map.new<Vec<u8>, u32>(), protos: [], proto_ids: Map.new<Vec<u32>, u32>() }
+}
+
+pub fn Symbols.of(mut s: Symbols, text: [u8]) -> u32 {
+    let key = text.to_vec()
+    if s.ids.get_view(key) is .Some(id) { return id }
+    let id = s.texts.len().to_u32()
+    s.texts.push(key.clone())
+    s.ids.insert(move key, id)
+    id
+}
+
+/// The symbol for `text`, or none when no DEX or earlier call named it.
+pub fn Symbols.find(s: Symbols, text: [u8]) -> Option<u32> {
+    if s.ids.get_view(text.to_vec()) is .Some(id) { .Some(id) } else { .None }
+}
+
+pub fn Symbols.proto(mut s: Symbols, ret: u32, params: [u32]) -> u32 {
+    let key: Vec<u32> = [ret]
+    for p in params { key.push(p) }
+    if s.proto_ids.get_view(key) is .Some(id) { return id }
+    let id = s.protos.len().to_u32()
+    s.protos.push(Proto { ret, params: params.to_vec() })
+    s.proto_ids.insert(move key, id)
+    id
+}
+
+/// MUTF-8 bytes of a symbol.
+pub fn Symbols.bytes(s: Symbols, id: u32) -> [u8] { s.texts[id.to_u64()] }
+
+/// A symbol for display and JSON.
+pub fn Symbols.text(s: Symbols, id: u32) -> str { display(s.texts[id.to_u64()]) }
+
+/// `Lowner;->name(params)ret`, as `MethodId.toString()` prints it.
+pub fn Symbols.method_bytes(s: Symbols, m: MethodKey) -> Vec<u8> {
+    let out = s.bytes(m.class).to_vec()
+    out.push_bytes(b"->")
+    out.push_bytes(s.bytes(m.name))
+    out.push('(')
+    let proto = s.protos[m.proto.to_u64()]
+    for p in proto.params { out.push_bytes(s.bytes(p)) }
+    out.push(')')
+    out.push_bytes(s.bytes(proto.ret))
+    out
+}
+
+pub fn Symbols.method_text(s: Symbols, m: MethodKey) -> str { display(s.method_bytes(m)) }
+
+/// `Lowner;->name:type`.
+pub fn Symbols.field_text(s: Symbols, f: FieldKey) -> str {
+    "${s.text(f.class)}->${s.text(f.name)}:${s.text(f.ty)}"
+}
+
+/// Orders symbols as Kotlin orders strings: by UTF-16 code unit.
+pub fn Symbols.cmp(s: Symbols, a: u32, b: u32) -> std.Ordering { dex.cmp_mutf8(s.bytes(a), s.bytes(b)) }
+
+pub fn display(text: [u8]) -> str { dex.display(text) }
+pub fn mutf8(text: str) -> Vec<u8> { dex.mutf8(text) }
+
+/// `java.lang.String.hashCode()` of MUTF-8 text.
+@overflow(wrap)
+pub fn java_hash(text: [u8]) -> i32 {
+    let h: u32 = 0
+    let i: u64 = 0
+    while i < text.len() { h = h * 31 + dex.utf16_unit(text, mut i) }
+    h.to_i32()
+}
+
+/// `java.util.Random`: the same seed gives the same numbers as the Kotlin version.
+pub struct Random { priv state: u64 }
+
+@overflow(wrap)
+pub fn Random.new(seed: i64) -> Random { Random { state: (seed.to_u64() ^ 0x5deece66d) & 0xffffffffffff } }
+
+@overflow(wrap)
+priv fn next_bits(mut r: Random, bits: u64) -> i32 {
+    r.state = (r.state * 0x5deece66d + 0xb) & 0xffffffffffff
+    (r.state >> (48 - bits)).to_u32().to_i32()
+}
+
+/// `Random.nextInt(bound)`.
+@overflow(wrap)
+pub fn Random.below(mut r: Random, bound: u64) -> u64 requires bound > 0 && bound <= 0x7fffffff {
+    let n = bound.to_i32()
+    let bits = next_bits(mut r, 31)
+    if (n & (0 - n)) == n { return ((n.to_i64() * bits.to_i64()) >> 31).to_u64() }
+    let value = bits % n
+    while bits - value + (n - 1) < 0 {
+        bits = next_bits(mut r, 31)
+        value = bits % n
+    }
+    value.to_u64()
+}
+
+/// `Collections.shuffle(xs, random)`.
+pub fn Random.shuffle(mut r: Random, mut xs: [u32]) {
+    let i = xs.len()
+    while i > 1 {
+        let j = r.below(i)
+        i = i - 1
+        let held = xs[i]
+        xs[i] = xs[j]
+        xs[j] = held
+    }
+}
+
+// Descriptors, in MUTF-8.
+
+pub fn is_static(flags: u32) -> bool { (flags & 8) != 0 }
+
+/// Registers a value of this type occupies.
+pub fn width(descriptor: [u8]) -> u32 { if descriptor[0] == 'J' || descriptor[0] == 'D' { 2 } else { 1 } }
+
+/// The descriptor without its array dimensions.
+pub fn element_type(descriptor: [u8]) -> [u8] {
+    let i: u64 = 0
+    while i < descriptor.len() && descriptor[i] == '[' { i = i + 1 }
+    descriptor[i..descriptor.len()]
+}
+
+/// The package part of a descriptor with its trailing slash, or `L` for the default package.
+pub fn package_of(descriptor: [u8]) -> [u8] {
+    if std.bytes.rfind_byte(descriptor, '/') is .Some(at) { descriptor[0..at + 1] } else { descriptor[0..1] }
+}
+
+/// Registers that hold the incoming arguments, including the receiver.
+pub fn Symbols.incoming(s: Symbols, m: MethodKey, flags: u32) -> u32 {
+    let n: u32 = if is_static(flags) { 0 } else { 1 }
+    for p in s.protos[m.proto.to_u64()].params { n = n + width(s.bytes(p)) }
+    n
+}
+
+/// One DEX file with its pools translated to symbols. The tables are indexed like the pools.
+pub struct Unit {
+    /// The entry name in the APK.
+    pub name: str,
+    /// The original bytes, empty for a file the churn created.
+    pub raw: Vec<u8>,
+    pub dex: dex.Dex,
+    /// Set when `dex` no longer matches `raw`.
+    pub changed: bool,
+    pub types: Vec<u32>,
+    pub protos: Vec<u32>,
+    pub fields: Vec<FieldKey>,
+    pub methods: Vec<MethodKey>,
+    priv string_ids: Map<Vec<u8>, u32>,
+    priv type_ids: Map<u32, u32>,
+    priv proto_ids: Map<u32, u32>,
+    priv field_ids: Map<FieldKey, u32>,
+    priv method_ids: Map<MethodKey, u32>,
+}
+
+pub fn Unit.empty(name: str, version: u32) -> Unit {
+    Unit {
+        name: name.clone(), raw: [], changed: true,
+        dex: dex.Dex { version, strings: [], types: [], protos: [], fields: [], methods: [], handles: [], call_sites: [], classes: [] },
+        types: [], protos: [], fields: [], methods: [],
+        string_ids: Map.new<Vec<u8>, u32>(), type_ids: Map.new<u32, u32>(), proto_ids: Map.new<u32, u32>(),
+        field_ids: Map.new<FieldKey, u32>(), method_ids: Map.new<MethodKey, u32>(),
+    }
+}
+
+pub fn Unit.read(name: str, move raw: Vec<u8>, mut s: Symbols) -> Unit fails { dex.Bad } {
+    let u = Unit.empty(name, 35)
+    u.dex = dex.read(raw)?
+    dex.check_pools(u.dex)?
+    u.raw = move raw
+    u.changed = false
+    for i in 0..u.dex.strings.len() { u.string_ids.insert(u.dex.strings[i].clone(), i.to_u32()) }
+    for i in 0..u.dex.types.len() {
+        let id = s.of(u.dex.strings[u.dex.types[i].to_u64()])
+        if s.bytes(id).len() == 0 { fail dex.Bad { at: i, what: "empty type descriptor" } }
+        u.types.push(id)
+        u.type_ids.insert(id, i.to_u32())
+    }
+    for i in 0..u.dex.protos.len() {
+        let params: Vec<u32> = []
+        for p in u.dex.protos[i].params { params.push(u.types[p.to_u64()]) }
+        let id = s.proto(u.types[u.dex.protos[i].ret.to_u64()], params)
+        u.protos.push(id)
+        u.proto_ids.insert(id, i.to_u32())
+    }
+    for i in 0..u.dex.fields.len() {
+        let f = u.dex.fields[i]
+        let key = FieldKey { class: u.types[f.class.to_u64()], name: s.of(u.dex.strings[f.name.to_u64()]), ty: u.types[f.ty.to_u64()] }
+        u.fields.push(key)
+        u.field_ids.insert(key, i.to_u32())
+    }
+    for i in 0..u.dex.methods.len() {
+        let m = u.dex.methods[i]
+        let key = MethodKey { class: u.types[m.class.to_u64()], name: s.of(u.dex.strings[m.name.to_u64()]), proto: u.protos[m.proto.to_u64()] }
+        u.methods.push(key)
+        u.method_ids.insert(key, i.to_u32())
+    }
+    u
+}
+
+// These return the pool index of an entry, adding it when the file does not have it yet.
+
+pub fn Unit.string(mut u: Unit, text: [u8]) -> u32 {
+    let key = text.to_vec()
+    if u.string_ids.get_view(key) is .Some(i) { return i }
+    let i = u.dex.strings.len().to_u32()
+    u.dex.strings.push(key.clone())
+    u.string_ids.insert(move key, i)
+    i
+}
+
+pub fn Unit.ty(mut u: Unit, s: Symbols, id: u32) -> u32 {
+    if u.type_ids.get_view(id) is .Some(i) { return i }
+    let text = u.string(s.bytes(id))
+    let i = u.types.len().to_u32()
+    u.dex.types.push(text)
+    u.types.push(id)
+    u.type_ids.insert(id, i)
+    i
+}
+
+pub fn Unit.proto(mut u: Unit, s: Symbols, id: u32) -> u32 {
+    if u.proto_ids.get_view(id) is .Some(i) { return i }
+    let shape = s.protos[id.to_u64()]
+    let shorty: Vec<u8> = [shorty_of(s.bytes(shape.ret))]
+    let params: Vec<u32> = []
+    for p in shape.params {
+        shorty.push(shorty_of(s.bytes(p)))
+        params.push(u.ty(s, p))
+    }
+    let entry = dex.Proto { shorty: u.string(shorty), ret: u.ty(s, shape.ret), params: move params }
+    let i = u.protos.len().to_u32()
+    u.dex.protos.push(move entry)
+    u.protos.push(id)
+    u.proto_ids.insert(id, i)
+    i
+}
+
+pub fn Unit.field(mut u: Unit, s: Symbols, key: FieldKey) -> u32 {
+    if u.field_ids.get_view(key) is .Some(i) { return i }
+    let entry = dex.FieldId { class: u.ty(s, key.class), ty: u.ty(s, key.ty), name: u.string(s.bytes(key.name)) }
+    let i = u.fields.len().to_u32()
+    u.dex.fields.push(entry)
+    u.fields.push(key)
+    u.field_ids.insert(key, i)
+    i
+}
+
+pub fn Unit.method(mut u: Unit, s: Symbols, key: MethodKey) -> u32 {
+    if u.method_ids.get_view(key) is .Some(i) { return i }
+    let entry = dex.MethodId { class: u.ty(s, key.class), proto: u.proto(s, key.proto), name: u.string(s.bytes(key.name)) }
+    let i = u.methods.len().to_u32()
+    u.dex.methods.push(entry)
+    u.methods.push(key)
+    u.method_ids.insert(key, i)
+    i
+}
+
+/// Points an existing pool entry, and so everything that names it, at another method.
+pub fn Unit.replace_method(mut u: Unit, s: Symbols, at: u32, key: MethodKey) {
+    let entry = dex.MethodId { class: u.ty(s, key.class), proto: u.proto(s, key.proto), name: u.string(s.bytes(key.name)) }
+    u.method_ids.remove(u.methods[at.to_u64()])
+    u.dex.methods[at.to_u64()] = entry
+    u.methods[at.to_u64()] = key
+    u.method_ids.insert(key, at)
+}
+
+priv fn shorty_of(descriptor: [u8]) -> u8 { if descriptor[0] == '[' { 'L' } else { descriptor[0] } }
+
+pub struct App { pub symbols: Symbols, pub units: Vec<Unit>, pub index: Index }
+
+/// Where a class is defined: `units[unit].dex.classes[class]`.
+@derive(Copy, Eq)
+pub struct Home { pub unit: u64, pub class: u64 }
+
+/// The classes ART would load, by type symbol: the first definition of each type in DEX order.
+pub struct Index { pub homes: Map<u32, Home> }
+
+/// A member in its declaring class. Members count direct before virtual methods, and static before
+/// instance fields.
+@derive(Copy, Eq)
+pub struct Member { pub home: Home, pub at: u64 }
+
+/// `External` means the lookup left the APK, so a framework class may declare the member.
+@derive(Copy, Eq)
+pub enum Resolution { Found { member: Member }, External, Missing }
+
+pub fn App.new() -> App {
+    App { symbols: Symbols.new(), units: [], index: Index { homes: Map.new<u32, Home>() } }
+}
+
+/// An APK that continues another's symbol table, so members of both compare as numbers.
+pub fn App.sharing(symbols: Symbols) -> App {
+    App { symbols: symbols.clone(), units: [], index: Index { homes: Map.new<u32, Home>() } }
+}
+
+/// The key of a member's method.
+pub fn App.method_key(a: App, m: Member) -> MethodKey {
+    a.units[m.home.unit].methods[method_at(a.class(m.home), m.at).id.to_u64()]
+}
+
+/// Adds a DEX file. Files must come in class-lookup order.
+pub fn App.add(mut a: App, move u: Unit) {
+    let unit = a.units.len()
+    for class in 0..u.dex.classes.len() {
+        let ty = u.types[u.dex.classes[class].ty.to_u64()]
+        if !a.index.homes.contains(ty) { a.index.homes.insert(ty, Home { unit, class }) }
+    }
+    a.units.push(move u)
+}
+
+pub fn App.home(a: App, ty: u32) -> Option<Home> {
+    if a.index.homes.get_view(ty) is .Some(h) { .Some(h) } else { .None }
+}
+
+pub fn App.class(a: App, h: Home) -> view dex.Class { a.units[h.unit].dex.classes[h.class] }
+
+/// False for a definition that an earlier DEX shadows.
+pub fn App.is_loaded(a: App, h: Home) -> bool {
+    a.home(a.units[h.unit].types[a.class(h).ty.to_u64()]) == .Some(h)
+}
+
+pub fn method_count(c: dex.Class) -> u64 { c.direct_methods.len() + c.virtual_methods.len() }
+
+pub fn method_at(c: dex.Class, at: u64) -> view dex.Method {
+    let direct = c.direct_methods.len()
+    if at < direct { c.direct_methods[at] } else { c.virtual_methods[at - direct] }
+}
+
+pub fn field_count(c: dex.Class) -> u64 { c.static_fields.len() + c.instance_fields.len() }
+
+pub fn field_at(c: dex.Class, at: u64) -> view dex.Field {
+    let statics = c.static_fields.len()
+    if at < statics { c.static_fields[at] } else { c.instance_fields[at - statics] }
+}
+
+/// The superclass symbol of a class, or none for `Object`.
+pub fn App.super_of(a: App, h: Home) -> Option<u32> {
+    let c = a.class(h)
+    if c.super == dex.NO_INDEX { .None } else { .Some(a.units[h.unit].types[c.super.to_u64()]) }
+}
+
+pub fn App.resolve_field(a: App, key: FieldKey) -> Resolution {
+    let walk = Walk.from(key.class)
+    while walk.next(a) is .Some(home) {
+        let c = a.class(home)
+        for at in 0..field_count(c) {
+            let f = a.units[home.unit].fields[field_at(c, at).id.to_u64()]
+            if f.name == key.name && f.ty == key.ty { return .Found(Member { home, at }) }
+        }
+    }
+    walk.end(a)
+}
+
+pub fn App.resolve_method(a: App, key: MethodKey) -> Resolution {
+    let walk = Walk.from(key.class)
+    while walk.next(a) is .Some(home) {
+        let c = a.class(home)
+        for at in 0..method_count(c) {
+            let m = a.units[home.unit].methods[method_at(c, at).id.to_u64()]
+            if m.name == key.name && m.proto == key.proto { return .Found(Member { home, at }) }
+        }
+    }
+    walk.end(a)
+}
+
+/// A breadth-first walk over a class and its supertypes.
+pub struct Walk { priv start: u32, priv seen: Vec<u32>, priv next: u64, priv external: bool }
+
+pub fn Walk.from(start: u32) -> Walk { Walk { start, seen: [start], next: 0, external: false } }
+
+/// The next supertype that the APK defines.
+pub fn Walk.next(mut w: Walk, a: App) -> Option<Home> {
+    while w.next < w.seen.len() {
+        let ty = w.seen[w.next]
+        w.next = w.next + 1
+        let .Some(home) = a.home(ty) else {
+            // Object is a supertype of everything and declares no app member.
+            if ty == w.start || !std.bytes.eq(a.symbols.bytes(ty), b"Ljava/lang/Object;") { w.external = true }
+            continue
+        }
+        let c = a.class(home)
+        let types = a.units[home.unit].types.view_of()
+        if c.super != dex.NO_INDEX { push_new(mut w.seen, types[c.super.to_u64()]) }
+        for i in c.interfaces { push_new(mut w.seen, types[i.to_u64()]) }
+        return .Some(home)
+    }
+    .None
+}
+
+priv fn push_new(mut seen: Vec<u32>, ty: u32) {
+    for s in seen { if s == ty { return } }
+    seen.push(ty)
+}
+
+pub fn Walk.end(w: Walk, _a: App) -> Resolution { if w.external { .External } else { .Missing } }
+
+// Instruction operands that need types to interpret.
+
+/// The method an invoke names, if `at` is an invoke.
+pub fn Unit.invoked(u: Unit, insns: [u16], at: u64) -> Option<MethodKey> {
+    if dex.is_payload(insns[at]) { return .None }
+    let kind = dex.ref_of((insns[at] & 0xff).to_u8())
+    if kind != .Method && kind != .MethodAndProto { return .None }
+    .Some(u.methods[insns[at + 1].to_u64()])
+}
+
+pub fn is_static_invoke(op: u8) -> bool { op == 0x71 || op == 0x77 }
+pub fn is_direct_invoke(op: u8) -> bool { op == 0x70 || op == 0x76 }
+
+/// The first register of every 64-bit value an instruction reads, as `SoundCfgMapper.wideValueStarts`.
+pub fn Unit.wide_starts(u: Unit, s: Symbols, insns: [u16], at: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if dex.is_payload(insns[at]) { return out }
+    let op = (insns[at] & 0xff).to_u8()
+    let r = dex.registers(insns, at)
+    if op == 0x04 || op == 0x05 || op == 0x06 { out.push(r.at(1)) }
+    if op == 0x10 || op == 0x4c || op == 0x5a || op == 0x68 { out.push(r.at(0)) }
+    // cmpl-double, cmpg-double, cmp-long
+    if op == 0x2f || op == 0x30 || op == 0x31 { out.push(r.at(1)); out.push(r.at(2)) }
+    // neg-long, not-long, neg-double, long-to-*, double-to-*
+    if op == 0x7d || op == 0x7e || op == 0x80 || (op >= 0x84 && op <= 0x86) || (op >= 0x8a && op <= 0x8c) { out.push(r.at(1)) }
+    // long and double arithmetic; shifts read a 32-bit distance
+    if (op >= 0x9b && op <= 0xa2) || (op >= 0xab && op <= 0xaf) { out.push(r.at(1)); out.push(r.at(2)) }
+    if op >= 0xa3 && op <= 0xa5 { out.push(r.at(1)) }
+    if (op >= 0xbb && op <= 0xc2) || (op >= 0xcb && op <= 0xcf) { out.push(r.at(0)); out.push(r.at(1)) }
+    if op >= 0xc3 && op <= 0xc5 { out.push(r.at(0)) }
+    if op == 0x24 || op == 0x25 {
+        let ty = s.bytes(u.types[insns[at + 1].to_u64()])
+        if std.bytes.eq(ty, b"[J") || std.bytes.eq(ty, b"[D") {
+            let i: u64 = 0
+            while i < r.len() {
+                out.push(r.at(i))
+                i = i + 2
+            }
+        }
+    }
+    let proto: Option<u32> = .None
+    let word: u64 = 0
+    if op == 0xfa || op == 0xfb {
+        proto = .Some(u.protos[insns[at + 3].to_u64()])
+        word = 1
+    } else if u.invoked(insns, at) is .Some(m) {
+        proto = .Some(m.proto)
+        word = if is_static_invoke(op) { 0 } else { 1 }
+    }
+    if proto is .Some(p) {
+        for ty in s.protos[p.to_u64()].params {
+            let w = width(s.bytes(ty))
+            if w == 2 && word < r.len() { out.push(r.at(word)) }
+            word = word + w.to_u64()
+        }
+    }
+    out
+}
+
+/// True when an instruction writes its first register, and whether it writes a pair.
+pub fn sets_register(op: u8) -> bool {
+    (op >= 0x01 && op <= 0x0d) || (op >= 0x12 && op <= 0x1c) || (op >= 0x1f && op <= 0x23) || (op >= 0x2d && op <= 0x31)
+        || (op >= 0x44 && op <= 0x4a) || (op >= 0x52 && op <= 0x58) || (op >= 0x60 && op <= 0x66)
+        || (op >= 0x7b && op <= 0xe2) || op == 0xfe || op == 0xff
+}
+
+pub fn sets_wide(op: u8) -> bool {
+    (op >= 0x04 && op <= 0x06) || op == 0x0b || (op >= 0x16 && op <= 0x19) || op == 0x45 || op == 0x53 || op == 0x61
+        || op == 0x7d || op == 0x7e || op == 0x80 || op == 0x81 || op == 0x83 || op == 0x86 || op == 0x88 || op == 0x89 || op == 0x8b
+        || (op >= 0x9b && op <= 0xa5) || (op >= 0xab && op <= 0xaf) || (op >= 0xbb && op <= 0xc5) || (op >= 0xcb && op <= 0xcf)
+}

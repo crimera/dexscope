@@ -1,0 +1,137 @@
+namespace server
+
+/// A DEX file with one static method `La;->m(IJ)V`, which has this body, and the type `[J`.
+pub fn dex_with_body(registers: u16, insns: [u16], tries: [dex.Try], handlers: [u32]) -> view.Dex fails { dex.Bad } {
+    let strings: Vec<Vec<u8>> = []
+    for s in ["I", "J", "La;", "V", "VIJ", "[J", "m"] { strings.push(dex.mutf8(s)) }
+    let code = dex.Code { registers, ins: 0, outs: 0, insns: insns.to_vec(), tries: tries.to_vec(), handlers: [], debug: [] }
+    for at in handlers { code.handlers.push(dex.Handler { catches: [], catch_all: at }) }
+    let method = dex.Method { id: 0, flags: 8, code: .Some(move code), annotations: [], param_annotations: [] }
+    let class = dex.Class {
+        ty: 2, flags: 1, super: dex.NO_INDEX, interfaces: [], source: dex.NO_INDEX, annotations: [], static_fields: [],
+        instance_fields: [], direct_methods: [move method], virtual_methods: [],
+    }
+    let d = dex.Dex {
+        version: 35, strings: move strings, types: [0, 1, 2, 3, 5], protos: [dex.Proto { shorty: 4, ret: 3, params: [0, 1] }],
+        fields: [], methods: [dex.MethodId { class: 2, proto: 0, name: 6 }], handles: [], call_sites: [], classes: [move class],
+    }
+    view.open(dex.write(d)?)?
+}
+
+pub fn only_slot(v: view.Dex) -> MethodSlot fails { Failure } { class_methods(v, 0)?[0] }
+
+priv struct Mapped { v: view.Dex, body: Body, insns: Vec<SoundInsn> }
+
+priv fn mapped(move v: view.Dex) -> Mapped fails { Failure, BadFlow } {
+    let body = Body.read(v, only_slot(v)?.code)?
+    let insns = to_sound_insns(body, v)?
+    Mapped { v: move v, body: move body, insns: move insns }
+}
+
+priv fn flow_of(registers: u16, insns: [u16]) -> Mapped fails { Failure, BadFlow, dex.Bad } {
+    mapped(dex_with_body(registers, insns, [], [])?)?
+}
+
+test "straight line liveness follows uses" {
+    // const/4 v0, 1; add-int v1, v0, v0; return v1
+    let m = flow_of(3, [0x1012, 0x0190, 0x0000, 0x010f])?
+    assert m.insns[0].successors == [1]
+    assert m.insns[2].successors.len() == 0
+    assert format_name(m.body.info(0).format) == "Format11n" && format_name(m.body.info(1).format) == "Format23x"
+    let live = live_sets(m.insns)?
+    assert live.live_in(0).len() == 0 && live.live_in(1) == [0] && live.live_in(2) == [1]
+    assert live.live_out(0) == [0] && live.live_out(1) == [1] && live.live_out(2).len() == 0
+}
+
+test "a back edge keeps a register live across the loop" {
+    // const/4 v1; const/4 v0; add-int v2, v0, v1; if-eqz v2, -3; return-void
+    let m = flow_of(3, [0x1112, 0x0012, 0x0290, 0x0100, 0x0238, 0xfffd, 0x000e])?
+    assert m.insns[3].successors == [1, 4]
+    let live = live_sets(m.insns)?
+    assert live.live_in(3) == [1, 2]
+    assert live.live_out(2) == [1, 2]
+    assert live.live_in(1) == [1]
+}
+
+test "both words of a wide value are defined and used" {
+    // const-wide/16 v0; const-wide/16 v2; add-long v4, v0, v2; return-wide v4
+    let m = flow_of(6, [0x0016, 7, 0x0216, 9, 0x049b, 0x0200, 0x0410])?
+    assert m.insns[0].def == [0, 1]
+    assert m.insns[2].def == [4, 5]
+    assert m.insns[2].uses == [0, 1, 2, 3]
+    let firsts: Vec<u32> = []
+    for p in m.insns[2].wide_pairs { firsts.push(p.0) }
+    assert firsts == [4, 0, 2]
+    let live = live_sets(m.insns)?
+    assert live.live_in(3) == [4, 5] && live.live_in(2) == [0, 1, 2, 3] && live.live_in(1) == [0, 1]
+}
+
+test "a destination is read only by two-address forms and check-cast" {
+    // add-int v0, v0, v1; add-int/2addr v0, v1; check-cast v0; return v0
+    let m = flow_of(2, [0x0090, 0x0100, 0x10b0, 0x001f, 2, 0x000f])?
+    assert m.insns[0].uses == [1]
+    assert m.insns[1].uses == [0, 1]
+    assert m.insns[2].uses == [0] && m.insns[2].def == [0]
+}
+
+test "every instruction in a try range reaches its handlers" {
+    // const/4 v0; throw v0; move-exception v1; return-void, with a catch-all at 2 for the first two
+    let m = mapped(dex_with_body(2, [0x1012, 0x0027, 0x010d, 0x000e], [dex.Try { start: 0, count: 2, handler: 0 }], [2])?)?
+    assert m.insns[0].successors == [1, 2]
+    assert m.insns[1].successors == [2]
+    assert m.insns[2].successors == [3]
+}
+
+test "a switch reaches the next instruction and its cases" {
+    // packed-switch v0, +6; return-void; return-void; nop; payload with the case +4
+    let m = flow_of(1, [0x002b, 6, 0, 0x000e, 0x000e, 0, 0x0100, 1, 0, 0, 4, 0])?
+    assert m.insns[0].successors == [1, 2]
+    assert m.insns[4].successors.len() == 0
+}
+
+test "a branch to no instruction names its target" {
+    assert flow_problem([0x0528, 0x000e])? == "No instruction at code-unit offset 5"
+    assert flow_problem([0x002b, 3, 0, 0x000e])? == "Switch at index 0 targets return-void, not a switch payload"
+}
+
+priv fn flow_problem(insns: [u16]) -> str fails { Failure, dex.Bad } {
+    let v = dex_with_body(1, insns, [], [])?
+    let body = Body.read(v, only_slot(v)?.code)?
+    let _ = to_sound_insns(body, v) catch { BadFlow { what } => return what }
+    ""
+}
+
+test "wide arguments take both registers" {
+    // invoke-static {v0, v1, v2}, m(IJ)V; filled-new-array {v0, v1, v2, v3}, [J; return-void
+    let m = flow_of(6, [0x3071, 0, 0x0210, 0x4024, 4, 0x3210, 0x000e])?
+    assert m.insns[0].uses == [0, 1, 2]
+    assert wide_value_starts(m.body, m.v, 0) == [1]
+    assert wide_value_starts(m.body, m.v, 1) == [0, 2]
+}
+
+test "ODEX opcodes have their widths and registers" {
+    // return-void-barrier; iget-quick v0, v0; return-void
+    let v = dex_with_body(2, [0x00f1, 0x00f2, 4, 0x000e], [], [])?
+    let b = Body.read(v, only_slot(v)?.code)?
+    assert b.len() == 3 && b.name(0) == "RETURN_VOID_BARRIER" && b.name(1) == "IGET_QUICK"
+    assert b.registers_of(1) == [0, 0]
+    assert b.offsets == [0, 1, 3]
+}
+
+test "scratch safety follows liveness and exclusions" {
+    // const/4 v3; return v3
+    let m = flow_of(20, [0x0312, 0x030f])?
+    let json = std.json.Value.parse(sound_json(m.body, live_sets(m.insns)?, [5]))?
+    let safe = json.get("safe_registers_4bit")?.at(1)?
+    assert json_of(safe) == "[0,1,2,4,6,7,8,9,10,11,12,13,14,15]"
+    let eight = json_of(json.get("safe_registers_8bit")?.at(1)?)
+    assert eight.ends_with(",18,19]")
+    let pairs = json_of(json.get("safe_wide_pairs")?.at(1)?)
+    assert pairs.contains("[6,7]") && !pairs.contains("[2,3]") && !pairs.contains("[4,5]")
+    assert json_of(json.get("format_checks")?.at(1)?) == "{\"index\":1,\"format\":\"Format11x\",\"bit_class\":\"8bit\"}"
+}
+
+test "a successor outside the method is rejected" {
+    let bad = try live_sets([SoundInsn { def: [], uses: [], successors: [5], wide_pairs: [] }])
+    assert bad is .Err(BadFlow { what }) && what == "Successor 5 from instruction 0 is outside 0..1"
+}

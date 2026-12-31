@@ -1,0 +1,306 @@
+namespace view
+
+/// A DEX file read in place. Nothing is decoded until it is asked for, so an open file costs little
+/// more than its bytes.
+///
+/// `open` checks the header, the pools, and the class table. After that, lookups by index never fail:
+/// an index outside its pool reads as an empty entry, since a damaged file must not stop the daemon.
+/// Anything behind an offset in the data section can still fail with `dex.Bad`.
+pub struct Dex {
+    pub data: Vec<u8>,
+    pub version: u32,
+    pub string_count: u32,
+    pub type_count: u32,
+    pub proto_count: u32,
+    pub field_count: u32,
+    pub method_count: u32,
+    pub class_count: u32,
+    pub call_site_count: u32,
+    pub handle_count: u32,
+    priv strings: u64,
+    priv types: u64,
+    priv protos: u64,
+    priv fields: u64,
+    priv methods: u64,
+    priv classes: u64,
+    priv call_sites: u64,
+    priv handles: u64,
+}
+
+/// `params` is the offset of a type list, or zero.
+@derive(Copy, Eq)
+pub struct Proto { pub shorty: u32, pub ret: u32, pub params: u32 }
+
+/// A `class_def_item`. `super` and `source` are `dex.NO_INDEX` when absent, offsets are zero.
+@derive(Copy, Eq)
+pub struct Class {
+    pub ty: u32,
+    pub flags: u32,
+    pub super: u32,
+    pub interfaces: u32,
+    pub source: u32,
+    pub annotations: u32,
+    pub data: u32,
+    pub values: u32,
+}
+
+/// A field or method a class defines. `code` is the offset of its body, or zero.
+@derive(Copy, Eq)
+pub struct Member { pub id: u32, pub flags: u32, pub code: u32 }
+
+pub struct Members {
+    pub static_fields: Vec<Member>,
+    pub instance_fields: Vec<Member>,
+    pub direct_methods: Vec<Member>,
+    pub virtual_methods: Vec<Member>,
+}
+
+/// The header of a method body. `insns` is the offset of its first code unit.
+@derive(Copy, Eq)
+pub struct Code { pub registers: u16, pub ins: u16, pub outs: u16, pub tries: u16, pub debug: u32, pub units: u32, pub insns: u64 }
+
+priv fn u16_at(d: [u8], at: u64) -> u32 { std.bytes.load_u16_le(d, at).to_u32() }
+priv fn u32_at(d: [u8], at: u64) -> u32 { std.bytes.load_u32_le(d, at) }
+
+pub fn open(move data: Vec<u8>) -> Dex fails { dex.Bad } {
+    if data.len() < 0x70 {
+        fail dex.Bad { at: 0, what: "truncated dex header at offset 0x0: need 112 bytes, have ${data.len()}" }
+    }
+    if data[0] != 'd' || data[1] != 'e' || data[2] != 'x' || data[3] != '\n' { fail dex.Bad { at: 0, what: "not a DEX file" } }
+    let version: u32 = 0
+    for i in 4..7u64 {
+        if data[i] < '0' || data[i] > '9' { fail dex.Bad { at: i, what: "bad DEX version" } }
+        version = version * 10 + (data[i] - '0').to_u32()
+    }
+    if u32_at(data, 0x28) != 0x12345678 { fail dex.Bad { at: 0x28, what: "unsupported byte order" } }
+    let v = Dex {
+        data: [], version,
+        string_count: u32_at(data, 0x38), strings: u32_at(data, 0x3c).to_u64(),
+        type_count: u32_at(data, 0x40), types: u32_at(data, 0x44).to_u64(),
+        proto_count: u32_at(data, 0x48), protos: u32_at(data, 0x4c).to_u64(),
+        field_count: u32_at(data, 0x50), fields: u32_at(data, 0x54).to_u64(),
+        method_count: u32_at(data, 0x58), methods: u32_at(data, 0x5c).to_u64(),
+        class_count: u32_at(data, 0x60), classes: u32_at(data, 0x64).to_u64(),
+        call_site_count: 0, call_sites: 0, handle_count: 0, handles: 0,
+    }
+    let at = u32_at(data, 0x34).to_u64()
+    if at != 0 {
+        for _ in 0..dex.get_u32(data, mut at)? {
+            let kind = dex.get_u16(data, mut at)?
+            let _ = dex.get_u16(data, mut at)?
+            let count = dex.get_u32(data, mut at)?
+            let off = dex.get_u32(data, mut at)?.to_u64()
+            if kind == 7 {
+                v.call_site_count = count
+                v.call_sites = off
+            } else if kind == 8 {
+                v.handle_count = count
+                v.handles = off
+            }
+        }
+    }
+    dex.need(data, v.strings, v.string_count.to_u64() * 4)?
+    dex.need(data, v.types, v.type_count.to_u64() * 4)?
+    dex.need(data, v.protos, v.proto_count.to_u64() * 12)?
+    dex.need(data, v.fields, v.field_count.to_u64() * 8)?
+    dex.need(data, v.methods, v.method_count.to_u64() * 8)?
+    dex.need(data, v.classes, v.class_count.to_u64() * 32)?
+    dex.need(data, v.call_sites, v.call_site_count.to_u64() * 4)?
+    dex.need(data, v.handles, v.handle_count.to_u64() * 8)?
+    v.data = move data
+    v
+}
+
+/// The MUTF-8 text of a string.
+pub fn Dex.string_bytes(v: Dex, i: u32) -> [u8] {
+    let d = v.data.view_of()
+    if i >= v.string_count { return d[0..0] }
+    let at = u32_at(d, v.strings + i.to_u64() * 4).to_u64()
+    // The length in UTF-16 units comes first, as a LEB128 number.
+    while at < d.len() && d[at] >= 0x80 { at = at + 1 }
+    if at >= d.len() { return d[0..0] }
+    d[at + 1..std.bytes.find_byte(d, at + 1, d.len(), 0)]
+}
+
+pub fn Dex.string(v: Dex, i: u32) -> str { text(v.string_bytes(i)) }
+
+/// The string index of a type's descriptor.
+pub fn Dex.type_string(v: Dex, i: u32) -> u32 {
+    if i < v.type_count { u32_at(v.data, v.types + i.to_u64() * 4) } else { dex.NO_INDEX }
+}
+
+pub fn Dex.type_bytes(v: Dex, i: u32) -> [u8] { v.string_bytes(v.type_string(i)) }
+pub fn Dex.type_text(v: Dex, i: u32) -> str { text(v.type_bytes(i)) }
+
+pub fn Dex.proto(v: Dex, i: u32) -> Proto {
+    if i >= v.proto_count { return Proto { shorty: dex.NO_INDEX, ret: dex.NO_INDEX, params: 0 } }
+    let at = v.protos + i.to_u64() * 12
+    Proto { shorty: u32_at(v.data, at), ret: u32_at(v.data, at + 4), params: u32_at(v.data, at + 8) }
+}
+
+/// The parameter types of a proto.
+pub fn Dex.params(v: Dex, i: u32) -> Vec<u32> { v.type_list(v.proto(i).params) }
+
+/// The types of a list at `off`, or none for zero. A list that runs past the end is cut short.
+pub fn Dex.type_list(v: Dex, off: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let d = v.data.view_of()
+    let at = off.to_u64()
+    if at == 0 || at + 4 > d.len() { return out }
+    let count = u32_at(d, at).to_u64()
+    for i in 0..std.num.min(count, (d.len() - at - 4) / 2) { out.push(u16_at(d, at + 4 + i * 2)) }
+    out
+}
+
+/// `(params)ret`.
+pub fn Dex.proto_text(v: Dex, i: u32) -> str {
+    let out = "("
+    for p in v.params(i) { out.push(v.type_text(p)) }
+    out.push(")")
+    out.push(v.type_text(v.proto(i).ret))
+    out
+}
+
+pub fn Dex.field(v: Dex, i: u32) -> dex.FieldId {
+    if i >= v.field_count { return dex.FieldId { class: dex.NO_INDEX, ty: dex.NO_INDEX, name: dex.NO_INDEX } }
+    let at = v.fields + i.to_u64() * 8
+    dex.FieldId { class: u16_at(v.data, at), ty: u16_at(v.data, at + 2), name: u32_at(v.data, at + 4) }
+}
+
+pub fn Dex.method(v: Dex, i: u32) -> dex.MethodId {
+    if i >= v.method_count { return dex.MethodId { class: dex.NO_INDEX, proto: dex.NO_INDEX, name: dex.NO_INDEX } }
+    let at = v.methods + i.to_u64() * 8
+    dex.MethodId { class: u16_at(v.data, at), proto: u16_at(v.data, at + 2), name: u32_at(v.data, at + 4) }
+}
+
+/// `Lowner;->name:type`.
+pub fn Dex.field_text(v: Dex, i: u32) -> str {
+    let f = v.field(i)
+    "${v.type_text(f.class)}->${v.string(f.name)}:${v.type_text(f.ty)}"
+}
+
+/// `name(params)ret`.
+pub fn Dex.signature(v: Dex, i: u32) -> str {
+    let m = v.method(i)
+    "${v.string(m.name)}${v.proto_text(m.proto)}"
+}
+
+/// `Lowner;->name(params)ret`.
+pub fn Dex.method_text(v: Dex, i: u32) -> str { "${v.type_text(v.method(i).class)}->${v.signature(i)}" }
+
+pub fn Dex.class(v: Dex, i: u32) -> Class {
+    if i >= v.class_count {
+        return Class { ty: dex.NO_INDEX, flags: 0, super: dex.NO_INDEX, interfaces: 0, source: dex.NO_INDEX, annotations: 0, data: 0, values: 0 }
+    }
+    let d = v.data.view_of()
+    let at = v.classes + i.to_u64() * 32
+    Class {
+        ty: u32_at(d, at), flags: u32_at(d, at + 4), super: u32_at(d, at + 8), interfaces: u32_at(d, at + 12),
+        source: u32_at(d, at + 16), annotations: u32_at(d, at + 20), data: u32_at(d, at + 24), values: u32_at(d, at + 28),
+    }
+}
+
+/// The type index of `descriptor` (MUTF-8), by binary search in the sorted pools.
+pub fn Dex.find_type(v: Dex, descriptor: [u8]) -> Option<u32> {
+    let .Some(string) = v.find_string(descriptor) else { return .None }
+    let lo: u32 = 0
+    let hi = v.type_count
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if v.type_string(mid) < string { lo = mid + 1 } else { hi = mid }
+    }
+    if v.type_string(lo) == string { .Some(lo) } else { .None }
+}
+
+/// The index of a string (MUTF-8), by binary search.
+pub fn Dex.find_string(v: Dex, wanted: [u8]) -> Option<u32> {
+    let lo: u32 = 0
+    let hi = v.string_count
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if dex.cmp_mutf8(v.string_bytes(mid), wanted) == .Less { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < v.string_count && std.bytes.eq(v.string_bytes(lo), wanted) { .Some(lo) } else { .None }
+}
+
+/// The members a class defines, in file order. A class without data has none.
+pub fn Dex.members(v: Dex, c: Class) -> Members fails { dex.Bad } {
+    let out = Members { static_fields: [], instance_fields: [], direct_methods: [], virtual_methods: [] }
+    if c.data == 0 { return out }
+    let at = c.data.to_u64()
+    let statics = dex.get_uleb(v.data, mut at)?
+    let instances = dex.get_uleb(v.data, mut at)?
+    let directs = dex.get_uleb(v.data, mut at)?
+    let virtuals = dex.get_uleb(v.data, mut at)?
+    out.static_fields = member_list(v.data, mut at, statics, false)?
+    out.instance_fields = member_list(v.data, mut at, instances, false)?
+    out.direct_methods = member_list(v.data, mut at, directs, true)?
+    out.virtual_methods = member_list(v.data, mut at, virtuals, true)?
+    out
+}
+
+/// How many fields and methods a class defines.
+pub fn Dex.member_counts(v: Dex, c: Class) -> (u32, u32) fails { dex.Bad } {
+    if c.data == 0 { return (0, 0) }
+    let at = c.data.to_u64()
+    let statics = dex.get_uleb(v.data, mut at)?
+    let instances = dex.get_uleb(v.data, mut at)?
+    let directs = dex.get_uleb(v.data, mut at)?
+    (statics + instances, directs + dex.get_uleb(v.data, mut at)?)
+}
+
+priv fn member_list(d: [u8], mut at: u64, count: u32, methods: bool) -> Vec<Member> fails { dex.Bad } {
+    let out: Vec<Member> = []
+    let id: u32 = 0
+    for _ in 0..count {
+        id = id + dex.get_uleb(d, mut at)?
+        let flags = dex.get_uleb(d, mut at)?
+        out.push(Member { id, flags, code: if methods { dex.get_uleb(d, mut at)? } else { 0 } })
+    }
+    out
+}
+
+/// The body at `off`. All its code units are inside the file.
+pub fn Dex.code(v: Dex, off: u32) -> Code fails { dex.Bad } {
+    let at = off.to_u64()
+    dex.need(v.data, at, 16)?
+    let units = u32_at(v.data, at + 12)
+    dex.need(v.data, at + 16, units.to_u64() * 2)?
+    Code {
+        registers: u16_at(v.data, at).to_u16(), ins: u16_at(v.data, at + 2).to_u16(), outs: u16_at(v.data, at + 4).to_u16(),
+        tries: u16_at(v.data, at + 6).to_u16(), debug: u32_at(v.data, at + 8), units, insns: at + 16,
+    }
+}
+
+/// Replaces `into` with the code units, so a scan over many methods reuses one buffer.
+pub fn Dex.insns_into(v: Dex, c: Code, mut into: Vec<u16>) {
+    into.clear()
+    into.reserve(c.units.to_u64())
+    for i in 0..c.units.to_u64() { into.push(std.bytes.load_u16_le(v.data, c.insns + i * 2)) }
+}
+
+pub fn Dex.insns(v: Dex, c: Code) -> Vec<u16> {
+    let out: Vec<u16> = []
+    v.insns_into(c, mut out)
+    out
+}
+
+pub fn Dex.tries(v: Dex, c: Code) -> dex.Tries fails { dex.Bad } {
+    let end = c.insns + c.units.to_u64() * 2
+    dex.read_tries(v.data, if c.units % 2 == 1 { end + 2 } else { end }, c.tries.to_u64())?
+}
+
+pub fn Dex.handle(v: Dex, i: u32) -> dex.Handle {
+    if i >= v.handle_count { return dex.Handle { kind: 0xffff, member: dex.NO_INDEX } }
+    let at = v.handles + i.to_u64() * 8
+    dex.Handle { kind: u16_at(v.data, at).to_u16(), member: u16_at(v.data, at + 4) }
+}
+
+/// The values of a call site: method handle, name, method type, then any extra arguments.
+pub fn Dex.call_site(v: Dex, i: u32) -> Vec<Value> fails { dex.Bad } {
+    if i >= v.call_site_count { fail dex.Bad { at: i.to_u64(), what: "call site index out of range" } }
+    v.values(u32_at(v.data, v.call_sites + i.to_u64() * 4))?
+}
+
+/// MUTF-8 to text for output. A lone surrogate becomes U+FFFD.
+pub fn text(bytes: [u8]) -> str { dex.display(bytes) }

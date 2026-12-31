@@ -1,0 +1,102 @@
+namespace server
+
+test "framework names and symbols" {
+    assert android_name(0x01010000) is .Some("attr/theme")
+    assert android_name(0x0106000b) is .Some("color/white")
+    assert android_name(0x01019999).is_none()
+    assert attribute_symbols(0x0101001d).len() > 3
+    assert attribute_symbols(0x01010000).len() == 0
+    assert attribute_symbols(0xffffffff).len() == 0
+}
+
+priv fn render(kind: u8, data: u32, attr: u32) -> str {
+    value_text(ResValue { kind, data }, attr, "", NameTable { table: .None, problem: .None }) catch { ResBad { .. } => "failed" }
+}
+
+test "dimensions and fractions round by radix" {
+    assert render(5, 0x00001001, 0) == "16.0dp"
+    assert render(5, 0x00000110, 0) == "0.01px"
+    assert render(5, 0x03039010, 0) == "1543.13px"
+    assert render(5, 0xfffff010, 0) == "-0.13px"
+    assert render(5, 0x0000c8f0, 0) == "2.4E-5px"
+    assert render(5, 0x00000106, 0) == "1.0null"
+    assert render(6, 0x00004000, 0) == "6400.0%"
+    assert render(6, 0x00000110, 0) == "1.0%"
+    assert render(6, 0x00000a11, 0) == "8.0%p"
+}
+
+test "colors" {
+    assert render(0x1c, 0xff112233, 0) == "#ff112233"
+    assert render(0x1d, 0xff112233, 0) == "#112233"
+    assert render(0x1e, 0x0a0b0c0d, 0) == "#abcd"
+    assert render(0x1f, 0x0a0b0c0d, 0) == "#bcd"
+}
+
+test "null and unknown types" {
+    assert render(0, 0, 0) == "@null"
+    assert render(0, 1, 0) == "@empty"
+    assert render(2, 0, 0) == "?null"
+    assert render(7, 1, 0) == "?0x00000001"
+    assert render(9, 1, 0) == "failed"
+}
+
+test "numbers, booleans, and references" {
+    assert render(0x11, 0x20000, 0) == "0x00020000"
+    assert render(0x12, 0xffffffff, 0) == "true"
+    assert render(0x12, 0, 0) == "false"
+    assert render(0x10, 0xfffffe0c, 0) == "-500"
+    assert render(1, 0x7f990001, 0) == "@0x7f990001"
+    assert render(1, 0, 0) == "@null"
+}
+
+test "framework enums and flags resolve" {
+    assert render(0x10, 2, 0x0101001d) == "singleTask"
+    assert render(0x11, 0x480, 0x0101001f) == "orientation|screenSize"
+}
+
+test "floats print the shortest digits" {
+    assert shortest_float(1.5) == "1.5"
+    assert shortest_float(10.0) == "10.0"
+    assert shortest_float(1.0e10) == "1.0E10"
+    assert shortest_float(1.0e7) == "1.0E7"
+    assert shortest_float(9999999.0) == "9999999.0"
+    assert shortest_float(0.001) == "0.001"
+    assert shortest_float(1.0e-5) == "1.0E-5"
+    assert shortest_float(1.19e-4) == "1.19E-4"
+    assert shortest_float(123456.78) == "123456.78"
+    assert shortest_float(-0.0) == "-0.0"
+    assert shortest_float(std.f32.NEG_INFINITY) == "-Infinity"
+}
+
+priv fn quoted(text: str) -> str {
+    let out = ""
+    push_attribute_value(mut out, text)
+    out
+}
+
+test "attribute values are escaped" {
+    assert quoted("a&b<c>d") == "\"a&amp;b&lt;c&gt;d\""
+    assert quoted("a'b") == "\"a'b\""
+    assert quoted("a\"b") == "'a\"b'"
+    assert quoted("a\"b'c") == "'a\"b&apos;c'"
+    assert quoted("a\tb\nc\rd\u{1}") == "\"a&#9;b&#10;c&#13;d&#1;\""
+}
+
+test "damaged files are refused with the offset" {
+    let short = try Xml.parse(b"\x03\x00")
+    assert short is .Err(ResBad { what: "truncated axml document at offset 0x0: need 8 bytes, have 2" })
+    let other = try Xml.parse(b"\x02\x00\x0c\x00\x08\x00\x00\x00")
+    assert other is .Err(ResBad { what: "invalid axml document: expected XML document, got 0x0002" })
+    let table = try ResTable.parse(b"\x02\x00\x0c\x00\x64\x00\x00\x00\x00\x00\x00\x00")
+    assert table is .Err(ResBad { what: "malformed chunk header at offset 0x0: chunk extends past its container" })
+}
+
+test "every bundled framework table opens" {
+    for version in 23..=36i32 {
+        let bytes = framework_table(.Some(version))?
+        let a = Arsc.of(ResTable.parse(bytes)?, [])?
+        assert a.package_id() == 1
+        assert a.name(0x0106000b)? is .Some("white")
+        assert a.type_name(0x0106000b)? is .Some("color")
+    }
+}

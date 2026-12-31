@@ -1,0 +1,271 @@
+namespace server
+
+const DEFAULT_LIMIT: i32 = 32
+const DEFAULT_FOCUSED_LIMIT: i32 = 20
+const DEFAULT_CONTEXT_LINES: i32 = 5
+const MAX_LIMIT: i32 = 500
+
+priv struct InspectRequest {
+    class: str,
+    method: str,
+    around: Option<i32> = .None,
+    limit: Option<i32> = .None,
+    cursor: Option<i32> = .None,
+    pattern: Option<str> = .None,
+    context: i32 = DEFAULT_CONTEXT_LINES,
+    all: bool = false,
+    enum_cases: bool = false,
+}
+
+/// Instructions `first` up to, but without, `last`.
+@derive(Copy)
+priv struct InsnRange { first: u64, last: u64 }
+
+priv struct InsnSelection { ranges: Vec<InsnRange>, next: Option<u64> }
+
+/// `inspect_method`: the registers of a method and a window of its instructions.
+pub fn inspect_method(ctx: Ctx, args: Args) -> Answer needs { std.sys.Fs } fails { Failure } {
+    let (class, method) = split_method_arguments(args, .None, ["method_signature", "method"])?
+    let apk = args.required_string(["apk"])?
+    let around = args.optional_int("around_offset")?
+    let limit = args.optional_int("limit")?
+    let cursor = args.optional_int("cursor")?
+    let pattern = args.optional_string(["pattern", "filter"])?
+    let context = args.optional_int("context_lines")?
+    if context is .None { context = args.optional_int("context")? }
+    let request = InspectRequest {
+        class, method, around, limit, cursor, pattern, context: context ?? DEFAULT_CONTEXT_LINES,
+        all: args.bool("all", false)?, enum_cases: args.bool("enum_cases", false)?,
+    }
+    check_method_name(request.class, request.method)?
+    let matcher = check_inspect_request(request)?
+    ctx.repo.with_apk(apk) { a => try inspect_answer(a, apk, request, matcher) }?
+}
+
+priv fn bad_inspect(message: str, recovery: str) -> Failure { failure("INVALID_ARGUMENT", message, recovery) }
+
+/// Refuses a class or method that is not written as a descriptor.
+pub fn check_method_name(class: str, method: str) -> () fails { Failure } {
+    if !is_valid_class_descriptor(class) {
+        fail bad_inspect(
+            "class_descriptor must be a valid class descriptor.", "Use a descriptor such as Lcom/example/Renderer;.",
+        )
+    }
+    if !is_valid_method_signature(method) {
+        fail bad_inspect(
+            "method_signature must be a method name or use name(parameter-descriptors)return-descriptor format.",
+            "Use a method name such as render, or an exact value such as render(Landroid/content/Context;)V.",
+        )
+    }
+}
+
+priv fn check_inspect_request(r: InspectRequest) -> Option<CompatRegex> fails { Failure } {
+    if (r.limit ?? 1) < 1 {
+        fail bad_inspect("limit must be at least 1.", "Use a positive limit; values above $MAX_LIMIT are clamped.")
+    }
+    if (r.around ?? 0) < 0 {
+        fail bad_inspect(
+            "around_offset must be a non-negative Dalvik code-unit offset.",
+            "Use an exact non-negative code_offset or omit around_offset.",
+        )
+    }
+    if (r.cursor ?? 0) < 0 {
+        fail failure(
+            "INVALID_CURSOR", "cursor must be a non-negative instruction index.",
+            "Restart sequential pagination from the first page by omitting cursor.",
+        )
+    }
+    if r.around.is_some() && r.cursor.is_some() {
+        fail bad_inspect(
+            "around_offset and cursor are mutually exclusive.",
+            "Use around_offset for a focused view or cursor for sequential pagination, not both.",
+        )
+    }
+    if r.context < 0 {
+        fail bad_inspect("context_lines must be non-negative.", "Use zero or a positive number of instruction context lines.")
+    }
+    let .Some(pattern) = r.pattern else { return .None }
+    .Some(compile_pattern(pattern, "Correct the regular expression or use a plain substring pattern.")?)
+}
+
+/// Compiles a pattern that ignores case.
+pub fn compile_pattern(pattern: str, recovery: str) -> CompatRegex fails { Failure } {
+    CompatRegex.new(pattern, true) catch { BadPattern { message } => fail failure("INVALID_ARGUMENT", message, recovery) }
+}
+
+/// The class and the method with bytecode that a request names.
+pub fn locate_method(a: Apk, apk: str, class: str, method: str) -> (ClassRef, MethodSlot) fails { Failure } {
+    let c = resolve_class(a, class, apk)?
+    let slot = resolve_method(a.dex(c), c.index, class, method)?
+    if !slot.has_bytecode() {
+        fail failure(
+            "METHOD_NO_IMPLEMENTATION", "Method '$method' in class '$class' has no inspectable bytecode implementation.",
+            "Choose a concrete, non-native method with a DEX code item.",
+        )
+    }
+    (c, slot)
+}
+
+priv fn inspect_answer(a: Apk, apk: str, r: InspectRequest, matcher: Option<CompatRegex>) -> Answer fails { Failure } {
+    let (c, slot) = locate_method(a, apk, r.class, r.method)?
+    let v = a.dex(c)
+    let d = Disassembly.new(v, r.class, slot, r.all)?
+    if r.enum_cases && d.has_switch() { name_enum_cases(a, c, slot, mut d)? }
+    let count = d.len()
+    let limit: u64 = if r.all {
+        0x7fffffff
+    } else {
+        std.num.min(r.limit ?? (if r.around.is_some() { DEFAULT_FOCUSED_LIMIT } else { DEFAULT_LIMIT }), MAX_LIMIT).to_u64()
+    }
+    let focus: Option<u64> = .None
+    if r.around is .Some(offset) { if count > 0 { focus = .Some(insn_at_or_before(d, offset.to_u32())) } }
+    let selected = if matcher is .Some(pattern) {
+        select_matches(r, count, pattern_ranges(d, v, pattern, r.context.to_u64())?, focus, limit)?
+    } else if focus is .Some(i) {
+        InsnSelection { ranges: [focused_range(count, i, limit)], next: .None }
+    } else {
+        let first = (r.cursor ?? 0).to_u64()
+        if first > count { fail past_the_end(r, first) }
+        let last = std.num.min(count, first + limit)
+        InsnSelection { ranges: [InsnRange { first, last }], next: if last < count { .Some(last) } else { .None } }
+    }
+
+    let lines: Vec<str> = []
+    let details: Vec<str> = []
+    let shows_focus = false
+    for n in 0..selected.ranges.len() {
+        if n > 0 { lines.push("---") }
+        for i in selected.ranges[n].first..selected.ranges[n].last {
+            let focused = focus == .Some(i)
+            if focused { shows_focus = true }
+            lines.push(d.text(v, i, focused)?)
+        }
+    }
+    for range in selected.ranges { for i in range.first..range.last { details.push(d.detail(v, i)?) } }
+
+    let total = d.layout.register_count
+    let parameters = d.layout.parameter_register_count
+    let receiver = d.layout.compact_receiver()
+    let params = d.layout.compact_params()
+    let text = "# method ${r.class}->${d.signature}\n# registers: total=$total params=$parameters locals=${total - parameters}\n"
+    if receiver is .Some(shown) { text.push("# receiver: $shown\n") }
+    for p in params { text.push("# param: $p\n") }
+    for line in lines {
+        text.push(line)
+        text.push("\n")
+    }
+    if selected.next is .Some(next) { text.push("# next_cursor: $next\n") }
+
+    let registers = Obj.new()
+    registers.int("total", total.to_i64())
+    registers.int("parameters", parameters.to_i64())
+    registers.int("locals", (total - parameters).to_i64())
+    registers.opt_text("receiver", receiver)
+    registers.texts("params", params)
+    let method = Obj.new()
+    method.text("class", r.class)
+    method.text("signature", d.signature)
+    method.texts("access_flags", method_access_flag_names(slot.flags))
+    method.json("registers", registers.done())
+    let o = Obj.new()
+    o.text("format", "compact")
+    o.json("method", method.done())
+    o.texts("instructions", lines)
+    o.json("instruction_details", array(details))
+    if shows_focus {
+        let i = focus ?? 0
+        let offset = d.offsets[i]
+        let hex = "0x"
+        std.text.push_hex_u64(mut hex, offset.to_u64(), 4)
+        let f = Obj.new()
+        f.int("code_offset", offset.to_i64())
+        f.text("code_offset_hex", hex)
+        f.int("instruction_index", i.to_i64())
+        o.json("focus", f.done())
+    }
+    if selected.next is .Some(next) { o.text("next_cursor", "$next") }
+    answer(o.done(), trim_newline(text))
+}
+
+/// The instruction that contains a code offset, or the last one.
+priv fn insn_at_or_before(d: Disassembly, offset: u32) -> u64 {
+    let i = d.len() - 1
+    while i > 0 && d.offsets[i] > offset { i = i - 1 }
+    i
+}
+
+/// The instructions that match, each with its context, as ranges that do not touch.
+priv fn pattern_ranges(d: Disassembly, v: view.Dex, pattern: CompatRegex, context: u64) -> Vec<InsnRange> fails { Failure } {
+    let out: Vec<InsnRange> = []
+    let scratch = ""
+    for i in 0..d.len() {
+        if !d.matches(v, i, pattern, mut scratch)? { continue }
+        let first = if i > context { i - context } else { 0 }
+        let last = std.num.min(d.len(), i + context + 1)
+        let n = out.len()
+        if n > 0 {
+            if first <= out[n - 1].last {
+                out[n - 1].last = std.num.max(out[n - 1].last, last)
+                continue
+            }
+        }
+        out.push(InsnRange { first, last })
+    }
+    out
+}
+
+priv fn past_the_end(r: InspectRequest, cursor: u64) -> Failure {
+    failure(
+        "INVALID_CURSOR", "cursor $cursor is past the end of '${r.class}->${r.method}'.",
+        "Restart sequential pagination from the first page by omitting cursor.",
+    )
+}
+
+/// The parts of `matches` that the focus or the cursor leaves, up to `limit` instructions.
+priv fn select_matches(
+    r: InspectRequest, count: u64, matches: [InsnRange], focus: Option<u64>, limit: u64,
+) -> InsnSelection fails { Failure } {
+    let cursor = (r.cursor ?? 0).to_u64()
+    if cursor > count { fail past_the_end(r, cursor) }
+    let window = if focus is .Some(i) { focused_range(count, i, limit) } else { InsnRange { first: cursor, last: count } }
+    let left = if focus.is_some() { count } else { limit }
+    let out = InsnSelection { ranges: [], next: .None }
+    for m in matches {
+        let first = std.num.max(m.first, window.first)
+        let last = std.num.min(m.last, window.last)
+        if first >= last { continue }
+        let end = std.num.min(last, first + left)
+        if end > first { out.ranges.push(InsnRange { first, last: end }) }
+        left = left - (end - first)
+        if end < last || left == 0 {
+            // Another match may follow, but only one with instructions to show counts.
+            if end < last || more_matches(matches, window, last) { out.next = .Some(end) }
+            break
+        }
+    }
+    out
+}
+
+priv fn more_matches(matches: [InsnRange], window: InsnRange, after: u64) -> bool {
+    for m in matches { if m.first >= after && std.num.max(m.first, window.first) < std.num.min(m.last, window.last) { return true } }
+    false
+}
+
+/// `limit` instructions around `focus`, moved to fit.
+priv fn focused_range(count: u64, focus: u64, limit: u64) -> InsnRange {
+    let window = std.num.min(count, limit)
+    let before = std.num.min(focus, limit / 2)
+    let first = std.num.min(focus - before, count - window)
+    InsnRange { first, last: first + window }
+}
+
+priv fn name_enum_cases(a: Apk, c: ClassRef, slot: MethodSlot, mut d: Disassembly) -> () fails { Failure } {
+    let resolver = CaseResolver.new()
+    for source in d.switch_sources() {
+        let .Some(i) = d.index_at(source.1.to_i64()) else { continue }
+        let names = resolver.names_for_switch(a, c, slot, d.class, d.insns, i) catch {
+            Failure { message, .. } => fail d.failure_at(source.1, "Could not resolve enum switch cases: $message")
+        }
+        d.set_enum_names(source.0, move names)
+    }
+}

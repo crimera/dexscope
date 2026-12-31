@@ -1,0 +1,199 @@
+namespace server
+
+priv fn values_of(anchor: str) -> Vec<i64> { integer_query_values(anchor) catch { Failure { .. } => [] } }
+
+test "integer anchors" {
+    assert values_of("0x7f1402dc") == [0x7f1402dc]
+    assert values_of("-1") == [-1, 0xffffffff]
+    assert values_of("0xffffffffffffffff") == [-1]
+    // Eight bare digits are hex, even when they read as decimal.
+    assert values_of("12345678") == [0x12345678]
+    assert values_of("3000000000") == [-1294967296, 3000000000]
+    assert values_of("0x100000000") == [0x100000000]
+    // Negative hex keeps all 64 bits.
+    assert values_of("-0xffffffff") == [-4294967295]
+    assert values_of("  0x10  ") == [16]
+    for bad in ["", "0x", "zz", "9223372036854775808", "0x1ffffffffffffffff", "-0x8000000000000001"] { assert values_of(bad).len() == 0 }
+}
+
+test "canonical hex is padded by width" {
+    assert canonical_hex(1) == "0x00000001"
+    assert canonical_hex(-1) == "0xffffffffffffffff"
+    assert canonical_hex(0xffffffff) == "0xffffffff"
+    assert canonical_hex(0x100000000) == "0x0000000100000000"
+}
+
+test "anchor aliases" {
+    assert descriptor_aliases("Lcom/Foo;") == ["Lcom/Foo;", "com/Foo", "com.Foo", "Lcom.Foo;"]
+    assert descriptor_aliases("[Lcom/Foo;")
+        == ["[Lcom/Foo;", "Lcom/Foo;", "[com/Foo", "com/Foo", "[com.Foo", "com.Foo", "[Lcom.Foo;", "Lcom.Foo;"]
+    assert descriptor_aliases("L;") == ["L;"]
+    assert method_aliases("com.Foo->bar(I)V") == ["Lcom/Foo;->bar(I)V", "Lcom.Foo;->bar(I)V", "com.Foo->bar(I)V"]
+    assert method_aliases("->bar(I)V") == ["->bar(I)V"]
+}
+
+test "method anchors that are prefixes" {
+    // The parenthesis keeps the name whole.
+    assert method_prefix("->name") == .Some("->name(")
+    assert method_prefix("Lfoo;->name") == .Some("Lfoo;->name(")
+    assert method_prefix("Lfoo;->name(I)").is_none()
+    assert method_prefix("Lfoo;->name(I)V") == .Some("Lfoo;->name(I)V")
+}
+
+priv fn target_problem(target: str, kind: RefKind) -> str {
+    let _ = parse_target(target, kind) catch { f => return f.message }
+    ""
+}
+
+test "reference targets" {
+    let m = parse_target("Ljava/lang/String;->length()I", .Auto)?
+    assert m.kind == .Method && m.name == "length" && m.signature == .Some("()I")
+    let f = parse_target("Lcom/x/Y;->count:I", .Field)?
+    assert f.kind == .Field && f.signature == .Some("I")
+    assert parse_target("[Lcom/x/Y;", .Type)?.kind == .Type
+    assert parse_target("Lcom/x/Y;-><init>", .Method)?.signature.is_none()
+    for bad in [
+        "", "Lcom/x/Y;->m(I)", "Lcom/x/Y;->m(V)V", "Lcom/x/Y;->m()V->x", "Lcom/x/Y;->m(I)V)", "x->m()V", "[Q", "Lcom//Y;->m()V",
+        "Lcom/x/Y;->m(I",
+    ] { assert target_problem(bad, .Auto) != "" }
+    assert target_problem("Lcom/x/Y;->count:I", .Method).ends_with("Target descriptor is field, but kind 'method' was requested.")
+    assert target_problem("Lcom/x/Y;", .All) == ""
+}
+
+test "opcode filters take names and families" {
+    let invoke = accepted_opcodes(["invoke", "IGET_OBJECT"])?
+    assert invoke[0x71] && invoke[0x54] && !invoke[0x52]
+    let reads = accepted_opcodes(["FIELD-READ"])?
+    assert reads[0x60] && reads[0x53] && !reads[0x59]
+    assert (try accepted_opcodes([" INVOKE_STATIC"])) is .Err(_)
+    assert (try accepted_opcodes(["NOT_AN_OPCODE"])) is .Err(_)
+}
+
+test "lines come from the last entry at or before an offset" {
+    let table: Vec<(u64, i64)> = [(0, 10), (4, 12), (4, 13), (9, 20)]
+    assert source_line(table, 3) == .Some(10)
+    assert source_line(table, 4) == .Some(13)
+    assert source_line(table, 100) == .Some(20)
+    assert source_line([(5, 1)], 4).is_none()
+}
+
+/// A tree over edges written as `callee<caller`.
+priv fn tree_of(edges: [str], depth: u64, limit: u64) -> CallTree {
+    build_call_tree(
+        "T", depth, limit,
+        { (m: str) -> Vec<CallEdge> =>
+            let out: Vec<CallEdge> = []
+            for e in edges {
+                let parts = e.split("<")
+                if parts[0] == m { out.push(CallEdge { caller: parts[1].clone(), index: out.len(), opcode: "invoke-static" }) }
+            }
+            out
+        },
+        { (m: str) -> Option<str> => if m == "C" { .Some("lifecycle") } else { .None } },
+    )
+}
+
+test "call trees" {
+    let labelled = tree_of(["T<A", "T<B", "A<C"], 3, 60)
+    let text = labelled.text()
+    assert text.contains("└─ B  [1] invoke-static  no callers")
+    assert text.contains("C  [0] invoke-static  entry: lifecycle")
+    assert text.starts_with("callers of T  depth 3, 2 paths, 4 nodes\n")
+
+    let cycle = tree_of(["T<A", "A<B", "B<A"], 6, 60)
+    assert cycle.nodes.len() == 4 && cycle.nodes[3].flag == .Cycle && cycle.nodes[3].label.is_none()
+
+    // X is expanded once.
+    let repeated = tree_of(["T<A", "T<B", "A<X", "B<X", "X<Y"], 6, 60)
+    assert repeated.nodes.len() == 6 && repeated.nodes[4].flag == .SeeAbove
+
+    let cut = tree_of(["T<A", "T<B", "T<D"], 2, 3)
+    assert cut.nodes.len() == 3 && cut.truncated == 1
+    // A node whose callers were cut has callers all the same.
+    assert tree_of(["T<A", "A<B"], 3, 2).nodes[1].label.is_none()
+    assert tree_of(["T<A", "A<B", "B<D"], 2, 60).nodes.len() == 3
+}
+
+test "entry points" {
+    assert classify_entry("onClick", "(Landroid/view/View;)V", ["Landroid/view/View$$OnClickListener;"]) == .Some("click listener")
+    assert classify_entry("onResume", "()V", ["La/b;", "Landroidx/fragment/app/Fragment;"]) == .Some("lifecycle")
+    assert classify_entry("query", "()V", ["Landroid/content/ContentProvider;"]) == .Some("provider")
+    assert classify_entry("run", "()V", ["Ljava/lang/Runnable;"]) == .Some("callback")
+    assert classify_entry("invoke", "()V", ["Lkotlin/jvm/functions/Function1;"]) == .Some("callback")
+    assert classify_entry("onResume", "()V", ["Ljava/lang/Object;"]).is_none()
+}
+
+priv fn test_candidate(name: str) -> MethodFeatures {
+    MethodFeatures {
+        id: "Lb7/r;->$name()Z", class: "Lb7/r;", name: name.clone(), return_type: "Z", parameters: [], access: ["public"],
+        strings: [], calls: [], reads: [], writes: [], callers: [],
+    }
+}
+
+priv fn suggested_flags(a: MethodFeatures, b: MethodFeatures) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in suggestions_for([a.clone(), b.clone()], 0) { out.push(s.flag.clone()) }
+    out
+}
+
+test "flags that tell candidates apart" {
+    let a = test_candidate("c")
+    let b = test_candidate("d")
+    assert suggested_flags(a, b) == ["--name c"]
+    a.strings = ["only_a", "shared", "trial"]
+    b.strings = ["shared", "trial_end"]
+    a.callers = ["Lm4/e;->h()V"]
+    assert suggested_flags(a, b) == ["--string only_a", "--called-by 'Lm4/e;->h()V'"]
+    // `trial` is part of the other's string, so it would select both.
+    a.strings = ["trial"]
+    a.callers = []
+    a.calls = ["Lapp/Foo;->x()V", "Ljava/lang/Object;->toString()Ljava/lang/String;"]
+    a.reads = ["Lb7/r;->e:Z"]
+    assert suggested_flags(a, b) == ["--call 'Ljava/lang/Object;->toString()Ljava/lang/String;'", "--field 'Lb7/r;->e:Z'"]
+    assert suggested_flags(test_candidate("c"), test_candidate("c")).len() == 0
+    assert shell_quote("it's") == "'it'\\''s'"
+}
+
+test "the comparison as text" {
+    let a = test_candidate("c")
+    let b = test_candidate("d")
+    a.reads = ["Lb7/r;->e:Z"]
+    b.reads = ["Lb7/r;->f:Z"]
+    a.callers = ["Lm4/e;->h()V", "Lq;->a()V", "Lq;->b()V"]
+    b.callers = ["Lq;->a()V"]
+    b.strings = ["trial_end"]
+    let lines = analyze_candidates([a, b]).text().split("\n")
+    assert lines[1] == "  Lb7/r;->c()Z   reads Lb7/r;->e:Z   3 callers"
+    assert lines[2] == "  Lb7/r;->d()Z   reads Lb7/r;->f:Z   1 caller   loads \"trial_end\""
+    assert lines[3] == "they differ by: callers, strings, fields, name"
+    assert lines[5] == "to pick Lb7/r;->d()Z: --string trial_end   or   --field 'Lb7/r;->f:Z'"
+}
+
+test "fingerprint literals and places" {
+    assert literal_equals(-1, 0xffffffff) && literal_equals(0xffffffff, -1) && !literal_equals(5, 0x100000005)
+    assert parse_filter_literal(.Str { value: " 0X10 " }) == .Some(16)
+    assert parse_filter_literal(.Str { value: "-0x10" }) == .Some(-16)
+    assert parse_filter_literal(.Str { value: "ffffffff" }) == .Some(0xffffffff)
+    assert parse_filter_literal(.Str { value: "1.5" }).is_none()
+    assert parse_filter_place(0, "within:+3")? == .Within { distance: 3 }
+    for bad in ["within:-1", "within: 3", "within:", "nearby"] { assert (try parse_filter_place(0, bad)) is .Err(_) }
+}
+
+test "fingerprint types" {
+    assert class_selector("Lcom.example.") == "Lcom/example/"
+    assert type_selector("Ljava.lang.String") == "Ljava/lang/String"
+    assert type_selector(" I ") == "I"
+    assert is_dry_run_type("[[I", false) && is_dry_run_type("V", true)
+    assert !is_dry_run_type("V", false) && !is_dry_run_type("L;", false) && !is_dry_run_type("[", false)
+    assert method_access(0x20041) == ["public", "bridge", "declared_synchronized"]
+}
+
+test "text matching" {
+    let loose = TextMatcher.new("Upgrade", false)
+    assert loose.accepts("Get UPGRADE now") && !loose.accepts("Downgrade") && !loose.accepts("Up")
+    assert !TextMatcher.new("Upgrade", true).accepts("upgrade")
+    assert TextMatcher.new("ÉCOLE", false).accepts("l'école")
+    assert TextMatcher.new("ΣΑΣ", false).accepts("ο ήχος σας")
+    assert mentions_id([9, 1, 1, 0xa4, 1, 0x13, 0x7f, 0], [0x7f1301a4])
+    assert !mentions_id([9, 9, 2, 0xa4, 1, 0x13, 0x7f, 0], [0x7f1301a4])
+}

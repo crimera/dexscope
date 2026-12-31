@@ -1,0 +1,103 @@
+namespace dex
+
+priv fn empty_dex() -> Dex {
+    Dex {
+        version: 35, strings: [], types: [], protos: [], fields: [], methods: [], handles: [], call_sites: [], classes: [],
+    }
+}
+
+priv fn code_of(insns: [u16]) -> Code {
+    Code { registers: 4, ins: 0, outs: 0, insns: insns.to_vec(), tries: [], handlers: [], debug: [] }
+}
+
+test "body insert and encode" {
+    let code = code_of([0x000e])
+    let b = Body.decode(code)?
+    assert b.len()? == 1
+    b.insert_units(0, [0u16])?
+    let out = Body.encode(mut b, empty_dex())?
+    assert out.insns.len() == 2 && out.insns[0] == 0 && out.insns[1] == 0x000e
+}
+
+test "body goto widens to goto/16" {
+    // goto +2 jumps over the nop; inserting 200 instructions before the target grows the offset.
+    let insns: Vec<u16> = [0x0228, 0, 0x000e]
+    let code = code_of(insns)
+    let b = Body.decode(code)?
+    for _ in 0..200 { b.insert_units(2, [0u16])? }
+    let out = Body.encode(mut b, empty_dex())?
+    assert out.insns.len() == 204 && out.insns[0] == 0x0029 && out.insns[1] == 203
+}
+
+test "body goto/16 widens to goto/32" {
+    let insns: Vec<u16> = [0x0029, 32767u16]
+    for _ in 0..32765 { insns.push(0) }
+    insns.push(0x000e)
+    let code = code_of(insns)
+    let b = Body.decode(code)?
+    for _ in 0..10 { b.insert_units(32766, [0u16])? }
+    let out = Body.encode(mut b, empty_dex())?
+    // Target moved past 32767, so the goto became 3 units and moved it once more.
+    assert out.insns.len() == 32779 && out.insns[0] == 0x002a && out.insns[1] == 0x800a && out.insns[2] == 0
+}
+
+test "body packed switch payload stays aligned" {
+    // switch at 0, nop at 3, payload at 4, return at 10.
+    let insns: Vec<u16> = [
+        0x002b, 4, 0,
+        0,
+        0x0100, 1, 5, 0, 10, 0,
+        0x000e,
+    ]
+    let code = code_of(insns)
+    let b = Body.decode(code)?
+    let out = Body.encode(mut b, empty_dex())?
+    assert out.insns.len() == 11
+    for i in 0..out.insns.len() { assert out.insns[i] == code.insns[i] }
+    // A non-nop inserted before the payload needs another alignment nop.
+    let b2 = Body.decode(code)?
+    b2.insert_units(2, [0x000e])?
+    let out2 = Body.encode(mut b2, empty_dex())?
+    assert out2.insns.len() == 13
+    assert out2.insns[4] == 0x000e && out2.insns[5] == 0 && out2.insns[6] == 0x0100
+}
+
+test "body sparse switch payload stays aligned" {
+    // switch at 0, nop at 3, sparse payload at 4, return at 10.
+    let insns: Vec<u16> = [
+        0x002c, 4, 0,
+        0,
+        0x0200, 1, 7, 0, 10, 0,
+        0x000e,
+    ]
+    let code = code_of(insns)
+    let b = Body.decode(code)?
+    let out = Body.encode(mut b, empty_dex())?
+    assert out.insns.len() == 11
+    for i in 0..out.insns.len() { assert out.insns[i] == code.insns[i] }
+    // A nop inserted before the payload is dropped again when it over-aligns it.
+    let b2 = Body.decode(code)?
+    b2.insert_units(2, [0u16])?
+    let out2 = Body.encode(mut b2, empty_dex())?
+    assert out2.insns.len() == 11
+    for i in 0..out2.insns.len() { assert out2.insns[i] == code.insns[i] }
+}
+
+test "body try ranges move after insertions" {
+    let insns: Vec<u16> = [0x000e, 0x000e, 0x000e, 0x000e]
+    let code = Code {
+        registers: 4, ins: 0, outs: 0, insns,
+        tries: [Try { start: 1, count: 2, handler: 0 }],
+        handlers: [Handler { catches: [Catch { ty: 0, addr: 2 }], catch_all: NO_INDEX }],
+        debug: [],
+    }
+    let b = Body.decode(code)?
+    // Insert before the try and again inside it.
+    b.insert_units(0, [0u16])?
+    b.insert_units(3, [0u16])?
+    let out = Body.encode(mut b, empty_dex())?
+    assert out.insns.len() == 6
+    assert out.tries.len() == 1 && out.tries[0].start == 2 && out.tries[0].count == 3
+    assert out.handlers[0].catches[0].addr == 4
+}
+

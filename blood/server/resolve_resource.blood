@@ -1,0 +1,810 @@
+namespace server
+
+@derive(Copy, Eq)
+priv enum LookupBy { Auto, Value, Name, Id }
+
+@derive(Copy, Eq)
+priv enum MatchMode { Contains, Exact, Prefix, Regex }
+
+priv fn lookup_by(value: Option<str>) -> LookupBy fails { Failure } {
+    let .Some(name) = value else { return .Auto }
+    match full_lower(name).replace("-", "_") {
+        "auto" => .Auto
+        "value" => .Value
+        "name" => .Name
+        "id" => .Id
+        _ => fail failure("INVALID_ARGUMENT", "Invalid By value '$name'.", "Use one of: auto, value, name, id.")
+    }
+}
+
+priv fn match_mode(value: Option<str>, otherwise: MatchMode) -> MatchMode fails { Failure } {
+    let .Some(name) = value else { return otherwise }
+    match full_lower(name).replace("-", "_") {
+        "contains" => .Contains
+        "exact" => .Exact
+        "prefix" => .Prefix
+        "regex" => .Regex
+        _ => fail failure("INVALID_ARGUMENT", "Invalid MatchMode value '$name'.", "Use one of: contains, exact, prefix, regex.")
+    }
+}
+
+/// How resources are looked up, by any of the plain queries.
+priv struct Lookup { by: LookupBy, mode: MatchMode, kind: Option<str>, limit: u64 }
+
+/// What to look for, once the arguments are checked.
+priv enum ResourceRequest {
+    One { query: str, how: Lookup },
+    Many { queries: Vec<str>, how: Lookup },
+    Values { query: str, flatten: bool },
+    References { query: str },
+    Search { value: str, kind: Option<str> },
+}
+
+pub fn resolve_resource(_ctx: Ctx, args: Args) -> Answer needs { std.sys.Fs } fails { Failure } {
+    let apk = args.required_string(["apk"])?
+    let request = resource_request(args)?
+    match request {
+        .Values { query, .. } | .References { query } => check_detail_query(query)?
+        .Search { value, kind } => check_value_search(value, kind)?
+        _ => {}
+    }
+    with_arsc(apk) { a, zip => try resource_answer(a, zip, apk, request) }?
+}
+
+priv fn resource_answer(a: Arsc, zip: ZipFile, apk: str, request: ResourceRequest) -> Answer fails { Failure } {
+    try {
+        match request {
+            .One { query, how } => single_answer(a, apk, query, how)?
+            .Many { queries, how } => batch_answer(a, apk, queries, how)?
+            .Values { query, flatten } => values_answer(a, apk, query, flatten)?
+            .References { query } => references_answer(a, zip, apk, query)?
+            .Search { value, kind } => search_answer(a, apk, value, kind)?
+        }
+    } catch {
+        ResBad { what } => fail table_failed(what)
+        _ => ?
+    }
+}
+
+priv fn resource_request(args: Args) -> ResourceRequest fails { Failure } {
+    let operation = args.optional_string(["operation"])?
+    if operation is .Some(name) {
+        match full_lower(name) {
+            "values" => {
+                let query = args.required_string(["target", "query", "resource"])?
+                return .Values { query, flatten: args.bool("flatten", false)? }
+            }
+            "references" | "refs" => return .References { query: args.required_string(["target", "query", "resource"])? }
+            "search" => {
+                let value = args.required_string(["value", "query"])?
+                return .Search { value, kind: args.optional_string(["type"])? }
+            }
+            _ => fail failure(
+                "INVALID_ARGUMENT", "Unknown resource operation '$name'.",
+                "Use res values, res refs, or res search; omit operation for legacy resource lookup.",
+            )
+        }
+    }
+    let by = lookup_by(args.optional_string(["by"])?)?
+    let kind = args.optional_string(["type"])?
+    let limit = args.int("limit", 25)?
+    if !args.has("queries") {
+        let query = args.required_string(["query", "resource"])?
+        let mode = match_mode(args.optional_string(["match_mode"])?, .Contains)?
+        check_limit(limit)?
+        return .One { query, how: Lookup { by, mode, kind, limit: limit.to_u64() } }
+    }
+    if args.has("query") || args.has("resource") {
+        fail failure("INVALID_ARGUMENT", "Provide either query or queries, not both.", "Send one query string or a queries array.")
+    }
+    let queries = args.string_list("queries")?
+    let mode = match_mode(args.optional_string(["match_mode"])?, .Exact)?
+    if queries.len() == 0 {
+        fail failure(
+            "INVALID_ARGUMENT", "queries must contain at least one resource query.",
+            "Provide one or more visible texts, resource names, or resource IDs.",
+        )
+    }
+    check_limit(limit)?
+    .Many { queries, how: Lookup { by, mode, kind, limit: limit.to_u64() } }
+}
+
+priv fn check_limit(limit: i32) -> () fails { Failure } {
+    if limit < 1 || limit > 100 {
+        fail failure("INVALID_ARGUMENT", "limit must be between 1 and 100.", "Use a limit within the documented range.")
+    }
+}
+
+priv fn batch_answer(a: Arsc, apk: str, queries: [str], how: Lookup) -> Answer fails { ResBad, Failure } {
+    let found: Vec<Resource> = []
+    let unmapped: Vec<str> = []
+    for query in queries {
+        let hits = lookup_resources(a, apk, query, how) catch {
+            Failure { code, .. } if code == "INVALID_RESOURCE_ID" => []
+            _ => ?
+        }
+        if hits.len() == 0 { unmapped.push(query.clone()) }
+        for hit in move hits { found.push(hit) }
+    }
+    let o = Obj.new()
+    o.text("apk", apk)
+    o.json("results", resources_json(found))
+    o.texts("unmapped", unmapped)
+    Answer { json: o.done(), text: resources_text(found) }
+}
+
+priv fn single_answer(a: Arsc, apk: str, query: str, how: Lookup) -> Answer fails { ResBad, Failure } {
+    let found = lookup_resources(a, apk, query, how)?
+    let o = Obj.new()
+    o.text("query", query)
+    o.text("by", match how.by {
+        .Auto => "auto"
+        .Value => "value"
+        .Name => "name"
+        .Id => "id"
+    })
+    o.text("match_mode", match how.mode {
+        .Contains => "contains"
+        .Exact => "exact"
+        .Prefix => "prefix"
+        .Regex => "regex"
+    })
+    o.json("resources", resources_json(found))
+    Answer { json: o.done(), text: resources_text(found) }
+}
+
+priv struct Resource { id: u32, kind: str, name: str, package: str, values: Vec<str> }
+
+priv fn resources_json(found: [Resource]) -> str {
+    let items: Vec<str> = []
+    for i in 0..found.len() {
+        let o = resource_head(found[i].id, found[i].kind, found[i].name, found[i].package)
+        o.texts("values", found[i].values)
+        items.push(o.done())
+    }
+    array(items)
+}
+
+/// The members every listed resource starts with.
+priv fn resource_head(id: u32, kind: str, name: str, package: str) -> Obj {
+    let o = Obj.new()
+    o.text("hex_id", hex_id(id))
+    o.int("id", id.to_i32().to_i64())
+    o.text("type", kind)
+    o.text("name", name)
+    o.text("package", package)
+    o
+}
+
+priv fn resources_text(found: [Resource]) -> str {
+    if found.len() == 0 { return "NO_MATCH" }
+    let out = ""
+    for i in 0..found.len() {
+        if i > 0 { out.push("\n") }
+        out.push("${hex_id(found[i].id)} ${found[i].package}:${found[i].kind}/${found[i].name}")
+        let values = std.text.join(found[i].values, " | ")
+        if values != "" { out.push(" = $values") }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Values.
+
+/// A value as text. For a reference, `text` is its label and `resolved` what it leads to.
+pub struct Rendered { pub text: str, pub reference: bool, pub resolved: Option<str>, pub status: str }
+
+priv fn literal_value(text: str) -> Rendered { Rendered { text: text.clone(), reference: false, resolved: .None, status: "literal" } }
+
+/// Whether two texts are equal ignoring case, one character at a time.
+pub fn equals_ignore_case(a: str, b: str) -> bool {
+    if a == b { return true }
+    if std.bytes.is_ascii(a) && std.bytes.is_ascii(b) { return std.text.eq_ignore_ascii_case(a, b) }
+    let i: u64 = 0
+    let k: u64 = 0
+    while i < a.len() && k < b.len() {
+        let x = std.text.decode_char(a, i)
+        let y = std.text.decode_char(b, k)
+        i = i + x.len
+        k = k + y.len
+        if x.c == y.c { continue }
+        let upper = std.text.upper_char(x.c)
+        let other = std.text.upper_char(y.c)
+        if upper != other && std.text.lower_char(upper) != std.text.lower_char(other) { return false }
+    }
+    i == a.len() && k == b.len()
+}
+
+/// Orders texts by UTF-16 code unit, as Java does. That is byte order, except that characters outside
+/// the basic plane come before U+E000 to U+FFFF.
+pub fn cmp_utf16(a: str, b: str) -> std.Ordering {
+    let x: [u8] = a
+    let y: [u8] = b
+    let at = std.bytes.common_prefix_len(x, y)
+    if at < x.len() && at < y.len() {
+        if x[at] >= 0xf0 && (y[at] == 0xee || y[at] == 0xef) { return .Less }
+        if y[at] >= 0xf0 && (x[at] == 0xee || x[at] == 0xef) { return .Greater }
+    }
+    std.bytes.cmp(x, y)
+}
+
+/// `type/name` after `prefix`, or the id when either is unknown.
+priv fn resource_label(a: Arsc, id: u32, prefix: str) -> str fails { ResBad } {
+    if a.exists(id) { if a.type_name(id)? is .Some(kind) { if a.name(id)? is .Some(name) { return "$prefix$kind/$name" } } }
+    "$prefix${hex_id(id)}"
+}
+
+/// The entry of `id` that fits `config` best, else the first.
+priv fn matching_entry(a: Arsc, id: u32, config: [u8]) -> Option<ConfigEntry> fails { ResBad } {
+    let entries = a.entries(id)?
+    if entries.len() == 0 { return .None }
+    let local = has_region(config)
+    let found = find_matching(a, entries, config, !local)
+    if found.is_none() && local { found = find_matching(a, entries, without_region(config), true) }
+    .Some(entries[found ?? 0])
+}
+
+priv fn find_matching(a: Arsc, entries: [ConfigEntry], config: [u8], or_default: bool) -> Option<u64> {
+    let otherwise: Option<u64> = .None
+    let close: Option<u64> = .None
+    let any = is_default_config(config)
+    for i in 0..entries.len() {
+        let own = a.config(entries[i])
+        if same_config(config, own) { return .Some(i) }
+        if close.is_some() { continue }
+        if any || more_specific(own, config) {
+            close = .Some(i)
+        } else if or_default && otherwise.is_none() && is_default_config(own) {
+            otherwise = .Some(i)
+        }
+    }
+    if close.is_some() { close } else { otherwise }
+}
+
+/// The names of these ids are the properties of an attribute, not its enum or flag names.
+priv fn is_attribute_property(id: u32) -> bool { id >= 0x01000000 && id <= 0x01000009 }
+
+/// The value of a style item. Integers read as the attribute's enum or flag names.
+priv fn render_item(a: Arsc, item: BagItem, config: [u8], owner: u64) -> Rendered fails { ResBad } {
+    if item.value.kind == 0x10 || item.value.kind == 0x11 {
+        if is_attribute_property(item.name) { fail layout_error() }
+        if attribute_names(a, item.name, item.value.data)? is .Some(text) { return literal_value(text) }
+    }
+    render_value(a, item.value, config, owner)?
+}
+
+/// The enum or flag names attribute `id` gives `data`.
+priv fn attribute_names(a: Arsc, id: u32, data: u32) -> Option<str> fails { ResBad } {
+    if !a.exists(id) { return .None }
+    let entries = a.entries(id)?
+    if entries.len() == 0 { return .None }
+    let e = entries[0]
+    for other in entries {
+        if is_default_config(a.config(other)) {
+            e = other
+            break
+        }
+    }
+    if !e.entry.complex { return .None }
+    let format: Option<u32> = .None
+    let items: Vec<BagItem> = []
+    for i in 0..e.entry.count {
+        let item = a.item(e, i)
+        if item.name == 0x01000000 && format.is_none() { format = .Some(item.value.data) }
+        if !is_attribute_property(item.name) { items.push(item) }
+    }
+    let .Some(formats) = format else { return .None }
+    let found: Vec<BagItem> = []
+    if (formats & 0x20000) != 0 {
+        found = flags_of(items, data)
+    } else {
+        for item in items {
+            if item.value.data == data {
+                found.push(item)
+                break
+            }
+        }
+    }
+    if found.len() == 0 { return .None }
+    let out = ""
+    for i in 0..found.len() {
+        let name: Option<str> = if a.exists(found[i].name) { a.name(found[i].name)? } else { .None }
+        let .Some(text) = name else { return .None }
+        if i > 0 { out.push("|") }
+        out.push(text)
+    }
+    .Some(out)
+}
+
+/// The flags that make up `data`. A flag takes the place of one it covers, and is left out when a
+/// flag already found covers it.
+priv fn flags_of(items: [BagItem], data: u32) -> Vec<BagItem> {
+    let out: Vec<BagItem> = []
+    for item in items {
+        let flag = item.value.data
+        if (data & flag) != flag { continue }
+        if data == flag { return [item] }
+        let slot: Option<u64> = .Some(out.len())
+        for i in 0..out.len() {
+            let have = out[i].value.data
+            if have != 0 && (have & flag) == flag {
+                slot = .None
+                break
+            }
+            if (have & flag) == have {
+                slot = .Some(i)
+                break
+            }
+        }
+        let .Some(at) = slot else { continue }
+        if at == out.len() { out.push(item) } else { out[at] = item }
+    }
+    out
+}
+
+/// `owner` is the package whose string pool the value uses.
+priv fn render_value(a: Arsc, value: ResValue, config: [u8], owner: u64) -> Rendered fails { ResBad } {
+    if is_reference_kind(value.kind) { return follow_reference(a, value.data, config)? }
+    if value.kind == 2 || value.kind == 8 {
+        return Rendered { text: resource_label(a, value.data, "?")?, reference: false, resolved: .None, status: "attribute" }
+    }
+    literal_value(literal_text(a, value, owner)?)
+}
+
+priv fn follow_reference(a: Arsc, first: u32, config: [u8]) -> Rendered fails { ResBad } {
+    let out = Rendered { text: resource_label(a, first, "@")?, reference: true, resolved: .None, status: "cycle" }
+    let seen: Vec<u32> = []
+    let id = first
+    while !seen.contains(id) {
+        seen.push(id)
+        out.status = "missing"
+        if !a.exists(id) {
+            out.resolved = .Some("@${hex_id(id)}")
+            return out
+        }
+        let .Some(e) = matching_entry(a, id, config)? else {
+            out.resolved = .Some(resource_label(a, id, "@")?)
+            return out
+        }
+        if e.entry.complex {
+            out.status = "complex"
+            out.resolved = .Some(resource_label(a, id, "@")?)
+            return out
+        }
+        if !is_reference_kind(e.entry.value.kind) {
+            out.status = "resolved"
+            out.resolved = .Some(render_value(a, e.entry.value, config, e.owner)?.text.clone())
+            return out
+        }
+        id = e.entry.value.data
+        out.status = "cycle"
+    }
+    out
+}
+
+priv fn literal_text(a: Arsc, value: ResValue, owner: u64) -> str fails { ResBad } {
+    let data = value.data
+    match value.kind {
+        0 => if data == 1 { "@empty" } else { "@null" }
+        3 => a.string_xml(owner, data)? ?? "(unknown)"
+        0x1c | 0x1d | 0x1e | 0x1f => "#${hex_text(argb_of(value).to_u64(), 8)}"
+        _ => scalar_text(value) ?? "(unknown)"
+    }
+}
+
+/// A color value as ARGB.
+priv fn argb_of(value: ResValue) -> u32 {
+    let data = value.data
+    // Each short digit is doubled.
+    let short = (((data >> 8) & 15) * 0x110000) | (((data >> 4) & 15) * 0x1100) | ((data & 15) * 0x11)
+    match value.kind {
+        0x1d => data | 0xff000000
+        0x1e => short | (((data >> 12) & 15) * 0x11000000)
+        0x1f => short | 0xff000000
+        _ => data
+    }
+}
+
+/// The strings of a resource in every configuration, following references.
+priv fn string_values(a: Arsc, id: u32) -> Vec<str> fails { ResBad } {
+    let out: Vec<str> = []
+    for e in a.entries(id)? { push_strings(a, e, mut out, 0)? }
+    out
+}
+
+priv fn push_strings(a: Arsc, e: ConfigEntry, mut out: Vec<str>, depth: u32) -> () fails { ResBad } {
+    if e.entry.complex { return }
+    let value = e.entry.value
+    if !is_known_kind(value.kind) { fail layout_error() }
+    if value.kind == VALUE_STRING {
+        if a.string_xml(e.owner, value.data)? is .Some(text) { out.push(text) }
+        return
+    }
+    if !is_reference_kind(value.kind) && value.kind != 2 && value.kind != 8 { return }
+    if depth > 32 { fail layout_error() }
+    let targets: Vec<ConfigEntry> = []
+    let seen: Vec<u32> = []
+    push_targets(a, value.data, mut seen, mut targets)?
+    for target in targets { push_strings(a, target, mut out, depth + 1)? }
+}
+
+/// The entries `id` leads to through plain references.
+priv fn push_targets(a: Arsc, id: u32, mut seen: Vec<u32>, mut out: Vec<ConfigEntry>) -> () fails { ResBad } {
+    if id == 0 || seen.contains(id) { return }
+    seen.push(id)
+    if !a.exists(id) { return }
+    for e in a.entries(id)? {
+        if !e.entry.complex && e.entry.value.kind == 1 { push_targets(a, e.entry.value.data, mut seen, mut out)? } else { out.push(e) }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Lookup by id, name, or value.
+
+priv enum ResourceMatcher {
+    Contains { text: str },
+    Exact { text: str },
+    Prefix { text: str },
+    /// Java's `\w` and case folding are ASCII, so most patterns run without Unicode.
+    Bytes { matcher: regex.Matcher },
+    Compat { matcher: CompatRegex },
+}
+
+priv fn resource_matcher(query: str, mode: MatchMode) -> ResourceMatcher fails { Failure } {
+    match mode {
+        .Contains => .Contains { text: full_lower(query) }
+        .Exact => .Exact { text: full_lower(query) }
+        .Prefix => .Prefix { text: full_lower(query) }
+        .Regex => {
+            let plain = try regex.Matcher.compile("(?i)$query", unicode: false, budget: .Runtime)
+            if move plain is .Ok(matcher) { return .Bytes { matcher } }
+            let matcher = CompatRegex.new(query, true) catch {
+                BadPattern { message } => {
+                    let parts = message.split("': ")
+                    let lines = parts[parts.len() - 1].split("\n")
+                    fail failure(
+                        "INVALID_ARGUMENT", "query is not a valid regular expression: ${lines[0]}",
+                        "Correct the regular expression or use contains, exact, or prefix matching.",
+                    )
+                }
+            }
+            .Compat { matcher }
+        }
+    }
+}
+
+priv fn ResourceMatcher.accepts(m: ResourceMatcher, text: str) -> bool {
+    match m {
+        .Contains { text: query } => full_lower(text).contains(query)
+        .Exact { text: query } => full_lower(text) == query
+        .Prefix { text: query } => full_lower(text).starts_with(query)
+        .Bytes { matcher } => regex.is_match(matcher, text)
+        .Compat { matcher } => matcher.is_match(text)
+    }
+}
+
+priv fn lookup_resources(a: Arsc, apk: str, query: str, how: Lookup) -> Vec<Resource> fails { ResBad, Failure } {
+    let by = if how.by == .Auto { detect_lookup(query) } else { how.by }
+    let matcher = resource_matcher(query, how.mode)?
+    let out: Vec<Resource> = []
+    if by == .Id {
+        let .Some(id) = parse_resource_id(query) else { fail invalid_resource_id(query, apk) }
+        if !a.exists(id) { fail invalid_resource_id(query, apk) }
+        if has_type(a, id, how.kind)? { out.push(resource_of(a, id, apk, unique_values(a, id)?)?) }
+        return out
+    }
+    for id in a.ids() {
+        if out.len() >= how.limit { break }
+        if !has_type(a, id, how.kind)? { continue }
+        if by == .Name {
+            if a.name(id)? is .Some(name) { if matcher.accepts(name) { out.push(resource_of(a, id, apk, unique_values(a, id)?)?) } }
+            continue
+        }
+        let values: Vec<str> = []
+        for value in string_values(a, id)? { if matcher.accepts(value) && !values.contains(value) { values.push(value.clone()) } }
+        if values.len() > 0 && a.name(id)?.is_some() { out.push(resource_of(a, id, apk, move values)?) }
+    }
+    out
+}
+
+priv fn has_type(a: Arsc, id: u32, kind: Option<str>) -> bool fails { ResBad } {
+    let .Some(wanted) = kind else { return true }
+    if a.type_name(id)? is .Some(own) { equals_ignore_case(wanted, own) } else { false }
+}
+
+priv fn unique_values(a: Arsc, id: u32) -> Vec<str> fails { ResBad } {
+    let out: Vec<str> = []
+    for value in string_values(a, id)? { if !out.contains(value) { out.push(value.clone()) } }
+    out
+}
+
+priv fn resource_of(a: Arsc, id: u32, apk: str, move values: Vec<str>) -> Resource fails { ResBad, Failure } {
+    let recovery = "Replace or re-obtain the APK with a complete resources.arsc table."
+    let .Some(name) = a.name(id)? else {
+        fail failure("RESOURCE_PARSE_FAILED", "Resource entry in APK '$apk' does not have a defined name.", recovery)
+    }
+    let .Some(kind) = a.type_name(id)? else {
+        fail failure("RESOURCE_PARSE_FAILED", "Resource '$name' in APK '$apk' does not have a defined type.", recovery)
+    }
+    Resource { id, kind, name, package: a.package_name(id), values }
+}
+
+priv fn find_text_at(text: str, what: str) -> Option<u64> { .Some(text.find(what) catch { NotFound {} => return .None }) }
+
+priv fn all_hex(text: str) -> bool {
+    let b: [u8] = text
+    for c in b { if !std.text.is_ascii_hexdigit(c) { return false } }
+    b.len() > 0
+}
+
+priv fn has_hex_prefix(text: str) -> bool { text.len() >= 2 && text.byte(0) == '0' && (text.byte(1) == 'x' || text.byte(1) == 'X') }
+
+/// Whether the text is a number that fits in 32 bits, signed or unsigned.
+priv fn id_number(text: str) -> Option<u32> {
+    let .Some(n) = parse_i64(text) else { return .None }
+    if n < -2147483648 || n > 0xffffffff { .None } else { .Some(n.to_u32()) }
+}
+
+/// What an `auto` query is: an id, a name, or a value.
+priv fn detect_lookup(query: str) -> LookupBy {
+    if has_hex_prefix(query) || (query.len() == 8 && all_hex(query)) || id_number(query).is_some() { return .Id }
+    let b: [u8] = query
+    for c in b { if !std.text.is_ascii_alnum(c) && c != '_' && c != '.' { return .Value } }
+    if b.len() == 0 { .Value } else { .Name }
+}
+
+priv fn invalid_resource_id(query: str, apk: str) -> Failure {
+    failure(
+        "INVALID_RESOURCE_ID", "Resource ID '$query' is not a valid 32-bit resource identifier in APK '$apk'.",
+        "Verify the hex ID or search by resource name instead.",
+    )
+}
+
+priv fn parse_resource_id(query: str) -> Option<u32> {
+    if !has_hex_prefix(query) && !(query.len() == 8 && all_hex(query)) { return id_number(query) }
+    let digits = query.clone()
+    if digits.starts_with("0x") { digits = digits[2..].clone() }
+    if digits.starts_with("0X") { digits = digits[2..].clone() }
+    if !all_hex(digits) { return .None }
+    let out: u64 = 0
+    for i in 0..digits.len() {
+        out = out * 16 + hex_digit(digits.byte(i))
+        if out > 0xffffffff { return .None }
+    }
+    .Some(out.to_u32())
+}
+
+priv fn hex_digit(c: u8) -> u64 { (if c <= '9' { c - '0' } else { (c | 0x20) - 'a' + 10 }).to_u64() }
+
+// ---------------------------------------------------------------------------------------------
+// The `values` operation.
+
+/// The ids a `values` or `references` query names.
+priv fn target_resources(a: Arsc, query: str, apk: str) -> Vec<u32> fails { ResBad, Failure } {
+    let wanted = trim_space(query)
+    if wanted.starts_with("@") { wanted = wanted[1..].clone() }
+    if find_text_at(wanted, ":") is .Some(at) { wanted = wanted[at + 1..].clone() }
+    if wanted == "" {
+        fail failure(
+            "INVALID_ARGUMENT", "resource query must not be empty.",
+            "Provide a resource ID, name, or type/name such as color/igds_prism_black.",
+        )
+    }
+    if has_hex_prefix(wanted) || (wanted.len() == 8 && all_hex(wanted)) || parse_i64(wanted).is_some() {
+        let .Some(id) = parse_resource_id(wanted) else { fail invalid_resource_id(wanted, apk) }
+        if !a.exists(id) {
+            fail failure(
+                "INVALID_RESOURCE_ID", "Resource ID '$query' is not present in APK '$apk'.",
+                "Verify the ID or search by a resource name such as color/igds_prism_black.",
+            )
+        }
+        return [id]
+    }
+    let kind: Option<str> = .None
+    let name = wanted.clone()
+    if find_text_at(wanted, "/") is .Some(at) {
+        kind = .Some(wanted[0..at].clone())
+        name = wanted[at + 1..].clone()
+    }
+    let out: Vec<u32> = []
+    for id in a.ids() {
+        if a.name(id)? is .Some(own) { if equals_ignore_case(name, own) && has_type(a, id, kind)? { out.push(id) } }
+    }
+    if out.len() == 0 {
+        fail failure(
+            "RESOURCE_NOT_FOUND", "Resource '$query' was not found in APK '$apk'.", "Check the resource name or use its numeric ID.",
+        )
+    }
+    out.sort_by { (x: u32, y: u32) -> std.Ordering => x.to_i32().cmp(y.to_i32()) }
+    out
+}
+
+priv fn is_style(a: Arsc, id: u32) -> bool fails { ResBad } { has_type(a, id, .Some("style"))? }
+
+priv struct StyleItem { name: str, id: u32, value: Rendered, inherited: bool }
+
+/// The place of a layout packed into the app's own bundle of layouts.
+priv struct LayoutPart { offset: str, size: str, crc: str }
+
+priv struct Configuration {
+    label: str,
+    value: Rendered,
+    parent: Option<str>,
+    items: Vec<StyleItem>,
+    part: Option<LayoutPart>,
+}
+
+priv struct Detailed { id: u32, kind: str, name: str, package: str, configurations: Vec<Configuration> }
+
+/// Reads `L|<offset>|<size>|<crc>`, all hexadecimal.
+priv fn layout_part(value: str) -> Option<LayoutPart> {
+    if !value.starts_with("L|") && !value.starts_with("l|") { return .None }
+    let parts = value[2..].clone().split("|")
+    if parts.len() != 3 { return .None }
+    for part in parts { if !all_hex(part) { return .None } }
+    let upper = [std.text.ascii_upper_str(part) for part in parts]
+    .Some(LayoutPart { offset: "0x${upper[0]}", size: "0x${upper[1]}", crc: "0x${upper[2]}" })
+}
+
+priv fn values_answer(a: Arsc, apk: str, query: str, flatten: bool) -> Answer fails { ResBad, Failure } {
+    let found: Vec<Detailed> = []
+    for id in target_resources(a, query, apk)? { found.push(detailed_resource(a, id, flatten)?) }
+    let items: Vec<str> = []
+    for i in 0..found.len() {
+        let o = resource_head(found[i].id, found[i].kind, found[i].name, found[i].package)
+        let configurations: Vec<str> = []
+        for k in 0..found[i].configurations.len() { configurations.push(configuration_json(found[i].configurations[k])) }
+        o.json("configurations", array(configurations))
+        items.push(o.done())
+    }
+    let o = Obj.new()
+    o.text("operation", "values")
+    o.text("apk", apk)
+    o.text("query", query)
+    o.bool("flatten_style", flatten)
+    o.json("resources", array(items))
+    Answer { json: o.done(), text: values_text(found) }
+}
+
+/// Adds the value of a configuration or style item.
+pub fn Rendered.add_to(v: Rendered, mut o: Obj) {
+    o.text("value", v.text)
+    if v.reference { o.text("reference", v.text) } else { o.null("reference") }
+    o.opt_text("resolved_value", v.resolved)
+}
+
+priv fn configuration_json(c: Configuration) -> str {
+    let items: Vec<str> = []
+    for i in 0..c.items.len() {
+        let o = Obj.new()
+        o.text("attribute", c.items[i].name)
+        o.text("id", hex_id(c.items[i].id))
+        c.items[i].value.add_to(mut o)
+        o.text("resolution_status", c.items[i].value.status)
+        o.bool("inherited", c.items[i].inherited)
+        items.push(o.done())
+    }
+    let o = Obj.new()
+    o.text("configuration", c.label)
+    c.value.add_to(mut o)
+    o.text("resolution_status", c.value.status)
+    o.opt_text("parent", c.parent)
+    o.json("items", array(items))
+    if c.part is .Some(part) {
+        let p = Obj.new()
+        p.text("bundle_asset", "assets/layouts.bin.xz")
+        p.text("compression", "xz")
+        p.text("payload_format", "Android binary XML")
+        p.text("offset", part.offset)
+        p.text("size", part.size)
+        p.text("crc16", part.crc)
+        o.json("file_encoding", p.done())
+    } else { o.null("file_encoding") }
+    o.done()
+}
+
+priv fn detailed_resource(a: Arsc, id: u32, flatten: bool) -> Detailed fails { ResBad } {
+    let out = Detailed {
+        id, kind: a.type_name(id)? ?? "<unknown>", name: a.name(id)? ?? "<unnamed>", package: a.package_name(id), configurations: [],
+    }
+    let style = is_style(a, id)?
+    let layout = equals_ignore_case(out.kind, "layout")
+    for e in a.entries(id)? {
+        let config = a.config(e)
+        let c = Configuration { label: "", value: literal_value("(complex)"), parent: .None, items: [], part: .None }
+        c.value.status = "complex"
+        if style {
+            if !e.entry.complex { fail layout_error() }
+            let parent = e.entry.parent
+            if parent != 0 {
+                let name: Option<str> = if a.exists(parent) { a.name(parent)? } else { .None }
+                c.parent = .Some(name ?? hex_id(parent))
+            }
+            c.value.text = "(style)"
+            c.value.status = "style"
+        } else if !e.entry.complex {
+            c.value = render_value(a, e.entry.value, config, e.owner)?
+            if layout { c.part = layout_part(c.value.text) }
+        }
+        if style { c.items = style_items(a, e, config, flatten)? }
+        c.label = config_label(config)?
+        out.configurations.push(move c)
+    }
+    out.configurations.sort_by { (x: Configuration, y: Configuration) -> std.Ordering => cmp_utf16(x.label, y.label) }
+    out
+}
+
+/// A style item, whether it comes from a parent, and the package its strings are in.
+@derive(Copy)
+priv struct StyleSlot { item: BagItem, inherited: bool, owner: u64 }
+
+/// Adds the items of a style, after those of its parents when flattening. A later item replaces an
+/// earlier one of the same attribute in place.
+priv fn push_style_items(
+    a: Arsc, style: ConfigEntry, inherited: bool, config: [u8], flatten: bool, mut seen: Vec<u32>, mut out: Vec<StyleSlot>,
+) -> () fails { ResBad } {
+    if seen.contains(style.id) { return }
+    seen.push(style.id)
+    if !style.entry.complex { fail layout_error() }
+    let parent = style.entry.parent
+    if flatten && parent != 0 && a.exists(parent) {
+        if matching_entry(a, parent, config)? is .Some(above) {
+            if is_style(a, above.id)? { push_style_items(a, above, true, config, flatten, mut seen, mut out)? }
+        }
+    }
+    for i in 0..style.entry.count {
+        let slot = StyleSlot { item: a.item(style, i), inherited, owner: style.owner }
+        let at: u64 = 0
+        while at < out.len() && out[at].item.name != slot.item.name { at = at + 1 }
+        if at == out.len() { out.push(slot) } else { out[at] = slot }
+    }
+}
+
+priv fn style_items(a: Arsc, style: ConfigEntry, config: [u8], flatten: bool) -> Vec<StyleItem> fails { ResBad } {
+    let slots: Vec<StyleSlot> = []
+    let seen: Vec<u32> = []
+    push_style_items(a, style, false, config, flatten, mut seen, mut slots)?
+    let out: Vec<StyleItem> = []
+    for s in slots {
+        let id = s.item.name
+        out.push(StyleItem { name: attribute_name(a, id)?, id, value: render_item(a, s.item, config, s.owner)?, inherited: s.inherited })
+    }
+    out.sort_by { (x: StyleItem, y: StyleItem) -> std.Ordering => cmp_utf16(x.name, y.name) }
+    out
+}
+
+/// The name of an attribute, or its id in the form unnamed attributes print.
+priv fn attribute_name(a: Arsc, id: u32) -> str fails { ResBad } {
+    if a.exists(id) { if a.name(id)? is .Some(name) { return name.clone() } }
+    if id == 0 { return hex_id(0) }
+    if (id & 0xff0000) == 0 || (id & 0xff000000) == 0 { fail layout_error() }
+    "r${hex_id(id)}"
+}
+
+priv fn values_text(found: [Detailed]) -> str {
+    if found.len() == 0 { return "NO_MATCH" }
+    let out = ""
+    for i in 0..found.len() {
+        if i > 0 { out.push("\n") }
+        out.push("${hex_id(found[i].id)} ${found[i].package}:${found[i].kind}/${found[i].name}")
+        for k in 0..found[i].configurations.len() {
+            let c = found[i].configurations[k]
+            out.push("\n  ${c.label} = ${c.value.shown()}")
+            if c.parent is .Some(parent) { out.push(" parent=$parent") }
+            if c.part is .Some(part) {
+                out.push(" [binary XML payload in assets/layouts.bin.xz; XZ compressed; offset=${part.offset} size=${part.size} crc16=${part.crc}]")
+            }
+            for n in 0..c.items.len() {
+                let item = c.items[n]
+                out.push("\n    ${if item.inherited { "(inherited) " } else { "" }}${item.name}(${hex_id(item.id)}) = ${item.value.shown()}")
+            }
+        }
+    }
+    out
+}
+
+/// The value, and what a reference leads to.
+pub fn Rendered.shown(v: Rendered) -> str {
+    if v.reference { if v.resolved is .Some(resolved) { return "${v.text} -> $resolved" } }
+    v.text.clone()
+}

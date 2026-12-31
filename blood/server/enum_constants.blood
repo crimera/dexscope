@@ -1,0 +1,206 @@
+namespace server
+
+/// `enum`: the constants of an enum class by ordinal. Names and ordinals come from the constructor
+/// calls in the class initializer, so enums with obfuscated fields resolve too.
+pub fn enum_constants(ctx: Ctx, args: Args) -> Answer needs { std.sys.Fs } fails { Failure } {
+    let apk = args.required_string(["apk"])?
+    let descriptor = class_descriptor_argument(args)?
+    if !descriptor.starts_with("L") || !descriptor.ends_with(";") || descriptor.len() <= 2 || has_whitespace(descriptor) {
+        fail failure(
+            "INVALID_ARGUMENT", "class must be a class descriptor.",
+            "Provide an APK path and class descriptor such as Lcom/example/Mode;.",
+        )
+    }
+    ctx.repo.with_apk(apk) { a => try enum_answer(a, apk, descriptor) }?
+}
+
+priv fn enum_answer(a: Apk, apk: str, descriptor: str) -> Answer fails { Failure } {
+    let found = a.find(descriptor)
+    if found.len() == 0 {
+        fail failure(
+            "CLASS_NOT_FOUND", "Class '$descriptor' was not found in APK '$apk'.",
+            "Use search-classes to find the exact class descriptor.",
+        )
+    }
+    if found.len() > 1 {
+        fail failure(
+            "CLASS_AMBIGUOUS", "Class '$descriptor' appears in multiple DEX entries.",
+            "Use an APK with one definition for the requested class.",
+        )
+    }
+    if a.dex(found[0]).type_text(a.class(found[0]).super) != "Ljava/lang/Enum;" {
+        fail failure(
+            "NOT_ENUM", "Class '$descriptor' does not directly extend java.lang.Enum.", "Provide an enum class descriptor.",
+        )
+    }
+    let constants = constants(a, found[0], descriptor)?
+    if constants.len() == 0 {
+        fail failure(
+            "ENUM_CONSTANTS_NOT_FOUND", "No enum constants could be resolved from '$descriptor' initialization.",
+            "Use an APK that retains enum names, ordinals, and static constant assignments in <clinit>.",
+        )
+    }
+    let items: Vec<str> = []
+    let lines: Vec<str> = []
+    for c in constants {
+        let item = Obj.new()
+        item.int("ordinal", c.ordinal.to_i64())
+        item.text("name", c.name)
+        item.text("field", c.field)
+        items.push(item.done())
+        lines.push("${c.ordinal}\t${c.name}\t${c.field}")
+    }
+    let o = Obj.new()
+    o.text("class", descriptor)
+    o.json("constants", array(items))
+    answer(o.done(), std.text.join(lines, "\n"))
+}
+
+pub struct EnumConstant { pub ordinal: i32, pub name: str, pub field: str }
+
+priv struct EnumData { ordinal: i32, name: str }
+
+/// What a register holds: a string, a number, or an instance of the enum by its place in `objects`.
+priv enum Held { Text { value: str }, Int { value: i32 }, Object { id: u64 } }
+
+priv struct EnumWalk {
+    held: Map<u32, Held>,
+    /// The name and ordinal each instance was built with, once known.
+    objects: Vec<Option<EnumData>>,
+    assigned: Map<str, EnumData>,
+    /// What the static factory call right before this instruction made.
+    made: Option<EnumData>,
+}
+
+/// The constants of the enum class `c`, sorted by ordinal.
+pub fn constants(a: Apk, c: ClassRef, descriptor: str) -> Vec<EnumConstant> fails { Failure } {
+    let v = a.dex(c)
+    let ty = a.class(c).ty
+    let out: Vec<EnumConstant> = []
+    let members = class_members(a, c)?
+    let fields: Vec<u32> = []
+    for f in members.static_fields { note_enum_field(v, f, descriptor, mut fields) }
+    for f in members.instance_fields { note_enum_field(v, f, descriptor, mut fields) }
+    if fields.len() == 0 { return out }
+    let initializers: Vec<MethodSlot> = []
+    for slot in method_slots(a, c)? { if v.string(v.method(slot.method).name) == "<clinit>" { initializers.push(slot) } }
+    if initializers.len() != 1 || initializers[0].code == 0 { return out }
+
+    let body = Body.read(v, initializers[0].code)?
+    let walk = EnumWalk { held: Map.new<u32, Held>(), objects: [], assigned: Map.new<str, EnumData>(), made: .None }
+    for i in 0..body.len() { enum_step(mut walk, v, body, i, ty, fields) }
+    walk.assigned.for_each { field, data =>
+        if data.ordinal >= 0 { out.push(EnumConstant { ordinal: data.ordinal, name: data.name.clone(), field: field.clone() }) }
+    }
+    out.sort_by { (x: EnumConstant, y: EnumConstant) -> std.Ordering => x.ordinal.cmp(y.ordinal) }
+    out
+}
+
+priv fn note_enum_field(v: view.Dex, f: view.Member, descriptor: str, mut names: Vec<u32>) {
+    let id = v.field(f.id)
+    if (f.flags & 8) != 0 && v.type_text(id.ty) == descriptor { names.push(id.name) }
+}
+
+priv fn enum_step(mut w: EnumWalk, v: view.Dex, b: Body, i: u64, ty: u32, fields: [u32]) {
+    let op = b.op(i)
+    let registers = b.registers_of(i)
+    let made = std.mem.replace(mut w.made, .None)
+    // new-instance, const*, sget*, and move* write their first register.
+    let writes = op == 0x22 || op_in(op, 0x12, 0x1c) || op == 0xfe || op == 0xff || op_in(op, 0x60, 0x66) || op == 0xe5
+        || op == 0xea || op_in(op, 0x01, 0x0d)
+    if writes && registers.len() > 0 {
+        let to = registers[0]
+        let value: Option<Held> = .None
+        if op_is_move(op) {
+            value = w.held.lookup(registers[1])
+        } else if op == 0x0c && made.is_some() {
+            w.objects.push(move made)
+            value = .Some(.Object { id: w.objects.len() - 1 })
+        } else if op == 0x22 {
+            if b.ref_into(i, .Type) is .Some(t) {
+                if t == ty {
+                    w.objects.push(.None)
+                    value = .Some(.Object { id: w.objects.len() - 1 })
+                }
+            }
+        } else if op == 0x1a || op == 0x1b {
+            if b.ref_into(i, .String) is .Some(s) { value = .Some(.Text { value: v.string(s) }) }
+        } else if op_in(op, 0x12, 0x17) {
+            if b.insns[i].literal is .Some(n) { value = .Some(.Int { value: n.to_i32() }) }
+        }
+        let _ = w.held.remove(to)
+        if op_sets_wide_register(op) { let _ = w.held.remove(to + 1) }
+        if value is .Some(held) { w.held.insert(to, held.clone()) }
+    }
+    if op_is_invoke(op) {
+        if b.ref_into(i, .Method) is .Some(method) { enum_call(mut w, v, op, registers, method, ty) }
+    }
+    if op_in(op, 0x67, 0x6d) || op == 0xe6 || op == 0xeb {
+        let .Some(field) = b.ref_into(i, .Field) else { return }
+        let id = v.field(field)
+        if registers.len() == 0 || id.class != ty || id.ty != ty { return }
+        if w.held.get_view(registers[0]) is .Some(held) {
+            if held is .Object { id: object } {
+                if w.objects[object] is .Some(data) {
+                    for name in fields {
+                        if name == id.name {
+                            w.assigned.insert(v.string(name), EnumData { ordinal: data.ordinal, name: data.name.clone() })
+                            return
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn enum_call(mut w: EnumWalk, v: view.Dex, op: u16, registers: [u32], method: u32, ty: u32) {
+    let id = v.method(method)
+    let parameters: Vec<str> = []
+    for p in v.params(id.proto) { parameters.push(v.type_text(p)) }
+    let starts = invoke_argument_starts(op, registers, parameters)
+    let builds = parameters.len() >= 2 && parameters[0] == "Ljava/lang/String;" && parameters[1] == "I"
+        && v.string(id.name) == "<init>"
+    if builds && starts.len() >= 3 {
+        let .Some(.Object { id: object }) = w.held.lookup(starts[0]) else { return }
+        if named_ordinal(w, starts, 1, 2) is .Some(data) { w.objects[object] = .Some(EnumData { ordinal: data.ordinal, name: data.name.clone() }) }
+    } else if op_is_invoke_static(op) && v.proto(id.proto).ret == ty {
+        // A static factory that takes the name and a later ordinal.
+        for n in 0..parameters.len() {
+            if parameters[n] != "Ljava/lang/String;" { continue }
+            for k in n + 1..parameters.len() {
+                if parameters[k] == "I" {
+                    w.made = named_ordinal(w, starts, n, k)
+                    return
+                }
+            }
+            return
+        }
+    }
+}
+
+priv fn named_ordinal(w: EnumWalk, starts: [u32], name: u64, ordinal: u64) -> Option<EnumData> {
+    if name >= starts.len() || ordinal >= starts.len() { return .None }
+    let .Some(.Text { value: text }) = w.held.lookup(starts[name]) else { return .None }
+    let .Some(.Int { value: number }) = w.held.lookup(starts[ordinal]) else { return .None }
+    .Some(EnumData { ordinal: number, name: text })
+}
+
+/// Opcodes with a literal that fits 32 bits, `const-wide/16` and `const-wide/32` included.
+pub fn is_narrow_literal(op: u16) -> bool { op_in(op, 0x12, 0x17) }
+
+/// The first register of the receiver and of each argument. A register the call does not have is
+/// left out.
+pub fn invoke_argument_starts(op: u16, registers: [u32], parameters: [str]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let cursor: u64 = 0
+    if !op_is_invoke_static(op) {
+        if registers.len() > 0 { out.push(registers[0]) }
+        cursor = 1
+    }
+    for p in parameters {
+        if cursor < registers.len() { out.push(registers[cursor]) }
+        cursor = cursor + if p == "J" || p == "D" { 2 } else { 1 }
+    }
+    out
+}

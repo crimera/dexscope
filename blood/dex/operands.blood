@@ -1,0 +1,147 @@
+namespace dex
+
+/// Instruction encodings, named as in the Dalvik documentation. `F20bc` is `throw-verification-error`.
+@derive(Copy, Eq, Show)
+pub enum Format {
+    F10t, F10x, F11n, F11x, F12x, F20bc, F20t, F21c, F21ih, F21lh, F21s, F21t, F22b, F22c, F22s, F22t, F22x, F23x,
+    F30t, F31c, F31i, F31t, F32x, F35c, F3rc, F45cc, F4rcc, F51l, Payload,
+}
+
+pub fn format_of(op: u8) -> Format {
+    match op {
+        0x00 | 0x0e => .F10x
+        0x01 | 0x04 | 0x07 | 0x21 => .F12x
+        0x02 | 0x05 | 0x08 => .F22x
+        0x03 | 0x06 | 0x09 => .F32x
+        0x12 => .F11n
+        0x13 | 0x16 => .F21s
+        0x14 | 0x17 => .F31i
+        0x15 => .F21ih
+        0x19 => .F21lh
+        0x18 => .F51l
+        0x1a | 0x1c | 0x1f | 0x22 | 0xfe | 0xff => .F21c
+        0x1b => .F31c
+        0x20 | 0x23 => .F22c
+        0x24 | 0xfa | 0xfc => if op == 0xfa { .F45cc } else { .F35c }
+        0x25 | 0xfb | 0xfd => if op == 0xfb { .F4rcc } else { .F3rc }
+        0x26 | 0x2b | 0x2c => .F31t
+        0x28 => .F10t
+        0x29 => .F20t
+        0x2a => .F30t
+        0xed => .F20bc
+        _ => {
+            if op >= 0x0a && op <= 0x11 { return .F11x }
+            if op == 0x1d || op == 0x1e || op == 0x27 { return .F11x }
+            if op >= 0x2d && op <= 0x31 { return .F23x }
+            if op >= 0x32 && op <= 0x37 { return .F22t }
+            if op >= 0x38 && op <= 0x3d { return .F21t }
+            if op >= 0x44 && op <= 0x51 { return .F23x }
+            if op >= 0x52 && op <= 0x5f { return .F22c }
+            if op >= 0x60 && op <= 0x6d { return .F21c }
+            if op >= 0x6e && op <= 0x72 { return .F35c }
+            if op >= 0x74 && op <= 0x78 { return .F3rc }
+            if op >= 0x7b && op <= 0x8f { return .F12x }
+            if op >= 0x90 && op <= 0xaf { return .F23x }
+            if op >= 0xb0 && op <= 0xcf { return .F12x }
+            if op >= 0xd0 && op <= 0xd7 { return .F22s }
+            if op >= 0xd8 && op <= 0xe2 { return .F22b }
+            .F10x
+        }
+    }
+}
+
+/// True when the unit at the start of an instruction begins a switch or array payload.
+pub fn is_payload(unit: u16) -> bool { unit == 0x0100 || unit == 0x0200 || unit == 0x0300 }
+
+/// The registers an instruction names, in operand order: A, B, C, or the argument list of an invoke.
+@derive(Copy, Eq)
+pub struct Registers { priv count: u32, priv start: u32, priv listed: [u32; 5] }
+
+pub fn Registers.len(r: Registers) -> u64 { r.count.to_u64() }
+
+/// The `i`th register. A range is consecutive from its first.
+pub fn Registers.at(r: Registers, i: u64) -> u32 {
+    if r.start != NO_INDEX { r.start + i.to_u32() } else { r.listed[i] }
+}
+
+priv fn listed_registers(count: u32, a: u32, b: u32, c: u32) -> Registers {
+    Registers { count, start: NO_INDEX, listed: [a, b, c, 0, 0] }
+}
+
+pub fn registers(insns: [u16], at: u64) -> Registers {
+    let unit = insns[at].to_u32()
+    if is_payload(insns[at]) { return listed_registers(0, 0, 0, 0) }
+    let op = (unit & 0xff).to_u8()
+    let aa = unit >> 8
+    let a = aa & 0xf
+    let b = aa >> 4
+    match format_of(op) {
+        .F10t | .F10x | .F20bc | .F20t | .F30t | .Payload => listed_registers(0, 0, 0, 0)
+        .F11n => listed_registers(1, a, 0, 0)
+        .F11x | .F21c | .F21ih | .F21lh | .F21s | .F21t | .F31c | .F31i | .F31t | .F51l => listed_registers(1, aa, 0, 0)
+        .F12x | .F22c | .F22s | .F22t => listed_registers(2, a, b, 0)
+        .F22b => listed_registers(2, aa, insns[at + 1].to_u32() & 0xff, 0)
+        .F22x => listed_registers(2, aa, insns[at + 1].to_u32(), 0)
+        .F32x => listed_registers(2, insns[at + 1].to_u32(), insns[at + 2].to_u32(), 0)
+        .F23x => listed_registers(3, aa, insns[at + 1].to_u32() & 0xff, insns[at + 1].to_u32() >> 8)
+        .F3rc | .F4rcc => Registers { count: aa, start: insns[at + 2].to_u32(), listed: [0, 0, 0, 0, 0] }
+        .F35c | .F45cc => {
+            let r = insns[at + 2].to_u32()
+            Registers { count: b, start: NO_INDEX, listed: [r & 0xf, (r >> 4) & 0xf, (r >> 8) & 0xf, r >> 12, a] }
+        }
+    }
+}
+
+priv fn signed(v: u32, bits: i64) -> i64 {
+    let n = v.to_i64()
+    if n >= (1i64 << (bits - 1)) { n - (1i64 << bits) } else { n }
+}
+
+priv fn unit32(insns: [u16], at: u64) -> u32 { insns[at].to_u32() | (insns[at + 1].to_u32() << 16) }
+
+/// The literal operand, widened to the value it loads.
+pub fn literal(insns: [u16], at: u64) -> Option<i64> {
+    if is_payload(insns[at]) { return .None }
+    let unit = insns[at].to_u32()
+    match format_of((unit & 0xff).to_u8()) {
+        .F11n => .Some(signed(unit >> 12, 4))
+        .F21s | .F22s => .Some(signed(insns[at + 1].to_u32(), 16))
+        .F21ih => .Some(signed(insns[at + 1].to_u32(), 16) * 0x10000)
+        .F21lh => .Some(((insns[at + 1].to_u64()) << 48).to_i64())
+        .F22b => .Some(signed(insns[at + 1].to_u32() >> 8, 8))
+        .F31i => .Some(signed(unit32(insns, at + 1), 32))
+        .F51l => .Some((unit32(insns, at + 1).to_u64() | (unit32(insns, at + 3).to_u64() << 32)).to_i64())
+        _ => .None
+    }
+}
+
+/// The signed code-unit offset of a branch, or of the payload an instruction uses.
+pub fn offset(insns: [u16], at: u64) -> Option<i64> {
+    if is_payload(insns[at]) { return .None }
+    let unit = insns[at].to_u32()
+    match format_of((unit & 0xff).to_u8()) {
+        .F10t => .Some(signed(unit >> 8, 8))
+        .F20t | .F21t | .F22t => .Some(signed(insns[at + 1].to_u32(), 16))
+        .F30t | .F31t => .Some(signed(unit32(insns, at + 1), 32))
+        _ => .None
+    }
+}
+
+/// The pool index operand. `ref_of` says which pool it points into.
+pub fn index_of(insns: [u16], at: u64) -> Option<u32> {
+    if is_payload(insns[at]) { return .None }
+    let kind = ref_of((insns[at] & 0xff).to_u8())
+    if kind == .None { return .None }
+    if kind == .JumboString { .Some(unit32(insns, at + 1)) } else { .Some(insns[at + 1].to_u32()) }
+}
+
+/// The start of every instruction and payload.
+pub fn starts(insns: [u16]) -> Vec<u64> fails { Bad } {
+    let out: Vec<u64> = []
+    let at: u64 = 0
+    while at < insns.len() {
+        out.push(at)
+        at = at + insn_units(insns, at)?
+    }
+    out
+}

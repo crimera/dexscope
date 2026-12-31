@@ -1,0 +1,137 @@
+namespace server
+
+@derive(Copy, Eq)
+pub enum Format { Compact, Json }
+
+/// `id` is JSON.
+pub struct Request { pub id: str, pub command: str, pub args: Args, pub format: Format }
+
+priv fn invalid_request(message: str, recovery: str) -> Failure { failure("INVALID_REQUEST", message, recovery) }
+
+/// Reads one request line. Its failures are answered with a null id in compact format.
+pub fn parse_request(line: str) -> Request fails { Failure } {
+    let root = parse_strict(line)?
+    if !root.is_object() {
+        fail invalid_request("Request must be a JSON object.", "Send an object containing id, cmd, args, and optional format.")
+    }
+    let top = Args.of(root)
+    let command = ""
+    if top.get("cmd") is .Some(v) { command = (v.as_str() ?? "").trim() }
+    if command == "" {
+        fail invalid_request("cmd must be a non-empty string.", "Provide a supported command name in the cmd property.")
+    }
+    let args = Args.of(.Null)
+    if top.get("args") is .Some(v) {
+        if v.is_object() {
+            args = Args.of(v)
+        } else if !v.is_null() {
+            fail invalid_request("args must be a JSON object.", "Put command-specific arguments inside the args object.")
+        }
+    }
+    if top.get("apk") is .Some(v) {
+        let apk = v.as_str() ?? ""
+        if apk.trim() == "" {
+            fail failure(
+                "INVALID_ARGUMENT",
+                "apk must be a non-empty string when provided at the request level.",
+                "Provide an absolute or relative path to an existing APK/container file.",
+            )
+        }
+        if args.has("apk") {
+            fail invalid_request(
+                "apk must be provided either at the request level or inside args, not both.", "Send one unambiguous apk path.",
+            )
+        }
+        args.set("apk", v)
+    }
+    let format: Format = .Compact
+    if top.get("format") is .Some(v) {
+        if !v.is_null() {
+            match std.text.lower(v.as_str() ?? "") {
+                "compact" => {}
+                "json" => format = .Json
+                _ => fail failure(
+                    "INVALID_ARGUMENT", "format must be compact or json.", "Omit format for compact output or set it to json.",
+                )
+            }
+        }
+    }
+    Request { id: if top.get("id") is .Some(v) { json_of(v) } else { "null" }, command, args: move args, format }
+}
+
+/// The name a command is dispatched by.
+pub fn canonical_command(command: str) -> str {
+    let name = std.text.lower(command).replace("-", "_")
+    match name {
+        "inspect_enum" => "enum"
+        "diff" => "diff_methods"
+        "anchors" => "search_anchors"
+        "xref" => "find_references"
+        "check_stability" => "check_anchor_stability"
+        "dry_run" => "dry_run_fingerprint"
+        "registers" => "analyze_registers"
+        "data_class" => "introspect_data_class"
+        "res" => "resolve_resource"
+        "color" => "search_color"
+        _ => name
+    }
+}
+
+priv fn envelope(id: str, ok: bool, status: u16, result: str, error: str) -> str {
+    let o = Obj.new()
+    o.json("id", id)
+    o.bool("ok", ok)
+    o.int("status", status.to_i64())
+    o.json("result", result)
+    o.json("error", error)
+    o.done()
+}
+
+pub fn encode_success(id: str, format: Format, a: Answer) -> str {
+    if format == .Json { return envelope(id, true, 200, a.json, "null") }
+    if a.text == "" { "OK 200" } else { "OK 200\n${a.text}" }
+}
+
+pub fn encode_failure(id: str, format: Format, f: Failure) -> str {
+    if format == .Json { envelope(id, false, f.status, "null", f.json(false)) } else { f.text() }
+}
+
+priv const MAX_BATCH_APKS: u64 = 10
+
+/// The APK paths of a request, from `apk` or `apks`, made absolute.
+pub fn requested_apks(args: Args) -> Vec<str> needs { std.sys.Fs } fails { Failure } {
+    if args.has("apk") && args.has("apks") {
+        fail failure("INVALID_ARGUMENT", "Provide either apk or apks, not both.", "Use apk for one APK or apks for a list of APK paths.")
+    }
+    let given: Vec<str> = if args.has("apks") { args.string_list("apks")? } else { [args.required_string(["apk"])?] }
+    if given.len() == 0 {
+        fail failure("INVALID_ARGUMENT", "apks must contain at least one APK path.", "Provide one or more explicit APK paths.")
+    }
+    if given.len() > MAX_BATCH_APKS {
+        fail failure(
+            "INVALID_ARGUMENT", "apks contains ${given.len()} APKs, exceeding the maximum of $MAX_BATCH_APKS.",
+            "Provide at most $MAX_BATCH_APKS APK paths in one request.",
+        )
+    }
+    let out: Vec<str> = []
+    for path in given { out.push(normalize(path)?) }
+    for i in 0..out.len() {
+        for k in 0..i {
+            if out[i] == out[k] {
+                fail failure("INVALID_ARGUMENT", "apks contains duplicate paths after normalization.", "Provide each APK path only once.")
+            }
+        }
+    }
+    out
+}
+
+pub struct Row { pub apk: str, pub ok: bool, pub result: str }
+
+/// The `--table` form of a batch.
+pub fn batch_table(rows: [Row]) -> str {
+    let out = "APK\tSTATUS\tRESULT"
+    for r in rows {
+        out.push("\n${r.apk}\t${if r.ok { "OK" } else { "ERROR" }}\t${r.result.replace("\t", " ").replace("\n", " ")}")
+    }
+    out
+}

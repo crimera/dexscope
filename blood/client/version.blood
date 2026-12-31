@@ -1,0 +1,4 @@
+namespace dexscope
+
+/// The release script replaces this with the git tag.
+priv const VERSION: str = "0.0.0-dev"

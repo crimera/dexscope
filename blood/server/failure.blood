@@ -1,0 +1,67 @@
+namespace server
+
+/// A request that cannot be answered. `diagnostics` is JSON.
+pub struct Failure {
+    pub code: str,
+    pub message: str,
+    pub recovery: str,
+    pub status: u16 = 400,
+    pub retryable: bool = false,
+    pub diagnostics: Option<str> = .None,
+}
+
+pub fn failure(code: str, message: str, recovery: str) -> Failure {
+    Failure { code: code.clone(), message: message.clone(), recovery: recovery.clone() }
+}
+
+pub fn invalid_argument(message: str) -> Failure {
+    failure("INVALID_ARGUMENT", message, "Correct the command arguments and retry.")
+}
+
+pub fn internal_error(detail: str) -> Failure {
+    Failure {
+        status: 500,
+        ..failure("INTERNAL_ERROR", "Request failed unexpectedly: $detail", "Retry the request; if it persists, inspect the daemon log.")
+    }
+}
+
+pub fn Failure.with_diagnostics(move f: Failure, json: str) -> Failure { Failure { diagnostics: .Some(json.clone()), ..move f } }
+
+/// The error object. A batch entry also carries its status.
+pub fn Failure.json(f: Failure, with_status: bool) -> str {
+    let o = Obj.new()
+    o.text("code", f.code)
+    o.text("message", f.message)
+    o.text("recovery", f.recovery)
+    if with_status { o.int("status", f.status.to_i64()) }
+    o.bool("retryable", f.retryable)
+    o.json("diagnostics", f.diagnostics.clone() ?? "null")
+    o.done()
+}
+
+/// `ERR <status> <code>: <message>` and the recovery hint.
+pub fn Failure.text(f: Failure) -> str {
+    let out = "ERR ${f.status} ${f.code}: ${f.message}"
+    if f.recovery.trim() != "" { out.push("\n${f.recovery}") }
+    out
+}
+
+/// Bounds a detail message from a parser or the system.
+pub fn safe_message(message: str) -> str {
+    let end: u64 = 0
+    for _ in 0..500 {
+        if end == message.len() { break }
+        end = end + std.text.decode_char(message, end).len
+    }
+    if end == 0 { "Error" } else { message[0..end].clone() }
+}
+
+/// What a command answers: the JSON result, and the text for compact output.
+pub struct Answer { pub json: str, pub text: str, pub shutdown: bool = false }
+
+pub fn answer(json: str, text: str) -> Answer { Answer { json: json.clone(), text: text.clone() } }
+
+/// `0 matches` for an empty compact listing.
+pub fn no_matches(text: str, table: bool) -> str { if text == "" && !table { "0 matches" } else { text.clone() } }
+
+pub fn trim_newline(text: str) -> str { if text.ends_with("\n") { text[0..text.len() - 1].clone() } else { text.clone() } }

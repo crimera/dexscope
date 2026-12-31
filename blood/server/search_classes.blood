@@ -1,0 +1,263 @@
+namespace server
+
+priv const FLAG_NAMES: [(u32, str); 10] = [
+    (0x0001, "public"), (0x0002, "private"), (0x0004, "protected"), (0x0008, "static"), (0x0010, "final"),
+    (0x0200, "interface"), (0x0400, "abstract"), (0x1000, "synthetic"), (0x2000, "annotation"), (0x4000, "enum"),
+]
+
+@derive(Copy, Eq)
+priv enum ClassMatch { Contains, Prefix, Exact, Regex }
+
+/// A class named by descriptor, or by simple name in any package.
+priv struct ClassFilter { body: Vec<u8>, simple: bool }
+
+priv struct Search {
+    query: Option<str>,
+    mode: ClassMatch,
+    regex: Option<CompatRegex>,
+    package: Option<Vec<u8>>,
+    super: Option<ClassFilter>,
+    interface: Option<ClassFilter>,
+    inner: bool,
+    offset: u64,
+    limit: u64,
+}
+
+priv struct Page { lines: Vec<str>, total: u64 }
+
+pub fn search_classes(ctx: Ctx, args: Args) -> Answer needs { std.sys.Fs } fails { Failure } {
+    let apk = args.required_string(["apk"])?
+    let query = args.optional_string(["query"])?
+    let mode = class_match(args.optional_string(["match_mode"])?)?
+    let package = args.optional_string(["package_filter"])?
+    let super = args.optional_string(["superclass"])?
+    let interface = args.optional_string(["implements_interface"])?
+    let inner = args.bool("include_inner_classes", true)?
+    let offset = args.int("offset", 0)?
+    let limit = args.int("limit", 25)?
+    if query.is_none() && package.is_none() && super.is_none() && interface.is_none() {
+        fail failure(
+            "INVALID_ARGUMENT", "At least one of query, package_filter, superclass, or implements_interface is required.",
+            "Provide at least one non-empty class search criterion.",
+        )
+    }
+    let s = Search {
+        query, mode, regex: .None, package: .None, super: class_filter(super, "superclass")?,
+        interface: class_filter(interface, "implements_interface")?, inner, offset: 0, limit: 0,
+    }
+    if offset < 0 {
+        fail failure("INVALID_ARGUMENT", "offset must be non-negative.", "Use a 0-based offset greater than or equal to zero.")
+    }
+    if limit < 1 || limit > 100 {
+        fail failure("INVALID_ARGUMENT", "limit must be between 1 and 100.", "Use a limit in the documented range 1..100.")
+    }
+    s.offset = offset.to_u64()
+    s.limit = limit.to_u64()
+    if mode == .Regex {
+        if s.query is .Some(q) {
+            s.regex = .Some(compile_or_invalid(q, false, "Correct the regex syntax or use contains, prefix, or exact matching.")?)
+        }
+    }
+    if package is .Some(p) { s.package = .Some(package_prefix(p)?) }
+    let page = ctx.repo.with_apk(apk) { a => try scan_classes(a, s) }?
+
+    let end = std.num.min(s.offset, page.total) + page.lines.len()
+    let pagination = Obj.new()
+    pagination.int("total_matches", page.total.to_i64())
+    pagination.int("offset", s.offset.to_i64())
+    pagination.int("limit", s.limit.to_i64())
+    pagination.bool("has_more", end < page.total)
+    pagination.opt_int("next_offset", if end < page.total { .Some(end.to_i64()) } else { .None })
+    let o = Obj.new()
+    o.text("format", "compact")
+    o.texts("classes", page.lines)
+    o.json("pagination", pagination.done())
+    answer(o.done(), no_matches(std.text.join(page.lines, "\n"), args.bool("table", false)?))
+}
+
+priv fn class_match(value: Option<str>) -> ClassMatch fails { Failure } {
+    let .Some(v) = value else { return .Contains }
+    match std.text.lower(v).replace("-", "_") {
+        "contains" => .Contains
+        "prefix" => .Prefix
+        "exact" => .Exact
+        "regex" => .Regex
+        _ => fail failure("INVALID_ARGUMENT", "Invalid MatchMode value '$v'.", "Use one of: contains, prefix, exact, regex.")
+    }
+}
+
+priv fn package_prefix(value: str) -> Vec<u8> fails { Failure } {
+    let from: u64 = 0
+    let to = value.len()
+    while from < to && value.byte(from) == '/' { from = from + 1 }
+    while to > from && value.byte(to - 1) == '/' { to = to - 1 }
+    if from == to {
+        fail failure(
+            "INVALID_ARGUMENT", "package_filter must contain a non-empty package prefix.",
+            "Provide an internal package prefix such as com/example or omit package_filter.",
+        )
+    }
+    dex.mutf8(value[from..to].clone().replace(".", "/"))
+}
+
+/// The class name inside a descriptor or Java name, with slashes.
+priv fn class_body(value: str) -> str {
+    let body = value.trim()
+    if body.starts_with("L") && (body.ends_with(";") || body.contains("/") || body.contains(".")) {
+        body = body[1..body.len()].clone()
+    }
+    if body.ends_with(";") { body = body[0..body.len() - 1].clone() }
+    body.replace(".", "/")
+}
+
+priv fn class_filter(value: Option<str>, name: str) -> Option<ClassFilter> fails { Failure } {
+    let .Some(v) = value else { return .None }
+    let body = class_body(v)
+    let valid = body != ""
+    for part in body.split("/") {
+        if part == "" { valid = false }
+        for c in part.chars() { if !(std.text.is_alphanumeric(c) || c == '_' || c == '$') { valid = false } }
+    }
+    if !valid {
+        fail failure(
+            "INVALID_DESCRIPTOR",
+            "$name must be a class name or descriptor such as android.app.Activity or Landroid/app/Activity;.",
+            "Provide a Java name, a smali descriptor, or a simple class name.",
+        )
+    }
+    .Some(ClassFilter { body: dex.mutf8(body), simple: !body.contains("/") })
+}
+
+/// The name inside `L...;`, or as much of that wrapper as there is.
+priv fn unwrapped(descriptor: [u8]) -> [u8] {
+    let from: u64 = if descriptor.len() > 0 && descriptor[0] == 'L' { 1 } else { 0 }
+    let to = descriptor.len()
+    if to > from && descriptor[to - 1] == ';' { to = to - 1 }
+    descriptor[from..to]
+}
+
+priv fn ClassFilter.accepts(f: ClassFilter, descriptor: [u8]) -> bool {
+    let name = unwrapped(descriptor)
+    if std.bytes.eq(name, f.body) { return true }
+    if !f.simple || name.len() <= f.body.len() { return false }
+    let at = name.len() - f.body.len()
+    name[at - 1] == '/' && std.bytes.eq(name[at..name.len()], f.body)
+}
+
+/// Compares one form of a class name with the query.
+priv fn compares(mode: ClassMatch, name: [u8], wanted: [u8]) -> bool {
+    match mode {
+        .Contains => wanted.len() == 0 || std.bytes.find(name, 0, name.len(), wanted) < name.len()
+        .Prefix => std.bytes.starts_with(name, wanted)
+        _ => std.bytes.eq(name, wanted)
+    }
+}
+
+/// The part of `sorted` that can match, found by binary search where the query allows it.
+priv fn candidates(a: Apk, s: Search) -> (u64, u64) {
+    if s.query is .Some(q) {
+        if s.mode == .Exact {
+            let inner = std.text.from_utf8_lossy(unwrapped(q)).replace(".", "/")
+            for wanted in [q.clone(), "L$inner;", "L${inner.replace("/", ".")};"] {
+                let hits = a.find(wanted).len()
+                // Only the last definition of a class can be found by its exact name.
+                if hits > 0 {
+                    let at = a.lower_bound(dex.mutf8(wanted)) + hits - 1
+                    return (at, at + 1)
+                }
+            }
+            return (0, 0)
+        }
+        if s.mode == .Prefix && q.starts_with("L") { return prefix_range(a, dex.mutf8(q)) }
+    } else if s.package is .Some(p) {
+        let prefix = b"L".to_vec()
+        for b in p { prefix.push(b) }
+        return prefix_range(a, prefix)
+    }
+    (0, a.sorted.len())
+}
+
+/// Every class whose descriptor starts with `prefix`, or all classes when there is none.
+priv fn prefix_range(a: Apk, prefix: [u8]) -> (u64, u64) {
+    let from = a.lower_bound(prefix)
+    let lo = from
+    let hi = a.sorted.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if std.bytes.starts_with(a.descriptor_bytes(a.sorted[mid]), prefix) { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == from { (0, a.sorted.len()) } else { (from, lo) }
+}
+
+priv fn scan_classes(a: Apk, s: Search) -> Page fails { Failure } {
+    let page = Page { lines: [], total: 0 }
+    let raw: Vec<u8> = []
+    let folded: Vec<u8> = []
+    if s.query is .Some(q) {
+        raw = dex.mutf8(q)
+        folded = slashed(unwrapped(raw))
+    }
+    let (from, to) = candidates(a, s)
+    for i in from..to {
+        let c = a.sorted[i]
+        let descriptor = a.descriptor_bytes(c)
+        let name = unwrapped(descriptor)
+        if !s.inner && std.bytes.find_byte(name, 0, name.len(), '$') < name.len() { continue }
+        if s.package is .Some(p) { if !std.bytes.starts_with(name, p) { continue } }
+        let d = a.dex(c)
+        if s.super is .Some(f) {
+            let super = a.class(c).super
+            if super == dex.NO_INDEX || !f.accepts(d.type_bytes(super)) { continue }
+        }
+        if s.interface is .Some(f) {
+            let found = false
+            for ty in d.type_list(a.class(c).interfaces) { if f.accepts(d.type_bytes(ty)) { found = true } }
+            if !found { continue }
+        }
+        if s.regex is .Some(r) {
+            if !r.is_match(a.descriptor(c)) { continue }
+        } else if s.query.is_some() {
+            // A dot in either name stands for a slash.
+            let hit = compares(s.mode, descriptor, raw) || if std.bytes.find_byte(name, 0, name.len(), '.') == name.len() {
+                compares(s.mode, name, folded)
+            } else {
+                compares(s.mode, slashed(name), folded)
+            }
+            if !hit { continue }
+        }
+        if page.total >= s.offset && page.lines.len() < s.limit { page.lines.push(class_line(a, c)?) }
+        page.total = page.total + 1
+    }
+    page
+}
+
+priv fn slashed(name: [u8]) -> Vec<u8> {
+    let out = name.to_vec()
+    for i in 0..out.len() { if out[i] == '.' { out[i] = '/' } }
+    out
+}
+
+/// `public final class La/b; extends Lc/d; implements Le/f; [dex: classes.dex, fields: 1, methods: 2]`
+priv fn class_line(a: Apk, c: ClassRef) -> str fails { Failure } {
+    let d = a.dex(c)
+    let class = a.class(c)
+    let is_interface = class.flags & 0x0200 != 0
+    let out = ""
+    for (bit, name) in FLAG_NAMES { if class.flags & bit != 0 { out.push("$name ") } }
+    if !is_interface { out.push("class ") }
+    out.push(a.descriptor(c))
+    if !is_interface && class.super != dex.NO_INDEX { out.push(" extends ${d.type_text(class.super)}") }
+    let interfaces: Vec<str> = []
+    for ty in d.type_list(class.interfaces) { interfaces.push(d.type_text(ty)) }
+    interfaces.sort()
+    if interfaces.len() > 0 { out.push(" implements ${std.text.join(interfaces, ", ")}") }
+    let (fields, methods) = d.member_counts(class) catch {
+        dex.Bad { what, .. } => fail failure(
+            "DEX_PARSE_FAILED", "Could not search class declarations in APK '${a.path}': ${safe_message(what)}",
+            "Replace or re-obtain the APK, then retry the class search.",
+        )
+    }
+    // The first definition of a class names its DEX entry.
+    let owner = a.sorted[a.lower_bound(a.descriptor_bytes(c))]
+    "$out [dex: ${a.entry_name(owner)}, fields: $fields, methods: $methods]"
+}

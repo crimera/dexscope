@@ -1,0 +1,300 @@
+namespace server
+
+const MAX_ORIGIN_DEPTH: u64 = 8
+
+/// Where the number that a switch tests comes from.
+priv enum SwitchOrigin {
+    /// `ordinal()` of this enum class.
+    Ordinal { class: str },
+    /// The `$SwitchMap$` array in this static field, as `Lowner;->name:type`.
+    Map { owner: str, field: str },
+}
+
+/// The method that a register is traced in.
+priv struct CaseBody { at: ClassRef, slot: MethodSlot, class: str, registers: i64, insns: Vec<VInsn> }
+
+/// Finds the enum constants that the cases of a switch stand for. Classes and methods are looked up in
+/// the whole APK and must be defined once. Keeps what it has found, for the next switch.
+pub struct CaseResolver { priv constants: Map<str, Vec<EnumConstant>>, priv maps: Map<str, Vec<CaseName>> }
+
+pub fn CaseResolver.new() -> CaseResolver {
+    CaseResolver { constants: Map.new<str, Vec<EnumConstant>>(), maps: Map.new<str, Vec<CaseName>>() }
+}
+
+/// The enum constant of each case value, for the switch at instruction `i`.
+pub fn CaseResolver.names_for_switch(
+    mut r: CaseResolver, a: Apk, at: ClassRef, slot: MethodSlot, class: str, insns: [VInsn], i: u64,
+) -> Vec<CaseName> fails { Failure } {
+    if insns[i].shape != .One { return [] }
+    let b = case_body(a, at, slot, class, insns.to_vec())
+    let .Some(origin) = switch_origin(a, b, i, insns[i].regs[0], 0)? else { return [] }
+    match origin {
+        .Ordinal { class: found } => {
+            let out: Vec<CaseName> = []
+            for c in r.constants_of(a, found)? { out.push(CaseName { key: c.ordinal, name: c.name.clone() }) }
+            out
+        }
+        .Map { owner, field } => {
+            if r.maps.lookup(field) is .Some(known) { return known }
+            let names = r.read_switch_map(a, owner, field)?
+            r.maps.insert(field.clone(), names.clone())
+            names
+        }
+    }
+}
+
+priv fn case_body(a: Apk, at: ClassRef, slot: MethodSlot, class: str, move insns: Vec<VInsn>) -> CaseBody {
+    let registers = std.bytes.load_u16_le(a.dex(at).data, slot.code.to_u64()).to_i64()
+    CaseBody { at, slot, class: class.clone(), registers, insns: move insns }
+}
+
+priv fn only_class(a: Apk, descriptor: str) -> Option<ClassRef> {
+    let found = a.find(descriptor)
+    if found.len() == 1 { .Some(found[0]) } else { .None }
+}
+
+priv fn is_enum_class(a: Apk, descriptor: str) -> bool {
+    let .Some(c) = only_class(a, descriptor) else { return false }
+    a.dex(c).type_text(a.class(c).super) == "Ljava/lang/Enum;"
+}
+
+priv fn CaseResolver.constants_of(mut r: CaseResolver, a: Apk, descriptor: str) -> Vec<EnumConstant> fails { Failure } {
+    if r.constants.lookup(descriptor) is .Some(known) { return known }
+    let found: Vec<EnumConstant> = []
+    if is_enum_class(a, descriptor) {
+        if only_class(a, descriptor) is .Some(c) { found = constants(a, c, descriptor)? }
+    }
+    r.constants.insert(descriptor.clone(), found.clone())
+    found
+}
+
+/// The last instruction before `before` that writes the register.
+priv fn last_write(b: CaseBody, before: u64, register: u32) -> Option<u64> {
+    let i = before
+    while i > 0 {
+        i = i - 1
+        let insn = b.insns[i]
+        if op_sets_register(insn.op) && insn.register_count() > 0 { if insn.regs[0] == register { return .Some(i) } }
+    }
+    .None
+}
+
+/// The instruction before `i`, without payloads.
+priv fn insn_before(b: CaseBody, i: u64) -> Option<u64> {
+    let at = i
+    while at > 0 {
+        at = at - 1
+        if !b.insns[at].is_payload() { return .Some(at) }
+    }
+    .None
+}
+
+/// The pool index an instruction has, when it points into that pool.
+priv fn index_into(v: view.Dex, insn: VInsn, kind: ReferenceKind) -> Option<u32> {
+    let count = match kind { .Type => v.type_count, .Field => v.field_count, .Method => v.method_count, _ => 0 }
+    if insn.reference == kind && insn.index < count { .Some(insn.index) } else { .None }
+}
+
+priv fn argument_starts(v: view.Dex, insn: VInsn, method: u32) -> Vec<u32> {
+    let parameters: Vec<str> = []
+    for p in v.params(v.method(method).proto) { parameters.push(v.type_text(p)) }
+    invoke_argument_starts(insn.op, insn.registers(), parameters)
+}
+
+priv fn return_type(v: view.Dex, method: u32) -> str { v.type_text(v.proto(v.method(method).proto).ret) }
+
+priv fn switch_origin(a: Apk, b: CaseBody, before: u64, register: u32, depth: u64) -> Option<SwitchOrigin> fails { Failure } {
+    if depth > MAX_ORIGIN_DEPTH { return .None }
+    let v = a.dex(b.at)
+    let .Some(i) = last_write(b, before, register) else { return .None }
+    let insn = b.insns[i]
+    if op_is_move(insn.op) { return switch_origin(a, b, i, insn.regs[1], depth + 1)? }
+    // An array read.
+    if op_in(insn.op, 0x44, 0x4a) {
+        let .Some(field) = static_field_in(v, b, i, insn.regs[1]) else { return .None }
+        return .Some(.Map { owner: v.type_text(v.field(field).class), field: v.field_text(field) })
+    }
+    if insn.op != 0x0a { return .None }
+    let .Some(at) = insn_before(b, i) else { return .None }
+    let call = b.insns[at]
+    let .Some(method) = index_into(v, call, .Method) else { return .None }
+    if return_type(v, method) != "I" { return .None }
+    let id = v.method(method)
+    if v.string(id.name) == "ordinal" && v.params(id.proto).len() == 0 && !op_is_invoke_static(call.op) {
+        if call.register_count() == 0 { return .None }
+        let .Some(class) = register_type(a, b, at, call.regs[0], depth + 1) else { return .None }
+        return if is_enum_class(a, class) { .Some(.Ordinal { class }) } else { .None }
+    }
+    if ordinal_helper_class(a, v, method, depth + 1)? is .Some(class) { return .Some(.Ordinal { class }) }
+    for argument in argument_starts(v, call, method) {
+        if register_type(a, b, at, argument, depth + 1) is .Some(class) {
+            if is_enum_class(a, class) { return .Some(.Ordinal { class }) }
+        }
+    }
+    .None
+}
+
+/// The one enum class whose `ordinal()` a helper method calls.
+priv fn ordinal_helper_class(a: Apk, v: view.Dex, method: u32, depth: u64) -> Option<str> fails { Failure } {
+    if depth > MAX_ORIGIN_DEPTH { return .None }
+    let .Some(owner) = only_class(a, v.type_text(v.method(method).class)) else { return .None }
+    let signature = v.signature(method)
+    let w = a.dex(owner)
+    let slots: Vec<MethodSlot> = []
+    for m in class_methods(w, owner.index)? { if w.signature(m.method) == signature { slots.push(m) } }
+    if slots.len() != 1 || slots[0].code == 0 { return .None }
+    let class = a.descriptor(owner)
+    let b = case_body(a, owner, slots[0], class, decode_lenient(w, class, slots[0])?)
+    let found: Option<str> = .None
+    for i in 0..b.insns.len() {
+        let .Some(call) = index_into(w, b.insns[i], .Method) else { continue }
+        if w.string(w.method(call).name) != "ordinal" || return_type(w, call) != "I" { continue }
+        let starts = argument_starts(w, b.insns[i], call)
+        if starts.len() == 0 { continue }
+        let .Some(ty) = register_type(a, b, i, starts[0], depth + 1) else { continue }
+        if !is_enum_class(a, ty) { continue }
+        if found is .Some(other) { if other != ty { return .None } }
+        found = .Some(ty)
+    }
+    found
+}
+
+/// The type of the object in a register, as far as the code before `before` tells.
+priv fn register_type(a: Apk, b: CaseBody, before: u64, register: u32, depth: u64) -> Option<str> {
+    if depth > MAX_ORIGIN_DEPTH { return .None }
+    let v = a.dex(b.at)
+    let .Some(i) = last_write(b, before, register) else { return parameter_type(v, b, register) }
+    let insn = b.insns[i]
+    if op_is_move(insn.op) { return register_type(a, b, i, insn.regs[1], depth + 1) }
+    match insn.op {
+        // check-cast and new-instance
+        0x1f | 0x22 => if index_into(v, insn, .Type) is .Some(ty) { .Some(v.type_text(ty)) } else { .None }
+        // move-result-object
+        0x0c => {
+            let .Some(at) = insn_before(b, i) else { return .None }
+            if index_into(v, b.insns[at], .Method) is .Some(m) { .Some(return_type(v, m)) } else { .None }
+        }
+        _ => {
+            if !reads_field(insn.op) { return .None }
+            if index_into(v, insn, .Field) is .Some(f) { .Some(v.type_text(v.field(f).ty)) } else { .None }
+        }
+    }
+}
+
+/// Every opcode whose name starts with `iget` or `sget`.
+priv fn reads_field(op: u16) -> bool {
+    op_in(op, 0x52, 0x58) || op_in(op, 0x60, 0x66) || op == 0xe3 || op == 0xe5 || op == 0xe7 || op == 0xe8 || op == 0xea
+}
+
+priv fn parameter_type(v: view.Dex, b: CaseBody, register: u32) -> Option<str> {
+    let facts = method_facts(v, b.slot, 0)
+    let next = b.registers - facts.parameter_registers().to_i64()
+    if !facts.is_static {
+        if register.to_i64() == next { return .Some(b.class.clone()) }
+        next = next + 1
+    }
+    for p in facts.parameters {
+        if register.to_i64() == next { return .Some(p.clone()) }
+        next = next + type_words(p).to_i64()
+    }
+    .None
+}
+
+/// The static field that an object register was read from.
+priv fn static_field_in(v: view.Dex, b: CaseBody, before: u64, register: u32) -> Option<u32> {
+    let .Some(i) = last_write(b, before, register) else { return .None }
+    let insn = b.insns[i]
+    if op_is_move(insn.op) { return static_field_in(v, b, i, insn.regs[1]) }
+    if insn.op == 0x62 { index_into(v, insn, .Field) } else { .None }
+}
+
+/// What a register holds while a switch map is built. `Constant` and `Ordinal` have a constant's name.
+priv enum MapHeld { Array { id: u64 }, Int { value: i32 }, Constant { name: str }, Ordinal { name: str } }
+
+/// Walks the class initializer that fills a `$SwitchMap$` array with `map[Enum.X.ordinal()] = n`.
+priv fn CaseResolver.read_switch_map(mut r: CaseResolver, a: Apk, owner: str, field: str) -> Vec<CaseName> fails { Failure } {
+    let .Some(c) = only_class(a, owner) else { return [] }
+    let v = a.dex(c)
+    let slots: Vec<MethodSlot> = []
+    for m in class_methods(v, c.index)? { if v.string(v.method(m.method).name) == "<clinit>" { slots.push(m) } }
+    if slots.len() != 1 || slots[0].code == 0 { return [] }
+
+    let held = Map.new<u32, MapHeld>()
+    // The cases of each array, and the field it was last stored in.
+    let arrays: Vec<Vec<CaseName>> = []
+    let stored: Vec<str> = []
+    let ordinal: Option<MapHeld> = .None
+    for insn in decode_lenient(v, owner, slots[0])? {
+        let op = insn.op
+        let result = std.mem.replace(mut ordinal, .None)
+        if op == 0x23 || op == 0x62 || op_in(op, 0x12, 0x1c) || op == 0xfe || op == 0xff || op_in(op, 0x01, 0x0d) {
+            let value: Option<MapHeld> = .None
+            if op_is_move(op) {
+                value = held.lookup(insn.regs[1])
+            } else if op == 0x0a {
+                value = move result
+            } else if op == 0x23 {
+                value = .Some(.Array { id: arrays.len() })
+                arrays.push([])
+                stored.push("")
+            } else if op == 0x62 {
+                value = r.held_field(a, v, insn, stored)?
+            } else if is_narrow_literal(op) {
+                if insn.literal is .Some(n) { value = .Some(.Int { value: n.to_i32() }) }
+            }
+            let _ = held.remove(insn.regs[0])
+            if move value is .Some(now) { held.insert(insn.regs[0], move now) }
+        } else if op_is_invoke(op) {
+            let .Some(method) = index_into(v, insn, .Method) else { continue }
+            if v.string(v.method(method).name) != "ordinal" { continue }
+            let starts = argument_starts(v, insn, method)
+            if starts.len() == 0 { continue }
+            if held.lookup(starts[0]) is .Some(.Constant { name }) { ordinal = .Some(.Ordinal { name: name.clone() }) }
+        } else if op == 0x69 {
+            let .Some(to) = index_into(v, insn, .Field) else { continue }
+            if v.type_text(v.field(to).ty) != "[I" { continue }
+            if held.lookup(insn.regs[0]) is .Some(.Array { id }) { stored[id] = v.field_text(to) }
+        } else if op == 0x4b {
+            let .Some(.Int { value }) = held.lookup(insn.regs[0]) else { continue }
+            let .Some(.Array { id }) = held.lookup(insn.regs[1]) else { continue }
+            let .Some(.Ordinal { name }) = held.lookup(insn.regs[2]) else { continue }
+            let known = false
+            for i in 0..arrays[id].len() {
+                if arrays[id][i].key == value {
+                    arrays[id][i].name = name.clone()
+                    known = true
+                }
+            }
+            if !known { arrays[id].push(CaseName { key: value, name: name.clone() }) }
+        }
+    }
+    let out: Vec<CaseName> = []
+    let matching: u64 = 0
+    for i in 0..stored.len() {
+        if stored[i] == field {
+            matching = matching + 1
+            out = arrays[i].clone()
+        }
+    }
+    if matching != 1 { return [] }
+    out.sort_by { (x: CaseName, y: CaseName) -> std.Ordering => x.key.cmp(y.key) }
+    out
+}
+
+/// What a static field read gives: an array stored before, or an enum constant.
+priv fn CaseResolver.held_field(
+    mut r: CaseResolver, a: Apk, v: view.Dex, insn: VInsn, stored: [str],
+) -> Option<MapHeld> fails { Failure } {
+    let .Some(field) = index_into(v, insn, .Field) else { return .None }
+    let name = v.string(v.field(field).name)
+    let found: Vec<str> = []
+    for c in r.constants_of(a, v.type_text(v.field(field).class))? { if c.field == name { found.push(c.name.clone()) } }
+    if found.len() == 1 { return .Some(.Constant { name: found[0].clone() }) }
+    let text = v.field_text(field)
+    let i = stored.len()
+    while i > 0 {
+        i = i - 1
+        if stored[i] == text { return .Some(.Array { id: i }) }
+    }
+    .None
+}

@@ -1,0 +1,110 @@
+namespace churn
+
+priv fn map_test_error(text: str, mut s: Symbols) -> Failure {
+    let _ = decode_map(text, "/tmp/m.json", mut s) catch {
+        churn.Failure { code, message } => return Failure { code: code.clone(), message: message.clone() }
+    }
+    Failure { code: "OK", message: "" }
+}
+
+test "churn map round-trips lookups and prototypes" {
+    let s = Symbols.new()
+    let foo = s.of(mutf8("Lcom/example/Foo;"))
+    let bar = s.of(mutf8("Lcom/example/Bar;"))
+    let decoy = s.of(mutf8("Lcom/example/zzz;"))
+    let arr_foo = s.of(mutf8("[Lcom/example/Foo;"))
+    let arr_bar = s.of(mutf8("[Lcom/example/Bar;"))
+    let v = s.of(mutf8("V"))
+    let i = s.of(mutf8("I"))
+    let j = s.of(mutf8("J"))
+    let z = s.of(mutf8("Z"))
+    let run = s.of(mutf8("run"))
+    let go = s.of(mutf8("go"))
+    let old_f = s.of(mutf8("a"))
+    let new_f = s.of(mutf8("q"))
+    let params_in: Vec<u32> = [i, foo]
+    let proto_in = s.proto(v, params_in.view_of())
+    let method = MethodKey { class: foo, name: run, proto: proto_in }
+    let params_new: Vec<u32> = [z, foo, i, i]
+    let m = ChurnMap.empty()
+    m.seed = -7
+    m.modes = ["names", "members"]
+    m.scopes = ["Lcom/example/"]
+    m.classes.insert(foo, bar)
+    let fnames = Map.new<u32, u32>()
+    fnames.insert(old_f, new_f)
+    m.fields.insert(foo, move fnames)
+    let mnames = Map.new<u32, u32>()
+    mnames.insert(run, go)
+    m.methods.insert(foo, move mnames)
+    m.prototypes.insert(method, Prototype {
+        method, parameters: move params_new, order: .Some([1u64, 0u64]), appended: true, prepended: true, appended_index: .None,
+    })
+    m.decoys.insert(decoy, foo)
+    let touched_classes = Set.new<u32>()
+    touched_classes.insert(foo)
+    let touched_methods = Set.new<MethodKey>()
+    touched_methods.insert(method)
+    m.touched = .Some(Touched { classes: move touched_classes, methods: move touched_methods })
+
+    let text = m.encode(s)
+    let decoded = decode_map(text, "/tmp/m.json", mut s)?
+    let first = m.lookup(mut s)
+    let second = decoded.lookup(mut s)
+
+    let churned = first.churned_method(mut s, method)
+    assert churned == second.churned_method(mut s, method)
+    assert churned.class == bar && churned.name == go
+    let churned_params = s.protos[churned.proto.to_u64()].params
+    assert churned_params.len() == 4
+    assert churned_params[0] == z && churned_params[1] == bar
+    assert churned_params[2] == i && churned_params[3] == i
+    assert first.original_method(mut s, churned) == method
+    assert first.original_method(mut s, churned) == second.original_method(mut s, churned)
+    assert first.original_type(mut s, bar) == foo && second.original_type(mut s, bar) == foo
+    assert first.original_type(mut s, arr_bar) == arr_foo && second.original_type(mut s, arr_bar) == arr_foo
+    let fkey = FieldKey { class: bar, name: new_f, ty: bar }
+    let want = FieldKey { class: foo, name: old_f, ty: foo }
+    assert first.original_field(mut s, fkey) == want
+    assert first.original_field(mut s, fkey) == second.original_field(mut s, fkey)
+    assert first.parameter_sources(mut s, churned) == [.None, .Some(1u64), .Some(0u64), .None]
+    assert second.parameter_sources(mut s, churned) == first.parameter_sources(mut s, churned)
+    assert decoded.encode(s) == text
+}
+
+test "old churn maps without optional fields are accepted" {
+    let s = Symbols.new()
+    let text = r#"{"format":"dexscope-churn-map","version":1,"seed":3,"modes":["names"],"scopes":["L"],"classes":{},"fields":{},"methods":{},"prototypes":[{"class":"Lcom/example/Foo;","name":"run","parameters":["I","J"],"return_type":"V","new_parameters":["I","J","I"],"order":null,"appended_int":true}],"decoys":{}}"#
+    let decoded = decode_map(text, "/tmp/m.json", mut s)?
+    assert decoded.touched.is_none()
+    let foo = s.of(mutf8("Lcom/example/Foo;"))
+    let i = s.of(mutf8("I"))
+    let j = s.of(mutf8("J"))
+    let v = s.of(mutf8("V"))
+    let run = s.of(mutf8("run"))
+    let params: Vec<u32> = [i, j]
+    let key = MethodKey { class: foo, name: run, proto: s.proto(v, params.view_of()) }
+    let p = decoded.prototypes.get_view(key) ?? Prototype {
+        method: key, parameters: [], order: .None, appended: false, prepended: false, appended_index: .None,
+    }
+    assert !p.prepended && p.appended && p.appended_index.is_none()
+    let lookup = decoded.lookup(mut s)
+    let churned = lookup.churned_method(mut s, key)
+    assert lookup.parameter_sources(mut s, churned) == [.Some(0u64), .Some(1u64), .None]
+}
+
+test "foreign or broken churn maps are refused" {
+    let s = Symbols.new()
+    let broken = map_test_error("not json", mut s)
+    assert broken.code == "INVALID_CHURN_MAP"
+    assert broken.message == "Cannot use churn map '/tmp/m.json': it is not valid JSON."
+    let foreign = map_test_error(r#"{"format":"other-map","version":1}"#, mut s)
+    assert foreign.code == "INVALID_CHURN_MAP"
+    assert foreign.message == "Cannot use churn map '/tmp/m.json': it is not a version 1 dexscope-churn-map file."
+    let missing = map_test_error(r#"{"format":"dexscope-churn-map","version":1}"#, mut s)
+    assert missing.code == "INVALID_CHURN_MAP"
+    assert missing.message == "Cannot use churn map '/tmp/m.json': No value for property 'seed' of `ObjectNode`."
+    let incomplete = map_test_error(r#"{"format":"dexscope-churn-map","version":1,"seed":7,"modes":[],"scopes":["L"],"classes":{},"fields":{},"methods":{},"prototypes":[],"decoys":{},"touched":{"classes":[],"methods":[["La;","b"]]}}"#, mut s)
+    assert incomplete.code == "INVALID_CHURN_MAP"
+    assert incomplete.message == "Cannot use churn map '/tmp/m.json': a touched method is incomplete."
+}

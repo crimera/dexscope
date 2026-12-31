@@ -1,0 +1,71 @@
+namespace server
+
+/// A method a class defines, with where its body is, or zero.
+@derive(Copy, Eq)
+pub struct MethodSlot { pub method: u32, pub flags: u32, pub code: u32 }
+
+/// Whether the method has code to inspect, which an abstract or native one never does.
+pub fn MethodSlot.has_bytecode(s: MethodSlot) -> bool { s.code != 0 && (s.flags & 0x500) == 0 }
+
+/// The methods of a class, direct ones first.
+pub fn method_slots(a: Apk, c: ClassRef) -> Vec<MethodSlot> fails { Failure } {
+    let out: Vec<MethodSlot> = []
+    let m = class_members(a, c)?
+    for x in m.direct_methods { out.push(MethodSlot { method: x.id, flags: x.flags, code: x.code }) }
+    for x in m.virtual_methods { out.push(MethodSlot { method: x.id, flags: x.flags, code: x.code }) }
+    out
+}
+
+pub fn class_members(a: Apk, c: ClassRef) -> view.Members fails { Failure } {
+    a.dex(c).members(a.class(c)) catch {
+        dex.Bad { what, .. } => fail internal_error("Could not read DEX class data: ${safe_message(what)}")
+    }
+}
+
+/// What a trace needs to know about the method it walks.
+pub struct MethodFacts {
+    pub class: str,
+    pub signature: str,
+    pub is_static: bool,
+    pub parameters: Vec<str>,
+    pub register_count: u32,
+}
+
+pub fn method_facts(v: view.Dex, slot: MethodSlot, register_count: u32) -> MethodFacts {
+    let id = v.method(slot.method)
+    let parameters: Vec<str> = []
+    for p in v.params(id.proto) { parameters.push(v.type_text(p)) }
+    MethodFacts {
+        class: v.type_text(id.class), signature: v.signature(slot.method), is_static: (slot.flags & 8) != 0,
+        parameters: move parameters, register_count,
+    }
+}
+
+/// The registers the parameters take, with the receiver.
+pub fn MethodFacts.parameter_registers(f: MethodFacts) -> u32 {
+    let n: u32 = if f.is_static { 0 } else { 1 }
+    for p in f.parameters { n = n + type_words(p) }
+    n
+}
+
+/// How many registers a value of a type takes.
+pub fn type_words(descriptor: str) -> u32 { if descriptor.starts_with("J") || descriptor.starts_with("D") { 2 } else { 1 } }
+
+/// `pkg.Cls`, `Lpkg.Cls`, and the like as `Lpkg/Cls;`.
+pub fn as_class_descriptor(value: str) -> str {
+    let name = trim_space(value).replace(".", "/")
+    if !name.starts_with("L") { name = "L$name" }
+    if name.ends_with(";") { name } else { "$name;" }
+}
+
+pub fn class_descriptor_argument(args: Args) -> str fails { Failure } {
+    as_class_descriptor(args.required_string(["class_descriptor", "class", "descriptor"])?)
+}
+
+/// White space for Kotlin, which counts four more control characters than Unicode does.
+pub fn kotlin_is_whitespace(c: std.text.Char) -> bool { (c >= 0x1c && c <= 0x1f) || std.text.is_whitespace(c) }
+
+pub fn has_whitespace(text: str) -> bool {
+    for c in text.chars() { if kotlin_is_whitespace(c) { return true } }
+    false
+}

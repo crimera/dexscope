@@ -1,0 +1,194 @@
+namespace server
+
+/// A method body as dexlib2 presents it: its instructions in code order, payloads included.
+pub struct Body {
+    pub registers: u32,
+    pub ins: u32,
+    pub outs: u32,
+    pub insns: Vec<VInsn>,
+    /// Where each instruction starts, in code units.
+    pub offsets: Vec<u32>,
+    pub tries: dex.Tries,
+    /// Set for a body with ODEX or unknown opcodes, whose instructions have fewer operands to offer.
+    priv odd: bool,
+}
+
+/// Reads the body at `off`. A body that cannot be read is an internal error, as in the JVM daemon.
+pub fn Body.read(v: view.Dex, off: u32) -> Body fails { Failure } {
+    let code = v.code(off) catch { dex.Bad { at, what } => fail unreadable(unit_message(v, off, at, what)) }
+    let end = code.insns + code.units.to_u64() * 2
+    let odd = check_stream(v.data, code.insns, end)?
+    let tries = v.tries(code) catch { dex.Bad { what, .. } => fail unreadable("malformed catch handler: $what") }
+    let body = Body {
+        registers: code.registers.to_u32(), ins: code.ins.to_u32(), outs: code.outs.to_u32(),
+        insns: [], offsets: [], tries: move tries, odd,
+    }
+    let at = code.insns
+    while at < end {
+        let i = decode_one(v.data.view_of()[0..end], at)?
+        if i.walk_error() is .Some(message) { fail internal_error(message) }
+        // A stream with ODEX opcodes is read again from a copy that starts at byte 16.
+        if odd { if i.bad_index is .Some(bad) { fail small_uint_failure(bad - code.insns + 16) } }
+        if i.units <= 0 { fail internal_error("The instruction width is not positive") }
+        let units = i.units.to_u64()
+        if end - at < units * 2 { fail internal_error("The last instruction in the method is truncated") }
+        body.insns.push(i)
+        body.offsets.push(((at - code.insns) / 2).to_u32())
+        at = at + units * 2
+    }
+    body
+}
+
+priv fn unreadable(detail: str) -> Failure { internal_error("Could not read the method's code item: ${safe_message(detail)}") }
+
+priv fn unit_message(v: view.Dex, off: u32, at: u64, what: str) -> str {
+    let d = v.data.view_of()
+    let base = off.to_u64()
+    if at == base { return truncated("code item", base, 16, d.len()) }
+    if at == base + 16 { return truncated("code item instruction", at, std.bytes.load_u32_le(d, base + 12).to_u64() * 2, d.len()) }
+    what.clone()
+}
+
+priv fn truncated(section: str, at: u64, need: u64, end: u64) -> str {
+    let have = if at < end { end - at } else { 0 }
+    "truncated $section at offset 0x${flow_hex(at)}: need $need bytes, have $have"
+}
+
+/// Checks that instructions fill the stream exactly, reading opcodes the DEX format does not define
+/// as single units. Answers whether there are any.
+priv fn check_stream(d: [u8], from: u64, end: u64) -> bool fails { Failure } {
+    let odd = false
+    let at = from
+    while at < end {
+        let unit = std.bytes.load_u16_le(d, at)
+        let op = (unit & 0xff).to_u8()
+        let units: u64 = 1
+        if unit == 0x0100 || unit == 0x0200 {
+            if end - at < 4 { fail unreadable(truncated(payload_name(unit), at, 4, end)) }
+            let size = std.bytes.load_u16_le(d, at + 2).to_u64()
+            units = if unit == 0x0100 { 4 + size * 2 } else { 2 + size * 4 }
+        } else if unit == 0x0300 {
+            if end - at < 8 { fail unreadable(truncated(payload_name(unit), at, 8, end)) }
+            units = (std.bytes.load_u32_le(d, at + 4).to_u64() * std.bytes.load_u16_le(d, at + 2).to_u64() + 9) / 2
+        } else if op == 0 {
+            if unit != 0 { odd = true }
+        } else if is_odex(op) || dexlib2_opcode_info(op.to_u16()).is_none() {
+            odd = true
+        } else {
+            units = dex.op_units(op)
+        }
+        if end - at < units * 2 { fail unreadable(truncated("code item instruction", at, units * 2, end)) }
+        if !is_odex(op) && (unit >> 12) > 5 {
+            let format = dex.format_of(op)
+            if format == .F35c || format == .F45cc {
+                fail unreadable("malformed compact instruction at offset 0x${flow_hex(at)}: argument count exceeds five registers")
+            }
+        }
+        at = at + units * 2
+    }
+    odd
+}
+
+priv fn payload_name(unit: u16) -> str {
+    match unit {
+        0x0100 => "packed-switch payload"
+        0x0200 => "sparse-switch payload"
+        _ => "fill-array-data payload"
+    }
+}
+
+/// Opcodes only an optimized DEX file has.
+priv fn is_odex(op: u8) -> bool { op >= 0xe3 && op <= 0xf9 }
+
+pub fn Body.len(b: Body) -> u64 { b.insns.len() }
+pub fn Body.op(b: Body, i: u64) -> u16 { b.insns[i].op }
+pub fn Body.info(b: Body, i: u64) -> OpcodeInfo { b.insns[i].info }
+
+/// The dexlib2 constant name of an instruction's opcode, such as `CONST_4`.
+pub fn Body.name(b: Body, i: u64) -> str { b.insns[i].info.name() }
+
+pub fn Body.is_payload(b: Body, i: u64) -> bool { b.insns[i].is_payload() }
+
+/// Whether an instruction has only its registers and pool index to offer, as ODEX and unknown
+/// opcodes do.
+pub fn Body.is_bare(b: Body, i: u64) -> bool {
+    let insn = b.insns[i]
+    b.odd && (insn.unknown || (insn.op < 0x100 && is_odex((insn.op & 0xff).to_u8())) || (insn.shape == .Five && insn.count > 5))
+}
+
+/// The branch distance of a goto or a test, or the payload distance of a switch.
+pub fn Body.branch(b: Body, i: u64) -> i32 { if b.is_bare(i) { 0 } else { b.insns[i].branch ?? 0 } }
+
+/// The index of the instruction that starts at `offset`.
+pub fn Body.index_at_offset(b: Body, offset: i64) -> Option<u64> {
+    let i = b.first_from(offset)
+    if i < b.offsets.len() && b.offsets[i].to_i64() == offset { .Some(i) } else { .None }
+}
+
+/// The first instruction that starts at `offset` or later.
+pub fn Body.first_from(b: Body, offset: i64) -> u64 {
+    let lo: u64 = 0
+    let hi = b.offsets.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if b.offsets[mid].to_i64() < offset { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Whether dexlib2 gives the instruction's class at least two registers A and B.
+pub fn Body.is_two_register(b: Body, i: u64) -> bool { b.insns[i].shape == .Two || b.insns[i].shape == .Three }
+
+/// The operand registers in encoding order, or an invoke's argument registers.
+pub fn Body.registers_of(b: Body, i: u64) -> Vec<u32> {
+    let all = b.insns[i].registers()
+    if b.insns[i].shape == .Range && !b.is_bare(i) { all.retain { r => r <= 0xffff } }
+    all
+}
+
+/// The index of the instruction's reference, when it points into the pool `kind`.
+pub fn Body.ref_into(b: Body, i: u64, kind: ReferenceKind) -> Option<u32> {
+    if b.insns[i].reference == kind { .Some(b.insns[i].index) } else { .None }
+}
+
+/// `Opcode.setsWideRegister()` of dexlib2.
+pub fn op_sets_wide_register(op: u16) -> bool {
+    match op {
+        0x0b | 0x45 | 0x53 | 0x61 | 0x7d | 0x7e | 0x80 | 0x81 | 0x83 | 0x86 | 0x88 | 0x89 | 0x8b | 0xe8 | 0xea | 0xf3 => true
+        _ => op_in(op, 0x04, 0x06) || op_in(op, 0x16, 0x19) || op_in(op, 0x9b, 0xa5) || op_in(op, 0xab, 0xaf)
+            || op_in(op, 0xbb, 0xc5) || op_in(op, 0xcb, 0xcf)
+    }
+}
+
+/// `Opcode.setsRegister()` of dexlib2.
+pub fn op_sets_register(op: u16) -> bool {
+    match op {
+        0x00 | 0x1d | 0x1e | 0xe4 | 0xe6 | 0xe9 | 0xeb | 0xed | 0xee | 0xef | 0xf0 | 0xf1 => false
+        _ => !(op_in(op, 0x0e, 0x11) || op_in(op, 0x24, 0x2c) || op_in(op, 0x32, 0x3d) || op_in(op, 0x4b, 0x51)
+            || op_in(op, 0x59, 0x5f) || op_in(op, 0x67, 0x78) || op_in(op, 0xf5, 0xfd) || op >= 0x100)
+    }
+}
+
+/// The same for a dexlib2 constant name.
+pub fn sets_register(name: str) -> bool {
+    let .Some(op) = dexlib2_opcode_value(name) else { return false }
+    op_sets_register(op)
+}
+
+pub fn op_in(op: u16, from: u16, to: u16) -> bool { op >= from && op <= to }
+
+pub fn op_is_return(op: u16) -> bool { op_in(op, 0x0e, 0x11) || op == 0xf1 }
+pub fn op_is_goto(op: u16) -> bool { op_in(op, 0x28, 0x2a) }
+pub fn op_is_if(op: u16) -> bool { op_in(op, 0x32, 0x3d) }
+pub fn op_is_switch(op: u16) -> bool { op == 0x2b || op == 0x2c }
+/// The register moves with a source register: `move`, `move-wide`, and `move-object`.
+pub fn op_is_move(op: u16) -> bool { op_in(op, 0x01, 0x09) }
+pub fn op_is_move_wide(op: u16) -> bool { op_in(op, 0x04, 0x06) }
+/// Opcodes whose name ends with `/2addr`.
+pub fn op_is_2addr(op: u16) -> bool { op_in(op, 0xb0, 0xcf) }
+/// Every opcode whose name starts with `invoke-`.
+pub fn op_is_invoke(op: u16) -> bool { op_in(op, 0x6e, 0x78) || op == 0xf0 || op_in(op, 0xf8, 0xfd) }
+pub fn op_is_invoke_static(op: u16) -> bool { op == 0x71 || op == 0x77 }
+
+/// `J` and `D`, whose values take two registers.
+pub fn is_wide_descriptor(bytes: [u8]) -> bool { bytes.len() == 1 && (bytes[0] == 'J' || bytes[0] == 'D') }
