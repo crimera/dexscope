@@ -1,0 +1,8 @@
+namespace dex
+
+test "the opcode tables follow their rules" {
+    for i in 0..256u64 {
+        let op = i.to_u8()
+        assert ref_of(op) == ref_rule(op) && op_units(op) == unit_rule(op).to_u64() && format_of(op) == format_rule(op)
+    }
+}

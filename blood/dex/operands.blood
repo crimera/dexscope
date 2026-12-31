@@ -7,7 +7,19 @@ pub enum Format {
     F30t, F31c, F31i, F31t, F32x, F35c, F3rc, F45cc, F4rcc, F51l, Payload,
 }
 
-pub fn format_of(op: u8) -> Format {
+priv const FORMATS: [Format; 256] = format_table()
+
+@inline
+pub fn format_of(op: u8) -> Format { FORMATS[op.to_u64()] }
+
+priv fn format_table() -> [Format; 256] {
+    let out: [Format; 256] = [Format.F10x; 256]
+    for op in 0..256u64 { out[op] = format_rule(op.to_u8()) }
+    out
+}
+
+/// Runs at compile time only.
+priv fn format_rule(op: u8) -> Format {
     match op {
         0x00 | 0x0e => .F10x
         0x01 | 0x04 | 0x07 | 0x21 => .F12x
@@ -51,6 +63,7 @@ pub fn format_of(op: u8) -> Format {
 }
 
 /// True when the unit at the start of an instruction begins a switch or array payload.
+@inline
 pub fn is_payload(unit: u16) -> bool { unit == 0x0100 || unit == 0x0200 || unit == 0x0300 }
 
 /// The registers an instruction names, in operand order: A, B, C, or the argument list of an invoke.
