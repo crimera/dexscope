@@ -439,24 +439,98 @@ priv fn RefWindow.shows(mut w: RefWindow) -> bool {
     w.total > w.from && w.lines.len().to_i64() < w.limit
 }
 
+/// Below this many bodies a scan stays on one core, since sharing it out would cost more than it saves.
+priv const MIN_PARALLEL_BODIES: u64 = 512
+priv const BODIES_PER_TASK: u64 = 512
+
+/// Some of the methods that use an entry of a pool, by position among its users.
+@derive(Copy)
+pub struct UserRun { pub entry: u64, pub pool: u8, pub id: u32, from: u64, to: u64 }
+
+/// Appends the runs that cover the users of a pool entry. There is one even when nothing uses it.
+pub fn push_user_runs(a: Apk, refs: ApkRefs, entry: u64, pool: u8, id: u32, mut out: Vec<UserRun>) {
+    let count = refs.dexes[entry].users(a.entries[entry].dex, pool, id).len()
+    let from: u64 = 0
+    while true {
+        let to = std.num.min(from + BODIES_PER_TASK, count)
+        out.push(UserRun { entry, pool, id, from, to })
+        if to == count { return }
+        from = to
+    }
+}
+
+pub fn UserRun.methods(r: UserRun, a: Apk, refs: ApkRefs) -> Vec<Found> {
+    let v: view view.Dex = a.entries[r.entry].dex
+    refs.dexes[r.entry].methods(v, refs.dexes[r.entry].users(v, r.pool, r.id)[r.from..r.to])
+}
+
+pub fn worth_sharing(runs: [UserRun]) -> bool {
+    let bodies: u64 = 0
+    for r in runs { bodies = bodies + r.to - r.from }
+    bodies >= MIN_PARALLEL_BODIES
+}
+
+/// Counts `n` references at once when none of them is on the page.
+priv fn RefWindow.skips(mut w: RefWindow, n: i64) -> bool {
+    if w.total + n > w.from && w.lines.len().to_i64() < w.limit { return false }
+    w.total = w.total + n
+    true
+}
+
 priv fn incoming_page(a: Apk, t: RefTarget, r: RefRequest, accepted: [bool]) -> RefWindow
 needs { std.tasks.Tasks } fails { Failure } {
     let lookups = incoming_lookups(a, t, r.kind == .All)
+    let package: Option<Vec<u8>> = if r.package is .Some(p) { .Some(dex.mutf8(p)) } else { .None }
     a.with_refs { refs => try {
-        let w = RefWindow { from: r.offset, limit: r.limit, total: 0, lines: [], notes: [] }
+        let runs: Vec<UserRun> = []
         for lookup in lookups {
-            if refs.dexes[lookup.entry].problem is .Some(what) { fail ref_scan_failed(r.apk, what) }
-            let v: view view.Dex = a.entries[lookup.entry].dex
-            for f in refs.dexes[lookup.entry].methods(v, refs.dexes[lookup.entry].users(v, lookup.kind.pool(), lookup.id)) {
-                let ty = v.class(f.class).ty
-                if r.package is .Some(p) { if !ref_in_package(v.type_bytes(ty), dex.mutf8(p)) { continue } }
-                body_references(v, ty, f.method, accepted, lookup.kind.pool(), lookup.id, .None, mut w) catch {
+            // The first file that cannot be used ends the search, once the ones before it are listed.
+            if refs.dexes[lookup.entry].problem.is_some() {
+                runs.push(UserRun { entry: lookup.entry, pool: lookup.kind.pool(), id: lookup.id, from: 0, to: 0 })
+                break
+            }
+            push_user_runs(a, refs, lookup.entry, lookup.kind.pool(), lookup.id, mut runs)
+        }
+        let shared = worth_sharing(runs)
+        let counted: Vec<Vec<RefBody>> = []
+        if shared { counted = std.tasks.par_map_dynamic(runs, 1) { run => run_bodies(a, refs, run, package, .Some(accepted)) } }
+        let w = RefWindow { from: r.offset, limit: r.limit, total: 0, lines: [], notes: [] }
+        for i in 0..runs.len() {
+            let run = runs[i]
+            if refs.dexes[run.entry].problem is .Some(what) { fail ref_scan_failed(r.apk, what) }
+            let v: view view.Dex = a.entries[run.entry].dex
+            for b in if shared { std.mem.take(mut counted[i]) } else { run_bodies(a, refs, run, package, .None) } {
+                // Only the bodies on the page are read again.
+                if b.count is .Some(n) { if w.skips(n) { continue } }
+                body_references(v, b.class, b.method, accepted, run.pool, run.id, .None, mut w) catch {
                     dex.Bad { what, .. } => fail ref_scan_failed(r.apk, what)
                 }
             }
         }
         w
     } }?
+}
+
+/// A body that uses the target, the type of its class, and how many references it has, if that is known.
+@derive(Copy)
+priv struct RefBody { class: u32, method: view.Member, count: Option<i64> }
+
+/// The bodies of a run in a package. They are counted when `accepted` is given, except for one that
+/// cannot be read, so that listing it fails.
+priv fn run_bodies(a: Apk, refs: ApkRefs, run: UserRun, package: Option<Vec<u8>>, accepted: Option<[bool]>) -> Vec<RefBody> {
+    let v: view view.Dex = a.entries[run.entry].dex
+    let out: Vec<RefBody> = []
+    for f in run.methods(a, refs) {
+        let class = v.class(f.class).ty
+        if package is .Some(p) { if !ref_in_package(v.type_bytes(class), p) { continue } }
+        let count: Option<i64> = .None
+        if accepted is .Some(ops) {
+            let w = RefWindow { from: 0, limit: 0, total: 0, lines: [], notes: [] }
+            if (try body_references(v, class, f.method, ops, run.pool, run.id, .None, mut w)).is_ok() { count = .Some(w.total) }
+        }
+        out.push(RefBody { class, method: f.method, count })
+    }
+    out
 }
 
 /// Lists the references in one body: those to `id` in a pool, or with `NO_INDEX` those to anything in

@@ -341,3 +341,51 @@ test "a DEX file that cannot be read fails only the anchors it has" {
         close_apk(move a)
     }
 }
+
+/// A page of the callers of `La;->m()V`, or the code of the error.
+priv fn incoming(a: Apk, offset: i64, limit: i64) -> (i64, Vec<str>) needs { std.tasks.Tasks } {
+    try {
+        let t = parse_target("La;->m()V", .Auto)?
+        let r = RefRequest { apk: "t", target: t.text.clone(), outgoing: false, kind: .Auto, opcodes: [], package: .None, offset, limit }
+        let w = incoming_page(a, t, r, accepted_opcodes([])?)?
+        (w.total, w.lines.clone())
+    } catch { Failure { code, .. } => (-1, [code]) }
+}
+
+test "references keep DEX order when the scan is shared" {
+    provide { std.tasks.PoolTasks } {
+        for count in [3u64, 700] {
+            let dexes: Vec<view.Dex> = []
+            for class in ["Lz;", "Lc;", "Lx;"] { dexes.push(calling_dex(["La;", class.clone(), "V"], class, count, RETURN_VOID)?) }
+            let a = apk_of(move dexes)
+            let all = 3 * count.to_i64()
+            let (total, lines) = incoming(a, 0, all)
+            assert total == all && lines.len().to_i64() == all
+            for i in 0..lines.len() {
+                let n = i % count
+                assert lines[i].starts_with("${["Lz;", "Lc;", "Lx;"][i / count]}->c${n / 100}${n / 10 % 10}${n % 10}()V [")
+            }
+            for offset in [0i64, 1, count.to_i64() - 1, count.to_i64(), all - 2, all, all + 5] {
+                let (count, page) = incoming(a, offset, 4)
+                assert count == all && page == lines.view_of()[std.num.min(offset, all).to_u64()..std.num.min(offset + 4, all).to_u64()]
+            }
+            let edges = a.with_refs { refs => callers_of_m(a, refs) }
+            assert edges.len().to_i64() == all
+            for i in 1..edges.len() { assert edges[i - 1].caller.cmp(edges[i].caller) == .Less }
+            close_apk(move a)
+        }
+    }
+}
+
+priv fn callers_of_m(a: Apk, refs: ApkRefs) -> Vec<CallEdge> needs { std.tasks.Tasks } {
+    let seen: Map<str, Vec<CallEdge>> = Map.new()
+    direct_callers(a, refs, "La;->m()V", mut seen)
+}
+
+test "an unreadable DEX file fails a shared scan too" {
+    provide { std.tasks.PoolTasks } {
+        let a = apk_of([calling_dex(["La;", "Lc;", "V"], CALLER, 700, RETURN_VOID)?, calling_dex(["La;", "Lx;", "V"], "Lx;", 2, CUT_OFF)?])
+        assert incoming(a, 0, 5).1 == ["REFERENCE_SCAN_FAILED"]
+        close_apk(move a)
+    }
+}

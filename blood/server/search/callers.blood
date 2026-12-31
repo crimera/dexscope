@@ -247,12 +247,15 @@ priv fn split_method_symbol(symbol: str) -> Option<(str, str, str)> {
     .Some((symbol[0..arrow].clone(), symbol[arrow + 2..open].clone(), symbol[open..].clone()))
 }
 
-/// The first site of each method that refers to `id`, by caller. A `super` call inside an override of
-/// the same method only chains the overrides together, so it does not count.
-priv fn sites_of(v: view.Dex, r: DexRefs, kind: u8, id: u32, mut out: Vec<CallEdge>) {
+/// The first site of each method of a run, by caller. A `super` call inside an override of the same
+/// method only chains the overrides together, so it does not count.
+priv fn sites_of(a: Apk, refs: ApkRefs, run: UserRun) -> Vec<CallEdge> {
+    let out: Vec<CallEdge> = []
+    let v: view view.Dex = a.entries[run.entry].dex
+    let (kind, id) = (run.pool, run.id)
     let d = v.data.view_of()
     let callee = v.method(id)
-    for f in r.methods(v, r.users(v, kind, id)) {
+    for f in run.methods(a, refs) {
         let code = v.code(f.method.code) catch { dex.Bad { .. } => continue }
         let caller = v.method(f.method.id)
         let overrides = kind == REF_METHOD && caller.name == callee.name && caller.proto == callee.proto
@@ -276,6 +279,20 @@ priv fn sites_of(v: view.Dex, r: DexRefs, kind: u8, id: u32, mut out: Vec<CallEd
             index = index + 1
         }
     }
+    out
+}
+
+/// The first site of each method in `runs`, ordered by caller.
+priv fn edges_of(a: Apk, refs: ApkRefs, runs: [UserRun]) -> Vec<CallEdge> needs { std.tasks.Tasks } {
+    let out: Vec<CallEdge> = []
+    if worth_sharing(runs) {
+        let parts = std.tasks.par_map_dynamic(runs, 1) { run => sites_of(a, refs, run) }
+        for part in move parts { out.append_move(move part) }
+    } else {
+        for run in runs { out.append_move(sites_of(a, refs, run)) }
+    }
+    sorted_edges(mut out)
+    out
 }
 
 /// One edge per caller, in order. A class that is defined twice can give several.
@@ -289,22 +306,23 @@ priv fn sorted_edges(mut edges: Vec<CallEdge>) {
 
 /// The direct callers of a method. `seen` keeps the answers, since many classes of a tree implement the
 /// same few interfaces, whose methods have thousands of callers.
-priv fn direct_callers(a: Apk, refs: ApkRefs, symbol: str, mut seen: Map<str, Vec<CallEdge>>) -> Vec<CallEdge> {
+priv fn direct_callers(a: Apk, refs: ApkRefs, symbol: str, mut seen: Map<str, Vec<CallEdge>>) -> Vec<CallEdge>
+needs { std.tasks.Tasks } {
     if seen.get_view_str(symbol) is .Some(known) { return known.to_owned() }
-    let out: Vec<CallEdge> = []
+    let runs: Vec<UserRun> = []
     if split_method_symbol(symbol) is .Some((class, name, signature)) {
         for i in 0..a.entries.len() {
-            let v: view view.Dex = a.entries[i].dex
-            if find_method_id(v, class, name, signature) is .Some(id) { sites_of(v, refs.dexes[i], REF_METHOD, id, mut out) }
+            if find_method_id(a.entries[i].dex, class, name, signature) is .Some(id) { push_user_runs(a, refs, i, REF_METHOD, id, mut runs) }
         }
-        sorted_edges(mut out)
     }
+    let out = edges_of(a, refs, runs)
     seen.insert(symbol.clone(), out.clone())
     out
 }
 
 /// The callers of a method or, when it has none, of the methods it overrides.
-priv fn method_callers(a: Apk, refs: ApkRefs, symbol: str, mut seen: Map<str, Vec<CallEdge>>) -> Vec<CallEdge> {
+priv fn method_callers(a: Apk, refs: ApkRefs, symbol: str, mut seen: Map<str, Vec<CallEdge>>) -> Vec<CallEdge>
+needs { std.tasks.Tasks } {
     let direct = direct_callers(a, refs, symbol, mut seen)
     if direct.len() > 0 { return direct }
     let out: Vec<CallEdge> = []
@@ -320,14 +338,12 @@ priv fn method_callers(a: Apk, refs: ApkRefs, symbol: str, mut seen: Map<str, Ve
     out
 }
 
-priv fn field_users(a: Apk, refs: ApkRefs, t: RefTarget) -> Vec<CallEdge> {
-    let out: Vec<CallEdge> = []
+priv fn field_users(a: Apk, refs: ApkRefs, t: RefTarget) -> Vec<CallEdge> needs { std.tasks.Tasks } {
+    let runs: Vec<UserRun> = []
     for i in 0..a.entries.len() {
-        let v: view view.Dex = a.entries[i].dex
-        if target_id(v, t) is .Some(id) { sites_of(v, refs.dexes[i], REF_FIELD, id, mut out) }
+        if target_id(a.entries[i].dex, t) is .Some(id) { push_user_runs(a, refs, i, REF_FIELD, id, mut runs) }
     }
-    sorted_edges(mut out)
-    out
+    edges_of(a, refs, runs)
 }
 
 /// The tree of callers of a method, or of the methods that use a field.
