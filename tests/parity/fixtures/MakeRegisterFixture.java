@@ -2,7 +2,7 @@
 // The methods are not meant to run; they exist to give analyze_registers parameter layouts that
 // the YouTube APKs lack (Compose, Kotlin $default, wide parameters, huge register frames).
 //
-//   java --class-path build/libs/dexscope-0.1.0.jar MakeRegisterFixture.java OUT_DIR
+//   java --class-path build/libs/dexscope.jar MakeRegisterFixture.java OUT_DIR
 import com.android.tools.smali.dexlib2.AccessFlags;
 import com.android.tools.smali.dexlib2.Opcode;
 import com.android.tools.smali.dexlib2.Opcodes;

@@ -2,7 +2,7 @@
 
 Compares the native dexscope daemon against the JVM daemon, byte for byte, for every ported command.
 
-Prerequisites: the JVM jar at `build/libs/dexscope-0.1.0.jar` (override with `DEXSCOPE_JAR`), the native binary at `client-native/target/release/client-native` (override with `NATIVE_BIN`), and the APKs under `/Volumes/realme/Dev/morphe/downloads`.
+Prerequisites: the JVM jar at `build/libs/dexscope.jar` (override with `DEXSCOPE_JAR`), the native binary at `client-native/target/release/client-native` (override with `NATIVE_BIN`), and the APKs under `/Volumes/realme/Dev/morphe/downloads`.
 
 Run all cases with `tests/parity/run.sh`. Pass `--filter SUBSTR` or `--cases FILE` (repeatable) to narrow the run; extra arguments go straight to `parity.py`.
 

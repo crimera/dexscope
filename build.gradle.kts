@@ -8,7 +8,8 @@ plugins {
 }
 
 group = "app.dexscope"
-version = "0.1.0"
+// Releases pass -PreleaseVersion from the git tag; see scripts/package-macos.sh.
+version = providers.gradleProperty("releaseVersion").getOrElse("0.0.0-dev")
 
 java {
     toolchain {
@@ -66,8 +67,9 @@ tasks.test {
 tasks.jar {
     manifest {
         attributes["Main-Class"] = "app.dexscope.analysis.DexscopeMainKt"
+        attributes["Implementation-Version"] = project.version.toString()
     }
-    archiveBaseName.set("dexscope")
+    archiveFileName.set("dexscope.jar")
     duplicatesStrategy = DuplicatesStrategy.EXCLUDE
     from(configurations.runtimeClasspath.get().map { if (it.isDirectory) it else zipTree(it) })
 }

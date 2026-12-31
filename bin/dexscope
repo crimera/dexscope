@@ -14,13 +14,7 @@ fi
 if [ -n "${DEXSCOPE_JAR:-}" ]; then
     jar_path=$DEXSCOPE_JAR
 else
-    jar_path=''
-    for candidate in "$project_dir"/build/libs/dexscope-*.jar; do
-        if [ -f "$candidate" ]; then
-            jar_path=$candidate
-            break
-        fi
-    done
+    jar_path=$project_dir/build/libs/dexscope.jar
 fi
 
 if [ -z "$jar_path" ] || [ ! -f "$jar_path" ]; then

@@ -4,7 +4,7 @@
 # parity.py (for example --filter SUBSTR or --cases FILE).
 #
 # Environment overrides:
-#   DEXSCOPE_JAR  JVM daemon jar (default: build/libs/dexscope-0.1.0.jar)
+#   DEXSCOPE_JAR  JVM daemon jar (default: build/libs/dexscope.jar)
 #   NATIVE_BIN    native daemon binary (default: client-native/target/release/client-native)
 #   DSP_SOCK_PREFIX  socket path prefix (default: /tmp/dsp), unique per concurrent run
 #   NATIVE_CMD    shell command that starts the native daemon instead of NATIVE_BIN,
@@ -20,7 +20,7 @@ JVM_SOCK="$DSP_SOCK_PREFIX-jvm.sock"
 NAT_SOCK="$DSP_SOCK_PREFIX-nat.sock"
 # The native daemon names its JVM sidecar socket "<--socket>.jvm".
 NAT_SIDECAR_SOCK="$NAT_SOCK.jvm"
-DEXSCOPE_JAR="${DEXSCOPE_JAR:-$REPO/build/libs/dexscope-0.1.0.jar}"
+DEXSCOPE_JAR="${DEXSCOPE_JAR:-$REPO/build/libs/dexscope.jar}"
 NATIVE_BIN="${NATIVE_BIN:-$REPO/client-native/target/release/client-native}"
 YT_APK=/Volumes/realme/Dev/morphe/downloads/youtube-20.51.39.apk
 YTM_APK=/Volumes/realme/Dev/morphe/downloads/youtube-music-8.51.51.apk

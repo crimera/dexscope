@@ -40,7 +40,7 @@ import java.util.concurrent.atomic.AtomicReference
  * primitives it wires together.
  */
 object DexscopeClient {
-    const val VERSION = "0.1.0"
+    val VERSION: String = DexscopeClient::class.java.`package`?.implementationVersion ?: "0.0.0-dev"
 
     private const val MAIN_CLASS = "app.dexscope.analysis.DexscopeMainKt"
     private const val DEFAULT_FALLBACK_SOCKET = "/tmp/dexscope.sock"
