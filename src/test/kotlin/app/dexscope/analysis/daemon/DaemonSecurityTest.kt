@@ -362,7 +362,7 @@ class DaemonSecurityTest {
             val responseClass = Class.forName("app.dexscope.analysis.daemon.DaemonServer\$WireResponse")
             val response = responseClass.getDeclaredConstructor(String::class.java, Boolean::class.javaPrimitiveType)
                 .also { it.isAccessible = true }
-                .newInstance("x".repeat(2 * 1024 * 1024), false)
+                .newInstance("x".repeat(16 * 1024 * 1024), false)
             val writeResponse = DaemonServer::class.java.getDeclaredMethod(
                 "writeResponse",
                 BufferedWriter::class.java,
@@ -371,7 +371,7 @@ class DaemonSecurityTest {
             val sink = StringWriter()
             writeResponse.invoke(server, BufferedWriter(sink), response)
             val output = sink.toString()
-            assertTrue(output.contains("ERR 413 RESPONSE_TOO_LARGE"), output)
+            assertTrue(output.contains("ERR 413 RESPONSE_TOO_LARGE"), output.take(4096))
             assertTrue(output.length < 4096, "oversized payload escaped the server cap")
         } finally {
             server.close()
