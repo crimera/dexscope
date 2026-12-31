@@ -162,3 +162,85 @@ test "the first bad entry of an archive is the one reported" {
         assert opened(dir, [("t", .Text)], LIMITS)?.starts_with("NO_DEX: ")
     }
 }
+
+/// Writes an APK that defines `class` and nothing else.
+priv fn write_apk(dir: std.r#test.TempDir, class: str) -> str needs { std.sys.Fs } fails { dex.Bad, zip.Error, std.sys.IoError } {
+    let archive = zip.Archive.new()
+    archive.put("classes.dex", dex_of([class.clone()])?, .Deflated)?
+    let path = dir.join("${class.len()}.apk")?
+    std.sys.Fs.write(path, archive.to_bytes())?
+    path
+}
+
+/// The class the APK at `path` defines, or the code of the failure.
+priv fn class_in(repo: Repository, path: str) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+    repo.with_apk(path) { a => try first_class(a) } catch { f => f.code }
+}
+
+test "an open APK is used while another one is read" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = write_apk(dir, "La;")?
+        let repo = Repository.new(2, Limits { ..LIMITS })
+        defer Repository.close(move repo)
+        assert class_in(repo, path) == "La;"
+        // Taking the lock of the load again here would trap.
+        repo.loading.with { mut loads =>
+            assert class_in(repo, path) == "La;" && loads == 1
+            assert repo.info().len() == 1
+            repo.clear()
+            assert repo.info().len() == 0
+        }
+        assert class_in(repo, path) == "La;"
+        assert repo.loading.with { mut loads => loads } == 2
+    }
+}
+
+test "requests that open the same APK at once read it once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = write_apk(dir, "La;")?
+        for _ in 0..20 {
+            let repo = Repository.new(2, Limits { ..LIMITS })
+            defer Repository.close(move repo)
+            let answers = std.tasks.for_n_bounded(12, 12) { _ => class_in(repo, path) }
+            for class in answers { assert class == "La;" }
+            assert repo.loading.with { mut loads => loads } == 1 && repo.info().len() == 1
+        }
+    }
+}
+
+test "a load that fails leaves nothing behind" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let good = write_apk(dir, "La;")?
+        let bad = dir.join("bad.apk")?
+        std.sys.Fs.write(bad, dex_of(["La;"])?.view_of()[0..0x70].to_vec())?
+        let repo = Repository.new(2, Limits { ..LIMITS })
+        defer Repository.close(move repo)
+        for _ in 0..2 { assert class_in(repo, bad) == "DEX_PARSE_FAILED" }
+        assert repo.info().len() == 0
+        assert class_in(repo, good) == "La;" && repo.info().len() == 1
+    }
+}
+
+test "loads, evictions and trims at once give every request its own APK" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let classes = ["La;", "Lbb;", "Lccc;"]
+        let paths: Vec<str> = []
+        for class in classes { paths.push(write_apk(dir, class)?) }
+        let repo = Repository.new(1, Limits { ..LIMITS })
+        defer Repository.close(move repo)
+        let answers = std.tasks.for_n_bounded(400, 12) { i =>
+            if i % 7 == 0 { repo.clear() }
+            class_in(repo, paths[i % 3])
+        }
+        for i in 0..answers.len() { assert answers[i] == classes[i % 3] }
+        assert repo.info().len() <= 1
+    }
+}

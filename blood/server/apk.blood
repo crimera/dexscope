@@ -252,11 +252,20 @@ priv fn dex_buffer(zip: ZipFile, i: u64) -> Vec<u8> fails { ZipBad } { zip.read(
 
 priv linear struct Cached { path: str, stamp: Stamp, apk: std.sync.Shared<Apk> }
 
-/// The open APKs, most recently used first. Loads run one at a time.
-pub struct Repository { priv cached: std.sync.Mutex<Vec<Cached>>, priv max: u64, priv limits: Limits }
+/// The open APKs, most recently used first.
+///
+/// `loading` is held while an APK is read, so loads run one at a time and two requests for the same APK
+/// read it once. `cached` is held only to look at the list or change it, so a request for an APK that is
+/// open never waits for a load. `loading` is always taken first. It counts the loads.
+pub struct Repository {
+    priv cached: std.sync.Mutex<Vec<Cached>>,
+    priv loading: std.sync.Mutex<u64>,
+    priv max: u64,
+    priv limits: Limits,
+}
 
 pub fn Repository.new(max: u64, move limits: Limits) -> Repository {
-    Repository { cached: std.sync.Mutex.new(Vec.new_linear<Cached>()), max, limits }
+    Repository { cached: std.sync.Mutex.new(Vec.new_linear<Cached>()), loading: std.sync.Mutex.new(0u64), max, limits }
 }
 
 priv fn drop_cached(move c: Cached) {
@@ -265,7 +274,8 @@ priv fn drop_cached(move c: Cached) {
 }
 
 pub fn Repository.close(move r: Repository) {
-    let Repository { cached, .. } = move r
+    let Repository { cached, loading, .. } = move r
+    let _ = std.sync.Mutex.into_inner(move loading)
     Vec.drain_with(std.sync.Mutex.into_inner(move cached)) { move c => drop_cached(move c) }
 }
 
@@ -291,18 +301,11 @@ pub fn Repository.with_apk<R>(
 priv fn Repository.share(r: Repository, name: str) -> std.sync.Shared<Apk> needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
     let path = resolve(name)?
     let now = stamp(path)?
-    r.cached.with { mut list =>
-        for i in 0..list.len_linear() {
-            if list.view_linear()[i].path != path { continue }
-            let hit = list.remove(i) catch { NotFound {} => break }
-            if hit.stamp == now {
-                let handle = hit.apk.share()
-                push_front(mut list, move hit)
-                return handle
-            }
-            drop_cached(move hit)
-            break
-        }
+    if r.cached_apk(path, now) is .Some(handle) { return handle }
+    r.loading.with { mut loads =>
+        // Another request may have opened it while this one waited.
+        if r.cached_apk(path, now) is .Some(handle) { return handle }
+        loads = loads + 1
         let apk = load(path, name, r.limits)?
         let after = try stamp(path)
         if !(after is .Ok(s) && s == now) {
@@ -318,13 +321,39 @@ priv fn Repository.share(r: Repository, name: str) -> std.sync.Shared<Apk> needs
         }
         let fresh = std.sync.Shared.new(move apk)
         let handle = fresh.share()
-        push_front(mut list, Cached { path: path.clone(), stamp: now, apk: move fresh })
-        while list.len_linear() > r.max {
-            let old = list.pop_linear() catch { NotFound {} => break }
-            drop_cached(move old)
-        }
+        r.keep(Cached { path, stamp: now, apk: move fresh })
         handle
     }
+}
+
+/// The open APK at `path`, if the file is still the one that was read. One that has changed is dropped.
+priv fn Repository.cached_apk(r: Repository, path: str, now: Stamp) -> Option<std.sync.Shared<Apk>> {
+    r.cached.with { mut list =>
+        for i in 0..list.len_linear() {
+            if list.view_linear()[i].path != path { continue }
+            let hit = list.remove(i) catch { NotFound {} => break }
+            if hit.stamp == now {
+                let handle = hit.apk.share()
+                push_front(mut list, move hit)
+                return .Some(handle)
+            }
+            drop_cached(move hit)
+            break
+        }
+        .None
+    }
+}
+
+/// Puts `c` in the cache and drops the APKs that no longer fit.
+priv fn Repository.keep(r: Repository, move c: Cached) {
+    let dropped = r.cached.with { mut list =>
+        push_front(mut list, move c)
+        let out = Vec.new_linear<Cached>()
+        while list.len_linear() > r.max { out.push_linear(list.pop_linear() catch { NotFound {} => break }) }
+        out
+    }
+    // Freeing an APK takes a while, so it is not done under the lock.
+    Vec.drain_with(move dropped) { move old => drop_cached(move old) }
 }
 
 /// Puts `c` first and keeps the order of the rest.
