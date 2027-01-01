@@ -1,43 +1,39 @@
 #!/usr/bin/env bash
-# Builds dist/dexscope-macos-{arm64,x86_64}.tar.gz and dist/SHA256SUMS on macOS.
+# Builds dist/dexscope-macos-arm64.tar.gz and dist/SHA256SUMS on an Apple Silicon Mac.
 # Usage: scripts/package-macos.sh VERSION (without a leading "v")
 set -euo pipefail
 
 VERSION="${1:?usage: package-macos.sh VERSION}"
+if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+  echo "error: '$VERSION' is not a version such as 1.2.3" >&2
+  exit 1
+fi
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DIST="$ROOT/dist"
+NAME=dexscope-macos-arm64
+VERSION_FILE="$ROOT/blood/client/version.blood"
 
-export DEXSCOPE_VERSION="$VERSION"
-export MACOSX_DEPLOYMENT_TARGET=11.0
+# Blood compiles for the CPU of the build machine by default. Every Apple Silicon Mac runs M1 code.
+export BLOOD_CPU=apple-m1
 
-cd "$ROOT"
-./gradlew singleFileDist "-PreleaseVersion=$VERSION" --no-daemon --console=plain &
-gradle_pid=$!
-
-cd "$ROOT/client-native"
-rustup target add aarch64-apple-darwin x86_64-apple-darwin
-cargo build --release --locked --target aarch64-apple-darwin --target x86_64-apple-darwin
-wait "$gradle_pid"
+original="$(mktemp)"
+cp "$VERSION_FILE" "$original"
+trap 'cp "$original" "$VERSION_FILE"; rm -f "$original"' EXIT
+sed -i '' "s/^priv const VERSION: str = .*/priv const VERSION: str = \"$VERSION\"/" "$VERSION_FILE"
 
 rm -rf "$DIST"
-mkdir -p "$DIST"
-for arch in arm64 x86_64; do
-  name="dexscope-macos-$arch"
-  target="${arch/arm64/aarch64}-apple-darwin"
-  mkdir "$DIST/$name"
-  cp "$ROOT/client-native/target/$target/release/client-native" "$DIST/$name/dexscope"
-  cp "$ROOT/build/distributions/dexscope" "$DIST/$name/dexscope-server"
-  cp "$ROOT/LICENSE" "$ROOT/NOTICE" "$ROOT/README.md" "$DIST/$name/"
-  codesign --force --sign - "$DIST/$name/dexscope"
-  COPYFILE_DISABLE=1 tar -C "$DIST" -czf "$DIST/$name.tar.gz" "$name"
-done
+mkdir -p "$DIST/$NAME"
+(cd "$ROOT/blood" && blood build dexscope.main --release -o "$DIST/$NAME/dexscope")
+cp "$ROOT/LICENSE" "$ROOT/NOTICE" "$ROOT/README.md" "$DIST/$NAME/"
+codesign --force --sign - "$DIST/$NAME/dexscope"
 
-cd "$DIST"
-shasum -a 256 ./*.tar.gz | sed 's|\./||' >SHA256SUMS
-
-reported="$("$DIST/dexscope-macos-$(uname -m)/dexscope" --version)"
+reported="$("$DIST/$NAME/dexscope" --version)"
 if [[ "$reported" != "dexscope $VERSION" ]]; then
   echo "error: built binary reports '$reported', expected 'dexscope $VERSION'" >&2
   exit 1
 fi
-cat SHA256SUMS
+python3 "$ROOT/blood/tests/client_smoke.py" "$DIST/$NAME/dexscope"
+
+COPYFILE_DISABLE=1 tar -C "$DIST" -czf "$DIST/$NAME.tar.gz" "$NAME"
+cd "$DIST"
+shasum -a 256 "$NAME.tar.gz" | tee SHA256SUMS

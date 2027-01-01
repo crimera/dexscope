@@ -115,7 +115,6 @@ version from the commit subjects since the last tag and publishes the macOS
 archive. Pull requests run the same tests and build the archive without
 publishing it.
 
-
 - `fix:` and `perf:` release a patch version.
 - `feat:` and breaking changes (`feat!:`) release a minor version while
   Dexscope is below 1.0. To release 1.0, remove the `breaking` rule from
