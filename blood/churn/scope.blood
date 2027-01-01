@@ -14,6 +14,11 @@ pub struct Touched { pub classes: Set<u32>, pub methods: Set<MethodKey> }
 
 pub fn Scope.has_type(s: Scope, symbols: Symbols, ty: u32) -> bool {
     if s.touched is .Some(t) { if !t.classes.contains(ty) { return false } }
+    s.has_prefix(symbols, ty)
+}
+
+/// Ignores `touched`, for modes that also cover code the patches only read.
+pub fn Scope.has_prefix(s: Scope, symbols: Symbols, ty: u32) -> bool {
     for p in s.prefixes { if std.bytes.starts_with(symbols.bytes(ty), p) { return true } }
     false
 }

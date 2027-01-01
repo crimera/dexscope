@@ -9,9 +9,13 @@ pub struct CodeEdits {
     pub edited_methods: u64,
     pub hoisted: u64,
     pub padded: u64,
+    pub outlined: u64,
+    pub outline_helpers: u64,
+    /// Runs of appends that stayed because their DEX has no room for another method reference.
+    pub outline_full: u64,
 }
 
-pub struct CodeModes { pub append: bool, pub prepend: bool, pub swap: bool, pub hoist: bool, pub nop: bool }
+pub struct CodeModes { pub append: bool, pub prepend: bool, pub swap: bool, pub hoist: bool, pub nop: bool, pub outline: bool }
 
 const MAX_HOISTED_REGISTERS: u64 = 250
 
@@ -168,15 +172,46 @@ priv fn store(mut m: dex.Method, move edit: EditedMethod) {
     m.code = .Some(move code)
 }
 
+/// Outlines each `toString()` of one file. Patches read labels from models they neither change nor call,
+/// so what a patch set touched does not limit this mode.
+priv fn outline_unit(
+    mut a: App, unit: u64, scope: Scope, mut outliner: Outliner, edited: Set<u32>, mut result: CodeEdits,
+) -> () fails { dex.Bad } {
+    for class in 0..a.units[unit].dex.classes.len() {
+        let home = Home { unit, class }
+        let ty = a.units[unit].types[a.class(home).ty.to_u64()]
+        if !a.is_loaded(home) || !scope.has_prefix(a.symbols, ty) { continue }
+        for at in 0..a.class(home).virtual_methods.len() {
+            let m = a.class(home).virtual_methods[at]
+            let id = m.id
+            let flags = m.flags
+            let key = a.units[unit].methods[id.to_u64()]
+            if !outliner.accepts(key, flags) { continue }
+            let body: Option<dex.Code> = .None
+            if m.code is .Some(c) { body = .Some(c.clone()) }
+            let .Some(code) = move body else { continue }
+            let outlined = outliner.apply(mut a.units[unit], mut a.symbols, key, flags, code)?
+            let .Some(done) = move outlined else { continue }
+            a.units[unit].dex.classes[class].virtual_methods[at].code = .Some(move done)
+            a.units[unit].changed = true
+            result.outlined = result.outlined + 1
+            result.classes.push(ty)
+            if !edited.contains(id) { result.edited_methods = result.edited_methods + 1 }
+        }
+    }
+}
+
 /// Runs every requested code edit in place and marks the files that change.
 pub fn edit_code(mut a: App, scope: Scope, modes: CodeModes, seed: i64) -> CodeEdits fails { Failure, dex.Bad } {
     let plan = ProtoPlan { edits: Map.new<MethodKey, ProtoEdit>(), skipped: 0 }
     if modes.append || modes.prepend || modes.swap {
         plan = plan_prototypes(mut a, scope, modes.swap, modes.append, modes.prepend, seed)?
     }
-    let result = CodeEdits { prototypes: [], skipped: plan.skipped, classes: [], edited_methods: 0, hoisted: 0, padded: 0 }
+    let result = CodeEdits { prototypes: [], skipped: plan.skipped, classes: [], edited_methods: 0, hoisted: 0, padded: 0, outlined: 0, outline_helpers: 0, outline_full: 0 }
+    let outliner = Outliner.new(mut a, seed)
     for unit in 0..a.units.len() {
         let slots = ProtoSlots.of(a, unit, plan)?
+        let edited_ids = Set.new<u32>()
         for class in 0..a.units[unit].dex.classes.len() {
             let home = Home { unit, class }
             if !a.is_loaded(home) { continue }
@@ -186,6 +221,7 @@ pub fn edit_code(mut a: App, scope: Scope, modes: CodeModes, seed: i64) -> CodeE
                 let edited = edit_method(mut a, Member { home, at }, scope, modes, plan, seed, mut slots)?
                 let .Some(edit) = move edited else { continue }
                 result.edited_methods = result.edited_methods + 1
+                edited_ids.insert(method_at(a.class(home), at).id)
                 if edit.hoisted { result.hoisted = result.hoisted + 1 }
                 if edit.padded { result.padded = result.padded + 1 }
                 if at < direct {
@@ -200,7 +236,12 @@ pub fn edit_code(mut a: App, scope: Scope, modes: CodeModes, seed: i64) -> CodeE
             }
         }
         slots.finish(mut a.units[unit], a.symbols)
+        // Prototype edits must find room for their references, so helpers only get what those leave.
+        if modes.outline { outline_unit(mut a, unit, scope, mut outliner, edited_ids, mut result)? }
     }
+    result.outline_helpers = outliner.helpers.len()
+    result.outline_full = outliner.full
+    outliner.finish(mut a)
     for e in plan.edits.values_view() {
         result.prototypes.push(Prototype {
             method: e.key, parameters: e.parameters.clone(), order: e.order.clone(), appended: e.appended,

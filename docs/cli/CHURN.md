@@ -33,10 +33,11 @@ dexscope churn APK -o OUT_APK --mode MODE[,MODE...] [--mode MODE ...]
 | `hoist` | Copies arguments to locals at entry, then zeroes the registers they arrived in |
 | `decoy` | Adds a sibling class per package and interface list, with stub bodies |
 | `nop` | Inserts `nop`s to change the distance between instructions |
+| `outline` | Moves runs of `append` calls in `toString()` methods to shared static helpers |
 
 | Preset | Modes |
 |---|---|
-| `strict` | `names`, `append-i`, `hoist`, `decoy`: changes most R8 upgrades make |
+| `strict` | `names`, `append-i`, `hoist`, `decoy`, `outline`: changes most R8 upgrades make |
 | `stress` | `strict` plus `swap` and `prepend-param` |
 
 - Modes compose, and presets can be combined with modes. `repack` wins over `names` for a class that both would rename.
@@ -55,11 +56,26 @@ that a patch added count too.
 
 - `names`, `members`, `repack`, and `decoy` apply to the classes of those methods. A class
   that is alone in its package trades names with a neighbor, or takes a free name.
+- `outline` ignores it and covers every `toString()` in `--scope`, because patches read labels from
+  models that they neither change nor call.
 - The other modes apply to those methods only, not to the rest of their classes.
 
 The summary counts `modified_classes`, `modified_methods`, and `direct_callees`. The command
 fails with `NOTHING_TOUCHED` when the two APKs do not differ within the scope. Code a patch
 matches but neither changes nor calls is not covered; add a `--scope` run for that.
+
+### Outlining
+
+R8 moves code that repeats across the app to shared helpers, and what repeats changes with every
+build. `outline` imitates the case that patches notice most: finding a model field through the label
+in front of it in `toString()`. A run of two to four appends starts at a random place, so a label can
+stay in the method while its value moves to the helper, or the other way round. Another `--seed`
+splits other labels.
+
+Methods that branch, or that would need more than 16 registers, are left alone. A DEX can name 65,536
+methods, and some are almost full. There, runs share the helpers that take only objects and strings,
+and `outline_runs_without_room` counts the runs that had to stay inline. Other kinds of code are not
+outlined.
 
 ### Prototype edits
 

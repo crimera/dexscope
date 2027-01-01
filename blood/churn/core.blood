@@ -287,6 +287,8 @@ pub fn Unit.method(mut u: Unit, s: Symbols, key: MethodKey) -> u32 {
     i
 }
 
+pub fn Unit.has_method(u: Unit, key: MethodKey) -> bool { u.method_ids.contains(key) }
+
 /// Points an existing pool entry, and so everything that names it, at another method.
 pub fn Unit.replace_method(mut u: Unit, s: Symbols, at: u32, key: MethodKey) {
     let entry = dex.MethodId { class: u.ty(s, key.class), proto: u.proto(s, key.proto), name: u.string(s.bytes(key.name)) }

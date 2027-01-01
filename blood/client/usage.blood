@@ -68,8 +68,8 @@ Commands:
   verify-diff APK1 APK2 [--table]
   churn APK -o OUT_APK --mode MODE[,MODE...] [--mode MODE ...] [--scope PREFIX ...]
         [--touched-from BASELINE_PATCHED_APK] [--seed N] [--repack-to PACKAGE] [--map FILE]
-        (modes: names, members, repack, append-i, prepend-param, swap, hoist, decoy, nop;
-         presets: strict = names,append-i,hoist,decoy; stress = strict,swap,prepend-param)
+        (modes: names, members, repack, append-i, prepend-param, swap, hoist, decoy, nop, outline;
+         presets: strict = names,append-i,hoist,decoy,outline; stress = strict,swap,prepend-param)
   hook-diff BASELINE_PATCHED_APK CHURNED_PATCHED_APK --map FILE [--hook-prefix PREFIX]
         [--exclude-hook PREFIX ...] [--limit N]   (exits 1 on missing calls, clobbered reads,
         or arguments with another origin)

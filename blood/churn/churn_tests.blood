@@ -483,7 +483,7 @@ test "names mode renames every minified class in scope and resolves all referenc
 test "same seed is deterministic and the input is untouched" {
     provide { std.sys.Host } {
         let before = std.sys.Fs.read("tests/fixtures/churn/base.dex")?
-        let all = ["names", "members", "repack", "append-i", "prepend-param", "swap", "hoist", "decoy", "nop"]
+        let all = ["names", "members", "repack", "append-i", "prepend-param", "swap", "hoist", "decoy", "nop", "outline"]
         let one = churn_fixture("base", all)?
         let two = churn_fixture("base", all)?
         let a = load_units(one.result.units, one.app.symbols.clone())?
@@ -747,7 +747,7 @@ test "decoy adds a sibling with the same shape" {
 
 test "all modes compose and the map inverts them" {
     provide { std.sys.Host } {
-        let all = ["names", "members", "repack", "append-i", "prepend-param", "swap", "hoist", "decoy", "nop"]
+        let all = ["names", "members", "repack", "append-i", "prepend-param", "swap", "hoist", "decoy", "nop", "outline"]
         let c = churn_fixture("base", all)?
         assert valid(c.result)
         let churned = Set.new<MethodKey>()
@@ -895,7 +895,7 @@ test "hook diff reports arguments that come from another parameter" {
 
 test "hook diff traces fields constants and calls through every mode" {
     provide { std.sys.Host } {
-        let modes = ["names", "members", "repack", "append-i", "prepend-param", "swap", "hoist", "nop"]
+        let modes = ["names", "members", "repack", "append-i", "prepend-param", "swap", "hoist", "nop", "outline"]
         let c = churn_fixture("origins", modes)?
         let target = find_method_key(c.input, "Lcom/x/o;", "run")
         assert valid(c.result)
@@ -956,11 +956,11 @@ test "hook diff groups missing calls by extension class" {
 test "presets expand and combine with modes" {
     provide { std.sys.Host } {
         let strict = parse_modes(["strict"])?
-        assert std.text.join(strict, "|") == "names|append-i|hoist|decoy"
+        assert std.text.join(strict, "|") == "names|append-i|hoist|decoy|outline"
         let stress = parse_modes([" Stress "])?
-        assert std.text.join(stress, "|") == "names|append-i|prepend-param|swap|hoist|decoy"
+        assert std.text.join(stress, "|") == "names|append-i|prepend-param|swap|hoist|decoy|outline"
         let combined = parse_modes(["strict", "nop", "names"])?
-        assert std.text.join(combined, "|") == "names|append-i|hoist|decoy|nop"
+        assert std.text.join(combined, "|") == "names|append-i|hoist|decoy|nop|outline"
         assert parse_code(["strict", "lenient"]) == "INVALID_ARGUMENT"
     }
 }
@@ -1099,5 +1099,82 @@ test "hook diff rejects an unpatched baseline and a foreign map" {
         let c = churn_fixture("base", ["names"])?
         assert hook_diff_code(c.input.clone(), c.input.clone(), c.map, []) == "NO_HOOKS_FOUND"
         assert map_code("{\"format\":\"other\"}") == "INVALID_CHURN_MAP"
+    }
+}
+
+/// What a straight-line `toString()` appends: literals as they are and fields by name.
+priv fn appended_text(a: App, home: Home, at: u64, arguments: Map<u32, str>, mut out: Vec<str>) -> () fails { dex.Bad } {
+    let held = arguments.clone()
+    let u = a.units[home.unit]
+    let .Some(code) = method_at(a.class(home), at).code else { return }
+    let insns = code.insns.view_of()
+    for pos in dex.starts(insns)? {
+        let op = (insns[pos] & 0xff).to_u8()
+        let regs = registers_of(insns, pos)
+        if op == 0x1a {
+            held.insert(regs[0], display(u.dex.strings[insns[pos + 1].to_u64()]))
+        } else if op >= 0x52 && op <= 0x58 {
+            assert (held.get_view(regs[1]) ?? "") == "this"
+            held.insert(regs[0], a.symbols.text(u.fields[insns[pos + 1].to_u64()].name))
+        } else if op == 0x02 || op == 0x05 || op == 0x08 {
+            held.insert(regs[0], (held.get_view(regs[1]) ?? "?").to_owned())
+        } else if u.invoked(insns, pos) is .Some(m) {
+            if op == 0x71 {
+                let .Found { member } = a.resolve_method(m) else { assert false; return }
+                let inner = Map.new<u32, str>()
+                for i in 0..regs.len() { inner.insert(i.to_u32(), (held.get_view(regs[i]) ?? "?").to_owned()) }
+                appended_text(a, member.home, member.at, inner, mut out)?
+            } else if regs.len() > 1 {
+                out.push((held.get_view(regs[1]) ?? "?").to_owned())
+            }
+        }
+    }
+}
+
+priv fn model_text(a: App) -> str fails { dex.Bad } {
+    let home = class_home(a, "Lcom/x/Model;")
+    let c = a.class(home)
+    let .Some(code) = method_at(c, 0).code else { return "" }
+    let held = Map.new<u32, str>()
+    held.insert(code.registers.to_u32() - 1, "this")
+    let out: Vec<str> = []
+    appended_text(a, home, 0, held, mut out)?
+    std.text.join(out, "|")
+}
+
+test "outline moves appends to helpers without changing the text" {
+    provide { std.sys.Host } {
+        let text = "Model(a=|a|, b=|b|, c=|c|, d=|d|)"
+        assert model_text(fixture("models")?)? == text
+        let after_value: u64 = 0
+        for seed in 1..21i64 {
+            let request = ChurnRequest {
+                apk: "models", output: "churned.dex", map: .None, modes: ["outline"], scopes: ["com.x."], seed,
+                repack_to: .None, touched_from: .None,
+            }
+            let result = run(fixture("models")?, .None, request)?
+            assert_valid(result)
+            // The branching toString is left alone.
+            assert count_of(result, "outlined_methods") == 1
+            let app = load_units(result.units, Symbols.new())?
+            assert model_text(app)? == text
+            let code = code_of(app, "Lcom/x/Model;", "toString")?
+            let call = called(app, "Lcom/x/Model;", "toString", code.first_op(0x71))?
+            let first = app.symbols.protos[call.proto.to_u64()].params[1]
+            if app.symbols.text(first) != "Ljava/lang/String;" { after_value = after_value + 1 }
+        }
+        // Some helpers start at a value, which leaves its label behind, and some at a label.
+        assert after_value > 0 && after_value < 20
+    }
+}
+
+test "outline covers models the patches did not touch" {
+    provide { std.sys.Host } {
+        let base = fixture("models")?
+        let target = find_method_key(base, "Lcom/x/a;", "a")
+        let patched = patch(mut base, 0, .None, [target], .None)?
+        let c = churn_touched("models", ["outline"], ["com.x."], patched, "patched.dex")?
+        assert_valid(c.result)
+        assert count_of(c.result, "outlined_methods") == 1
     }
 }

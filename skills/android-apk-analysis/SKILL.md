@@ -210,8 +210,8 @@ dexscope churn /data/app.apk -o /tmp/churned.apk --mode names --scope Lcom/examp
 dexscope hook-diff /tmp/app-patched.apk /tmp/churned-patched.apk --map /tmp/map.json
 ```
 
-Modes: `names`, `members`, `repack`, `append-i`, `prepend-param`, `swap`, `hoist`, `decoy`, `nop`; combine with commas.
-Presets: `strict` = `names,append-i,hoist,decoy`; `stress` = `strict,swap,prepend-param`.
+Modes: `names`, `members`, `repack`, `append-i`, `prepend-param`, `swap`, `hoist`, `decoy`, `nop`, `outline`; combine with commas.
+Presets: `strict` = `names,append-i,hoist,decoy,outline`; `stress` = `strict,swap,prepend-param`.
 `--scope` narrows `--touched-from` when both are given.
 `append-i` puts the `I` before the last mask of a composable that has `$changed` and `$default`.
 `prepend-param` adds a leading `Z` to static helpers and lambda constructors, which breaks matchers that
