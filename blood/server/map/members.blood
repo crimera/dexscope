@@ -2,8 +2,8 @@ namespace server
 
 // Maps the fields and methods of a class whose partner is known.
 
-/// The most classes whose code is asked where it uses the members of a class.
-priv const MAX_MEMBER_USERS: u64 = 1000
+/// The most classes whose code is asked where it uses the members of a class. Of more, some are picked at even steps.
+priv const MAX_MEMBER_USERS: u64 = 200
 /// The most pairs of members with the same signature that are compared.
 priv const MAX_MEMBER_PAIRS: u64 = 250000
 /// Of this many members with the same signature the code is compared.
@@ -72,7 +72,8 @@ needs { std.sys.Clock } fails { TimedOut } {
     bx.with_sites = true
     by.with_sites = true
     let sources: Vec<u32> = [x]
-    for u in users { if sources.len() < MAX_MEMBER_USERS && u != x { sources.push(u) } }
+    let count = std.num.min(users.len(), MAX_MEMBER_USERS)
+    for i in 0..count { if users[i * users.len() / count] != x { sources.push(users[i * users.len() / count]) } }
     for source in sources {
         let target = p.forth[source.to_u64()]
         if target == NONE { continue }

@@ -156,7 +156,28 @@ dexscope dry-run --class Lcom/example/ --param Landroid/content/Context; \
   /data/a.apk /data/b.apk | head -n 30
 ```
 
-### 5. Method Diffing across Releases
+### 5. Porting to another release: map, then diff
+**A descriptor that exists in both versions is usually another class in the new one.** R8 reuses old names: between
+X 12.46.1 and 12.54.3, 65,000 classes changed name, and nearly all of their old names now mean something else. Never
+carry an obfuscated descriptor over by hand. Ask `map`:
+
+```bash
+# What is this class, field or method called in the new version?
+dexscope map /data/old.apk /data/new.apk 'Lcom/example/j3;' 'Lcom/example/b7;->a'
+dexscope map /data/old.apk /data/new.apk 'Lcom/example/j3;' --members | head -n 40
+
+# All classes of a package, tab-separated: old, new, original name, confidence, reason
+dexscope map /data/old.apk /data/new.apk --all --package com/example/ > map.tsv
+```
+
+- `certain`: use it. `likely`: compare both with `inspect-method` first. `not sure`: there is no answer, only candidates;
+  do not pick the first one without checking it. Exits 1 if something you asked for was not mapped.
+- `(j3 in the new version is another class)` is the trap above, caught.
+- R8 moves static methods to unrelated classes. If a class is `not sure`, ask for the method itself
+  (`'Lcom/example/a;->c'`): it is followed through its callers.
+- Patches should still find their targets by strings and shape (`dry-run`), not by the names `map` returns.
+- See `docs/cli/MAP.md` for what each reason means.
+
 ```bash
 # Compare bytecode and instructions across versions
 dexscope diff /data/a.apk /data/b.apk \

@@ -180,8 +180,7 @@ priv fn shared_features(old: Features, new: Features, range: u64) -> Shared {
 priv struct Alike { old: Features, new: Features, forth: Vec<Vec<Candidate>>, back: Vec<Vec<Candidate>> }
 
 priv fn find_alike(p: Pairing, a: Apk, b: Apk) -> Alike needs { std.sys.Clock, std.tasks.Tasks } {
-    let old = open_features(p, a, false)
-    let new = open_features(p, b, true)
+    let (old, new) = all { open_features(p, a, false), open_features(p, b, true) }
     let shared = std.tasks.for_n_bounded(LOAD_WORKERS, LOAD_WORKERS) { range => shared_features(old, new, range) }
     for s in shared {
         for (slot, worth) in s.old { old.weights[slot.to_u64()] = worth }

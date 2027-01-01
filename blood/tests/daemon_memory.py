@@ -72,9 +72,11 @@ with tempfile.TemporaryDirectory(prefix="dsm", dir="/tmp") as root:
         idle = footprint(daemon.pid)
         print(f"idle: {idle:.1f} MB")
         steps = [("one APK", apks[0], 1), ("two APKs", apks[1], 2), ("a third, one dropped", apks[2], 2), ("trim", None, 0),
-                 ("an APK after the trim", apks[0], 1), ("second trim", None, 0)]
+                 ("an APK after the trim", apks[0], 1), ("second trim", None, 0), ("a map of two APKs", apks[:2], 2), ("third trim", None, 0)]
         for name, apk, cached in steps:
-            if apk:
+            if isinstance(apk, list):
+                ask(sock, "map_classes", old_apk=apk[0], new_apk=apk[1], all=True)
+            elif apk:
                 ask(sock, "search_classes", apk=apk, limit=1, query="fix")
             else:
                 ask(sock, "trim_cache")

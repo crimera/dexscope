@@ -148,6 +148,9 @@ test "the search stops when its time is up" {
         defer close_apk(move a)
         defer close_apk(move b)
         assert (try match_versions(a, b, no_resources(), Blind { percent: 0 }, Deadline { at: 0 })).is_err()
+        // What was found in time can be used after that time.
+        let m = match_versions(a, b, no_resources(), Blind { percent: 0 }, Deadline.after(60000))?
+        assert m.p.deadline.at == std.u64.MAX && !m.p.late()
     }
 }
 

@@ -48,6 +48,7 @@ dexscope manifest ./app.apk --package
 dexscope anchors ./app.apk --string 'anchor'
 dexscope color ./app.apk '#0C1014'
 dexscope xref ./app.apk 'Lcom/example/Main;->render()V'
+dexscope map ./old.apk ./new.apk 'Lcom/example/a7;'
 dexscope churn ./app.apk -o churned.apk --mode names --map map.json
 dexscope churn ./app.apk -o churned.apk --mode strict --touched-from patched.apk --map map.json
 dexscope churn ./app.apk -o churned.apk --mode prepend-param --scope Lcom/example/ --map map.json

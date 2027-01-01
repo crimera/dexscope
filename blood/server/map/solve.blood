@@ -106,8 +106,7 @@ pub fn Pairing.same_kind(p: Pairing, a: Apk, b: Apk, x: u32, y: u32) -> bool {
 
 /// Pairs the classes whose code is there once in both versions, with the classes it refers to.
 pub fn Solver.by_code(mut s: Solver, a: Apk, b: Apk, least: u32) -> u64 needs { std.sys.Clock, std.tasks.Tasks } {
-    let xs = open_colors(s.p, a, false, least, false)
-    let ys = open_colors(s.p, b, true, least, false)
+    let (xs, ys) = all { open_colors(s.p, a, false, least, false), open_colors(s.p, b, true, least, false) }
     let found: Vec<(u32, u32)> = []
     each_unique(mut xs, mut ys, mut found)
     let n: u64 = 0
@@ -283,8 +282,8 @@ pub fn match_versions(a: Apk, b: Apk, move resources: (ResourceNames, ResourceNa
 needs { std.sys.Clock, std.tasks.Tasks } fails { TimedOut } {
     let log = ""
     let at = std.sys.Clock.now()
-    let old = scan_side(a, blind, resources.0, deadline)
-    let new = scan_side(b, blind, resources.1, deadline)
+    // Each step leaves some threads idle at times, so both versions are read at once.
+    let (old, new) = all { scan_side(a, blind, resources.0, deadline), scan_side(b, blind, resources.1, deadline) }
     since(mut log, "scan ${old.len()} ${new.len()} methods ${old.methods.len()} ${new.methods.len()}", mut at)
     deadline.check("reading the classes")?
     let (n, m) = (old.len(), new.len())
@@ -299,7 +298,7 @@ needs { std.sys.Clock, std.tasks.Tasks } fails { TimedOut } {
         if s.p.new.stable[y.to_u64()] && s.p.same_kind(a, b, x.to_u32(), y) { let _ = s.add(x.to_u32(), y, .KeptName) }
     }
     since(mut log, "kept ${s.fresh.len()}", mut at)
-    let (kx, ky) = (name_keys(a, s.p.old, blind), name_keys(b, s.p.new, blind))
+    let (kx, ky) = all { name_keys(a, s.p.old, blind), name_keys(b, s.p.new, blind) }
     for i in 0..kx.len() {
         let found: Vec<(u32, u32)> = []
         each_unique(mut kx[i], mut ky[i], mut found)
@@ -332,6 +331,8 @@ needs { std.sys.Clock, std.tasks.Tasks } fails { TimedOut } {
     since(mut log, "facts", mut at)
     deadline.check("checking the pairs")?
     let Solver { p, alike, .. } = move s
+    // Later requests that use the result bring limits of their own.
+    p.deadline = Deadline { at: std.u64.MAX }
     Matched { p: move p, facts: move facts, users: move users, stray: move stray, alike: move alike, log }
 }
 
@@ -341,16 +342,26 @@ pub fn Solver.judge(s: Solver, a: Apk, b: Apk) -> (Vec<Option<PairFacts>>, Users
     let (n, m) = (p.old.len(), p.new.len())
     let pairs: Vec<u32> = []
     for x in 0..n { if p.forth[x] != NONE { pairs.push(x.to_u32()) } }
-    let (cx, cy) = (open_colors(p, a, false, 0, true), open_colors(p, b, true, 0, true))
+    let (cx, cy) = all { open_colors(p, a, false, 0, true), open_colors(p, b, true, 0, true) }
     let color = (Vec.filled<u64>(n, 0), Vec.filled<u64>(m, 0))
     for k in cx { color.0[k.at.to_u64()] = k.key }
     for k in cy { color.1[k.at.to_u64()] = k.key }
-    let shapes = (hash_twins(p.old.shapes), hash_twins(p.new.shapes))
-    let sorted = (p.old.shapes.clone(), p.new.shapes.clone())
-    sorted.0.sort()
-    sorted.1.sort()
-    let families = (hash_twins(p.old.families), hash_twins(p.new.families))
-    let twins = (twin_counts(mut cx, n), twin_counts(mut cy, m))
+    let counts = std.tasks.for_n_bounded(6, LOAD_WORKERS) { i =>
+        match i {
+            0 => hash_twins(p.old.shapes)
+            1 => hash_twins(p.new.shapes)
+            2 => hash_twins(p.old.families)
+            3 => hash_twins(p.new.families)
+            4 => hash_twins(color.0)
+            _ => hash_twins(color.1)
+        }
+    }
+    let (shapes, families, twins): ((view Vec<u32>, view Vec<u32>), (view Vec<u32>, view Vec<u32>), (view Vec<u32>, view Vec<u32>)) = ((counts[0], counts[1]), (counts[2], counts[3]), (counts[4], counts[5]))
+    let sorted = std.tasks.for_n_bounded(2, 2) { i =>
+        let list = if i == 0 { p.old.shapes.clone() } else { p.new.shapes.clone() }
+        list.sort()
+        list
+    }
     let out = Vec.filled<Option<PairFacts>>(n, .None)
     for x in pairs {
         let i = x.to_u64()
@@ -361,7 +372,7 @@ pub fn Solver.judge(s: Solver, a: Apk, b: Apk) -> (Vec<Option<PairFacts>>, Users
             twins: std.num.max(twins.0[i], twins.1[y.to_u64()]),
             shape_twins: std.num.max(shapes.0[i], shapes.1[y.to_u64()]), family: std.num.max(families.0[i], families.1[y.to_u64()]),
             weight: std.num.min(p.old.weights[i], p.new.weights[y.to_u64()]),
-            rivals: if same_shape { 0 } else { occurrences(sorted.1, p.old.shapes[i]) + occurrences(sorted.0, p.new.shapes[y.to_u64()]) },
+            rivals: if same_shape { 0 } else { occurrences(sorted[1], p.old.shapes[i]) + occurrences(sorted[0], p.new.shapes[y.to_u64()]) },
             renamed: p.old.stable[i] != p.new.stable[y.to_u64()],
             moved: p.old.packages[i] != p.new.packages[y.to_u64()],
             likeness: 100, strong: 0, weak: 0, against: 0, right: 0, wrong: 0, score: s.scores[i].0, next: s.scores[i].1,
