@@ -17,13 +17,16 @@ pub struct Apk {
     pub refs: Lazy<ApkRefs>,
     /// The original names of classes and fields, see `Apk.with_names`.
     pub names: Lazy<AppNames>,
+    /// Set when `names` has its table.
+    pub named: std.sync.Mutex<bool>,
     /// What `class_names` has found out about the siblings of classes, by their parent, see `family_names`.
     pub families: std.sync.Mutex<Map<u64, Map<str, u32>>>,
 }
 
 /// Drops what was derived from an APK. Pass it to `Shared.release_with`.
 priv fn close_apk(move a: Apk) {
-    let Apk { refs, names, families, .. } = move a
+    let Apk { refs, names, named, families, .. } = move a
+    let _ = std.sync.Mutex.into_inner(move named)
     Lazy.close(move refs)
     Lazy.close(move names)
     let _ = std.sync.Mutex.into_inner(move families)
@@ -136,7 +139,7 @@ priv fn load(path: str, apk: str, limits: Limits) -> Apk needs { std.sys.Fs, std
         entries.push(Entry { name, dex: move dex })
     }
     let sorted = sorted_classes(entries)
-    Apk { path: apk.clone(), entries: move entries, sorted: move sorted, refs: Lazy.new(), names: Lazy.new(), families: std.sync.Mutex.new(Map.new<u64, Map<str, u32>>()) }
+    Apk { path: apk.clone(), entries: move entries, sorted: move sorted, refs: Lazy.new(), names: Lazy.new(), named: std.sync.Mutex.new(false), families: std.sync.Mutex.new(Map.new<u64, Map<str, u32>>()) }
 }
 
 /// A class and where its descriptor is in the DEX file, so that comparing two classes does not look the
@@ -302,6 +305,24 @@ pub fn Repository.with_apk<R>(
     let result = shared.with(f)
     std.sync.Shared.release_with(move shared) { move a => close_apk(move a) }
     result?
+}
+
+/// Runs `f` on the APK at `path` only if it is open and the file has not changed.
+pub fn Repository.if_open<R>(r: Repository, path: str, f: (Apk) -> R from { f }) -> Option<R> needs { std.sys.Fs } {
+    match (try r.open_handle(path)) {
+        .Ok(.Some(shared)) => {
+            let result = shared.with(f)
+            std.sync.Shared.release_with(move shared) { move a => close_apk(move a) }
+            .Some(result)
+        }
+        .Ok(.None) => .None
+        .Err(_) => .None
+    }
+}
+
+priv fn Repository.open_handle(r: Repository, name: str) -> Option<std.sync.Shared<Apk>> needs { std.sys.Fs } fails { Failure } {
+    let path = resolve(name)?
+    r.cached_apk(path, stamp(path)?)
 }
 
 priv fn Repository.share(r: Repository, name: str) -> std.sync.Shared<Apk> needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {

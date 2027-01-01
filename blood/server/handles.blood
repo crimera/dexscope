@@ -171,6 +171,9 @@ priv fn skip_spaces(line: str, at: u64) -> u64 {
     i
 }
 
+/// Where the descriptor of the class that a line is about starts and ends.
+pub fn class_span(line: str) -> Option<(u64, u64)> { if leading_class(line) is .Some(t) { .Some((t.from, t.to)) } else { .None } }
+
 /// The class a line of a listing is about, after tree lines, `#`, and modifiers.
 priv fn leading_class(line: str) -> Option<Tag> {
     let i: u64 = 0

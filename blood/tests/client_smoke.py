@@ -97,6 +97,8 @@ def plain(text):
     """The text without what hints add and how long it took."""
     text = re.sub(r"duration: .*", "", text)
     text = re.sub(r"@\d+ (?=\[*L)", "", text)
+    text = re.sub(r"(?<=;) ~\??[\w$.]+|(?<=[^ ]) ~\??[\w$]+(?= = |$)", "", text, flags=re.M)
+    text = re.sub(r"\nnames: [^\n]*", "", text)
     return re.sub(r"\nnext: [^\n]*\n$", "\n", text)
 
 

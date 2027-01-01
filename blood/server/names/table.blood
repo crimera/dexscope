@@ -27,7 +27,19 @@ pub fn AppNames.name_bytes(t: AppNames, row: u64) -> [u8] { t.bytes(t.rows[row].
 pub fn AppNames.full_bytes(t: AppNames, row: u64) -> [u8] { t.bytes(t.rows[row].full) }
 
 /// Runs `f` on the names of the whole app. They are found once and kept with the APK.
-pub fn Apk.with_names<R>(a: Apk, f: (AppNames) -> R from { f }) -> R needs { std.tasks.Tasks } { a.names.with({ => find_names(a) }, f) }
+pub fn Apk.with_names<R>(a: Apk, f: (AppNames) -> R from { f }) -> R needs { std.tasks.Tasks } {
+    a.names.with(
+        { =>
+            let t = find_names(a)
+            a.named.with { mut made => made = true }
+            t
+        },
+        f,
+    )
+}
+
+/// Whether `with_names` has made the table.
+pub fn Apk.has_names(a: Apk) -> bool { a.named.with { mut made => made } }
 
 pub fn AppNames.len(t: AppNames) -> u64 { t.rows.len() }
 

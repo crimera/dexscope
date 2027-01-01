@@ -98,6 +98,8 @@ The second process costs about 0.02 ms for a small answer, 2 ms for each MB of a
 ## Known differences
 
 - `diff` works with hints on, which is the default, and tags its output with handles. Rust rejects the `hints` argument.
+- With hints on, compact output shows original names (`~Name`, and a `names:` line). Names that are costly or unclear
+  are left out: large classes and class families, and lines of a comparison where the two APKs differ.
 - A trap in a command (index out of range, overflow) ends the worker process, not the daemon. The request that caused it
   gets `INTERNAL_ERROR`, as in Rust, and the other requests run again. The open APKs are dropped, so the next command
   reads its APK again. See "Crashes".

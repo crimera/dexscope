@@ -301,7 +301,10 @@ dexscope dry-run /data/sample.apk --return Z --string download --called-by 'Lofm
   (`<socket>.handles.tsv`) and stops growing at 200k entries (delete the file to reset). Unknown handle: exit 2.
 - **`next:`** ends compact output with the obvious follow-up (`inspect-method @N | xref @N --depth 3`,
   `xref @N --kind field`, `inspect-class @N`). The APK is omitted: it's the one you just used.
-- Turn both off with `--no-hints` or `DEXSCOPE_HINTS=0`. `--json`, smali/dump-class, `manifest --xml`
+- **`~Name`** is the original name of a renamed class or field, as far as the code still has it: after the descriptor
+  on lines about a class and after `name:type` in `inspect-class`, with other classes listed in a `names:` line.
+  `~?` is less certain. It is a hint only: always use the descriptor as an argument. A missing name means nothing.
+- Turn all of these off with `--no-hints` or `DEXSCOPE_HINTS=0`. `--json`, smali/dump-class, `manifest --xml`
   and `inspect-method --out` are never annotated. Quoted descriptors stay untagged so suggestions paste cleanly.
 - **`find`**: case-insensitive substring over `@string` values in all configs. It reports `loads @string/x`,
   `loads @id/x` for views/menu items that use the string, and `inflates layout/x`. It skips plurals/arrays and

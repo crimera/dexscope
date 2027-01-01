@@ -268,7 +268,7 @@ priv fn apk_of(move dexes: Vec<view.Dex>) -> Apk needs { std.tasks.Tasks } {
     let entries: Vec<Entry> = []
     for d in move dexes { entries.push(Entry { name: "classes${entries.len()}.dex", dex: move d }) }
     let sorted = sorted_classes(entries)
-    Apk { path: "/t.apk", entries: move entries, sorted: move sorted, refs: Lazy.new(), names: Lazy.new(), families: std.sync.Mutex.new(Map.new<u64, Map<str, u32>>()) }
+    Apk { path: "/t.apk", entries: move entries, sorted: move sorted, refs: Lazy.new(), names: Lazy.new(), named: std.sync.Mutex.new(false), families: std.sync.Mutex.new(Map.new<u64, Map<str, u32>>()) }
 }
 
 /// The number of matches, or -1 for an error.

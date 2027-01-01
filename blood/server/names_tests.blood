@@ -909,3 +909,126 @@ test "no match by name says that names are partial" {
         close_apk(move a)
     }
 }
+
+// Hints, see name_hints.blood.
+
+priv fn budget(inspect: bool) -> Budget needs { std.sys.Clock } {
+    Budget { limits: HintLimits.new(), lookups: MAX_HINT_LOOKUPS, until: std.sys.Clock.now() + 60000000000u64, inspect }
+}
+
+/// An app with data classes `Lp/a;`, `Lp/b;`, ... that print the given names. An empty name prints a weak one.
+priv fn printed_app(names: [str]) -> Apk needs { std.tasks.Tasks } fails { dex.Bad } {
+    let m = Making.new()
+    for i in 0..names.len() {
+        let class = "Lp/${LETTERS[i..i + 1]};"
+        if names[i] == "" {
+            let c = m.class(class, OBJECT, [], ["a"])
+            m.prints(c, class, ["Weak(x=", "@a", ")"])
+        } else {
+            let _ = m.data(class, [], names[i])
+        }
+    }
+    m.apk()?
+}
+
+priv const LETTERS: str = "abcdefghijklmnop"
+
+priv fn hinted(a: Apk, inspect: bool, text: str) -> str needs { std.sys.Clock, std.tasks.Tasks } {
+    name_part(a, a, false, text.clone(), mut budget(inspect))
+}
+
+test "a class a line is about gets its name there, the others a line of their own" {
+    provide { std.tasks.PoolTasks, std.sys.Host } { inline_case() catch { dex.Bad { .. } => assert false } }
+}
+
+priv fn inline_case() needs { std.sys.Clock, std.tasks.Tasks } fails { dex.Bad } {
+    let a = printed_app(["Point", "", "Other"])?
+    assert hinted(a, false, "public final class Lp/a; extends Lp/c;") ==
+        "public final class Lp/a; ~Point extends Lp/c;\nnames: Lp/c; ~Other"
+    assert hinted(a, false, "  caller Lp/b;->m(Lp/a;)V\nnext: xref") ==
+        "  caller Lp/b;->m(Lp/a;)V\nnames: Lp/b; ~?Weak | Lp/a; ~Point\nnext: xref"
+    // Quoted descriptors stay as they are.
+    assert hinted(a, false, "--class 'Lp/a;'") == "--class 'Lp/a;'\nnames: Lp/a; ~Point"
+    assert hinted(a, false, "Lq/Kept; and Lp/zzz;\n") == "Lq/Kept; and Lp/zzz;\n"
+    close_apk(move a)
+}
+
+test "inspect_class field lines get their labels" {
+    provide { std.tasks.PoolTasks, std.sys.Host } { field_case() catch { dex.Bad { .. } => assert false } }
+}
+
+priv fn field_case() needs { std.sys.Clock, std.tasks.Tasks } fails { dex.Bad } {
+    let a = printed_app(["Point"])?
+    let text = "# class Lp/a; (public)\n[fields]\n  public a:Ljava/lang/Object; = null\n  b:Ljava/lang/Object;\n[methods]\n  a()V"
+    assert hinted(a, true, text) ==
+        "# class Lp/a; ~Point (public)\n[fields]\n  public a:Ljava/lang/Object; ~x = null\n  b:Ljava/lang/Object; ~y\n[methods]\n  a()V"
+    close_apk(move a)
+}
+
+test "a names line has at most twelve" {
+    provide { std.tasks.PoolTasks, std.sys.Host } { limit_case() catch { dex.Bad { .. } => assert false } }
+}
+
+priv fn limit_case() needs { std.sys.Clock, std.tasks.Tasks } fails { dex.Bad } {
+    let names: Vec<str> = []
+    let text = "x"
+    for i in 0..14u64 {
+        names.push("N${LETTERS[i..i + 1]}x")
+        text.push(" (Lp/${LETTERS[i..i + 1]};)")
+    }
+    let a = printed_app(names)?
+    let out = hinted(a, false, text)
+    assert out.ends_with("Lp/l; ~Nlx | ...")
+    assert !out.contains("Lp/m; ~")
+    close_apk(move a)
+}
+
+test "a comparison names a line from its own side" {
+    provide { std.tasks.PoolTasks, std.sys.Host } { compare_case() catch { dex.Bad { .. } => assert false } }
+}
+
+priv fn compare_case() needs { std.sys.Clock, std.tasks.Tasks } fails { dex.Bad } {
+    let a = printed_app(["Point", "Same"])?
+    let b = printed_app(["Spot", "Same"]) catch {
+        dex.Bad { .. } => {
+            close_apk(move a)
+            assert false
+            return
+        }
+    }
+    let text = "# source: Lp/a;->m()V [a]\n# target: Lp/a;->m()V [b]\n- new Lp/a;\n+ new Lp/a;\n  new Lp/b;"
+    // `Lp/a;` is on both sides with two names, so the list leaves it out.
+    assert name_part(a, b, true, text, mut budget(false)) == "$text\nnames: Lp/b; ~Same"
+    assert name_part(a, b, true, "- new Lp/a;", mut budget(false)) == "- new Lp/a;\nnames: Lp/a; ~Point"
+    assert name_part(a, b, true, "+ new Lp/a;", mut budget(false)) == "+ new Lp/a;\nnames: Lp/a; ~Spot"
+    close_apk(move a)
+    close_apk(move b)
+}
+
+test "the parts of several APKs" {
+    provide { std.sys.Host } {
+        let json = parse_strict("{\"apks\":[\"/x/a.apk\",\"/x/b.apk\"]}") catch { _ => std.json.Value.Null }
+        let args = Args.of(json)
+        let text = "# apk: /x/a.apk\nOK\n\n---\n\n# apk: /x/b.apk\nOK"
+        let parts = sections(text, "xref", args)
+        assert parts.len() == 2 && parts[0].apks[0] == "/x/a.apk" && parts[1].apks[0] == "/x/b.apk"
+        assert text[parts[1].from..parts[1].to] == "# apk: /x/b.apk\nOK"
+        let lines = sections("status=X\n/x/a.apk UNIQUE\n/x/b.apk NONE", "check_anchor_stability", args)
+        assert lines.len() == 2 && lines[0].from == 9
+    }
+}
+
+test "no names without hints" {
+    let off = Request { id: "1", command: "xref", args: Args.of(.Null), format: .Compact }
+    assert !wants_hints(off, "find_references")
+}
+
+test "a name that the command printed is not printed again" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let a = named_app()?
+        let text = "class Lp/a; ~AdPrerollContent extends Ljava/lang/Object;"
+        assert name_part(a, a, false, "class Lp/a; extends Ljava/lang/Object;", mut budget(false)) == text
+        assert name_part(a, a, false, text, mut budget(false)) == text
+        close_apk(move a)
+    }
+}

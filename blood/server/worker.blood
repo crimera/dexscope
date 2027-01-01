@@ -189,7 +189,10 @@ needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
     let hints = wants_hints(request, command)
     match (try dispatch(w.ctx, w.analysis, request)) {
         .Ok(a) => {
-            if hints && a.text != "" { a.text = w.handles.with { mut h => h.annotate(a.text) } }
+            if hints && a.text != "" {
+                let named = add_names(w.ctx.repo, a.text, command, request.args)
+                a.text = w.handles.with { mut h => h.annotate(named) }
+            }
             Reply { text: encode_success(request.id, request.format, a), stop: a.shutdown, close: false }
         }
         .Err(f) => Reply { text: encode_failure(request.id, request.format, f), stop: false, close: false }

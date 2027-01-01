@@ -72,11 +72,87 @@ pub fn ClassNames.field(n: ClassNames, field: u32) -> Option<view FieldName> {
 }
 
 /// The names of one class and its fields.
-pub fn Apk.class_names(a: Apk, c: ClassRef) -> ClassNames {
-    let e = read_evidence(a, c, mut LateChecks.new())
+pub fn Apk.class_names(a: Apk, c: ClassRef) -> ClassNames { names_from(a, c, read_evidence(a, c, mut LateChecks.new())) }
+
+priv fn names_from(a: Apk, c: ClassRef, move e: Evidence) -> ClassNames {
     let claim = linked_claim(a, c, e.claims)
     let withheld = if e.printed is .Some((name, _)) { sibling_prints(a, c, name) } else { false }
     settle(a, move e, move claim, withheld)
+}
+
+/// A family is not read for a hint when it has more classes, or its package more, than one command may look through.
+priv const MAX_HINT_FAMILY: u64 = 300
+priv const MAX_HINT_SCAN: u64 = 60000
+/// The largest class a hint reads. An enum of a thousand constants takes 100 ms.
+priv const MAX_HINT_MEMBERS: u64 = 300
+priv const MAX_HINT_UNITS: u64 = 30000
+
+/// What the hints of one command may still spend on families.
+pub struct HintLimits { families: Map<(u64, u64), bool>, scan: u64 }
+
+pub fn HintLimits.new() -> HintLimits { HintLimits { families: Map.new<(u64, u64), bool>(), scan: MAX_HINT_SCAN } }
+
+/// `class_names` for a hint, or none when that could take long. Uses the table when there is one and never makes it.
+/// `app` tells the APKs of one command apart.
+pub fn Apk.hint_names(a: Apk, app: u64, c: ClassRef, mut limits: HintLimits) -> Option<ClassNames> needs { std.tasks.Tasks } {
+    if a.has_names() { return a.with_names { t => t.of(a, c) } }
+    if !small_class(a, c) { return .None }
+    let e = read_evidence(a, c, mut LateChecks.new())
+    if e.printed is .Some(_) {
+        for parent in package_parents(a, c) {
+            let key = (app, class_key(parent))
+            let small = if limits.families.lookup(key) is .Some(known) { known } else {
+                let found = small_family(a, parent, mut limits.scan)
+                limits.families.insert(key, found)
+                found
+            }
+            if !small { return .None }
+        }
+    }
+    .Some(names_from(a, c, move e))
+}
+
+priv fn small_class(a: Apk, c: ClassRef) -> bool {
+    let v = a.dex(c)
+    let members = v.members(a.class(c)) catch { dex.Bad { .. } => return true }
+    if members.static_fields.len() + members.instance_fields.len() > MAX_HINT_MEMBERS { return false }
+    if members.direct_methods.len() + members.virtual_methods.len() > MAX_HINT_MEMBERS { return false }
+    let units: u64 = 0
+    for list in [members.direct_methods.view_of(), members.virtual_methods.view_of()] {
+        for m in list {
+            if m.code == 0 { continue }
+            let code = v.code(m.code) catch { dex.Bad { .. } => continue }
+            units = units + code.units.to_u64()
+        }
+    }
+    units <= MAX_HINT_UNITS
+}
+
+/// Whether `family_names` of this parent is known or quick to find.
+priv fn small_family(a: Apk, parent: ClassRef, mut scan: u64) -> bool {
+    let key = class_key(parent)
+    if a.families.with({ mut list => list.get_view(key) is .Some(_) }) { return true }
+    let own = a.descriptor_bytes(parent)
+    let package = own[0..package_end(own)]
+    let next = package.to_vec()
+    if next[next.len() - 1] == 255 { return true }
+    next[next.len() - 1] = next[next.len() - 1] + 1
+    let from = a.lower_bound(package)
+    let to = a.lower_bound(next)
+    if to - from > scan { return false }
+    scan = scan - (to - from)
+    let types: Vec<u32> = []
+    for e in a.entries { types.push(e.dex.find_type(own) ?? dex.NO_INDEX) }
+    let children: u64 = 0
+    for i in from..to {
+        let c = a.sorted[i]
+        let ty = types[c.entry.to_u64()]
+        let class = a.class(c)
+        if ty == dex.NO_INDEX || (class.super != ty && !lists_type(a.dex(c), class.interfaces, ty)) { continue }
+        children = children + 1
+        if children > MAX_HINT_FAMILY { return false }
+    }
+    true
 }
 
 /// What matching two versions of an app can compare.
