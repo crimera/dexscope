@@ -1,4 +1,4 @@
 Workspace {
-    members: ["client", "churn", "churnrt", "crashrt", "dex", "dexrt", "server", "view"]
+    members: ["client", "churn", "churnrt", "crashrt", "dex", "dexrt", "namesrt", "server", "view"]
     toolchain: "0.0.28"
 }

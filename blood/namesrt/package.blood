@@ -1,0 +1,10 @@
+Package {
+    name: "namesrt"
+    version: "0.1.0"
+    entry: "namesrt.main"
+    deps: [
+        Dep { name: "server", source: .Path { path: "../server" } }
+        Dep { name: "dex", source: .Path { path: "../dex" } }
+        Dep { name: "view", source: .Path { path: "../view" } }
+    ]
+}
