@@ -1,0 +1,795 @@
+namespace server
+
+priv const OBJECT: str = "Ljava/lang/Object;"
+priv const STRING: str = "Ljava/lang/String;"
+priv const BUILDER: str = "Ljava/lang/StringBuilder;"
+priv const ENUM: str = "Ljava/lang/Enum;"
+priv const DESCRIPTOR: str = "Lk/d;"
+priv const ENCODER: str = "Lk/e;"
+
+/// A DEX file under construction. The writer sorts the pools, so they are filled in any order.
+priv struct Making { d: dex.Dex }
+
+priv fn Making.new() -> Making {
+    Making { d: dex.Dex { version: 39, strings: [], types: [], protos: [], fields: [], methods: [], handles: [], call_sites: [], classes: [] } }
+}
+
+priv fn Making.text(mut m: Making, s: str) -> u32 {
+    let bytes = dex.mutf8(s)
+    for i in 0..m.d.strings.len() { if std.bytes.eq(m.d.strings[i], bytes) { return i.to_u32() } }
+    m.d.strings.push(move bytes)
+    (m.d.strings.len() - 1).to_u32()
+}
+
+priv fn Making.ty(mut m: Making, s: str) -> u32 {
+    let string = m.text(s)
+    for i in 0..m.d.types.len() { if m.d.types[i] == string { return i.to_u32() } }
+    m.d.types.push(string)
+    (m.d.types.len() - 1).to_u32()
+}
+
+priv fn Making.method(mut m: Making, class: str, name: str, params: [str], ret: str) -> u32 {
+    let shorty = ""
+    let types: Vec<u32> = []
+    shorty.push(if ret.len() > 1 { "L" } else { ret })
+    for p in params {
+        shorty.push(if p.len() > 1 { "L" } else { p })
+        types.push(m.ty(p))
+    }
+    let returns = m.ty(ret)
+    let proto = dex.NO_INDEX
+    for i in 0..m.d.protos.len() { if m.d.protos[i].ret == returns && m.d.protos[i].params == types { proto = i.to_u32() } }
+    if proto == dex.NO_INDEX {
+        proto = m.d.protos.len().to_u32()
+        let short = m.text(shorty)
+        m.d.protos.push(dex.Proto { shorty: short, ret: returns, params: move types })
+    }
+    let id = dex.MethodId { class: m.ty(class), proto, name: m.text(name) }
+    for i in 0..m.d.methods.len() { if m.d.methods[i] == id { return i.to_u32() } }
+    m.d.methods.push(id)
+    (m.d.methods.len() - 1).to_u32()
+}
+
+priv fn Making.field(mut m: Making, class: str, name: str, ty: str) -> u32 {
+    let id = dex.FieldId { class: m.ty(class), ty: m.ty(ty), name: m.text(name) }
+    for i in 0..m.d.fields.len() { if m.d.fields[i] == id { return i.to_u32() } }
+    m.d.fields.push(id)
+    (m.d.fields.len() - 1).to_u32()
+}
+
+/// Adds a class and returns its place.
+priv fn Making.class(mut m: Making, name: str, super: str, interfaces: [str], fields: [str]) -> u64 {
+    let c = dex.Class {
+        ty: m.ty(name), flags: 1, super: m.ty(super), interfaces: [], source: dex.NO_INDEX, annotations: [], static_fields: [],
+        instance_fields: [], direct_methods: [], virtual_methods: [],
+    }
+    for i in interfaces { c.interfaces.push(m.ty(i)) }
+    for f in fields { c.instance_fields.push(dex.Field { id: m.field(name, f, OBJECT), flags: 0, value: [], annotations: [] }) }
+    m.d.classes.push(move c)
+    m.d.classes.len() - 1
+}
+
+/// Adds a static field of the class's own type.
+priv fn Making.constant(mut m: Making, class: u64, name: str, field: str, flags: u32) -> u32 {
+    let id = m.field(name, field, name)
+    m.d.classes[class].static_fields.push(dex.Field { id, flags: flags | 8, value: [], annotations: [] })
+    id
+}
+
+/// Adds a method with four local registers.
+priv fn Making.code(mut m: Making, class: u64, id: u32, flags: u32, ins: u16, insns: [u16]) {
+    let code = dex.Code { registers: ins + 4, ins, outs: 5, insns: insns.to_vec(), tries: [], handlers: [], debug: [] }
+    let method = dex.Method { id, flags, code: .Some(move code), annotations: [], param_annotations: [] }
+    if flags & 0x10008 != 0 { m.d.classes[class].direct_methods.push(move method) } else { m.d.classes[class].virtual_methods.push(move method) }
+}
+
+priv fn Making.equality(mut m: Making, class: u64, name: str) {
+    let equals = m.method(name, "equals", [OBJECT], "Z")
+    m.code(class, equals, 1, 2, [0x0012, 0x000f])
+    let hash = m.method(name, "hashCode", [], "I")
+    m.code(class, hash, 1, 1, [0x0012, 0x000f])
+}
+
+priv fn Making.apk(m: Making) -> Apk needs { std.tasks.Tasks } fails { dex.Bad } { apk_of([view.open(dex.write(m.d)?)?]) }
+
+// Instructions. Register v4 is `this` in a method without parameters.
+
+priv fn load_text(mut out: Vec<u16>, m: u32, register: u16) {
+    out.push(0x001a | (register << 8))
+    out.push(m.to_u16())
+}
+
+/// An invoke of up to four low registers.
+priv fn call_method(mut out: Vec<u16>, op: u16, method: u32, registers: [u16]) {
+    out.push(op | (registers.len().to_u16() << 12))
+    out.push(method.to_u16())
+    let list: u16 = 0
+    for i in 0..registers.len() { list = list | (registers[i] << (i * 4).to_u16()) }
+    out.push(list)
+}
+
+priv fn get_field(mut out: Vec<u16>, field: u32, to: u16, object: u16) {
+    out.push(0x0054 | (to << 8) | (object << 12))
+    out.push(field.to_u16())
+}
+
+/// `new StringBuilder()` in v0.
+priv fn new_builder(mut m: Making, mut out: Vec<u16>) {
+    out.push(0x0022)
+    out.push(m.ty(BUILDER).to_u16())
+    let init = m.method(BUILDER, "<init>", [], "V")
+    call_method(mut out, 0x70, init, [0])
+}
+
+priv fn append_text(mut m: Making, mut out: Vec<u16>, text: str) {
+    let string = m.text(text)
+    load_text(mut out, string, 1)
+    let append = m.method(BUILDER, "append", [STRING], BUILDER)
+    call_method(mut out, 0x6e, append, [0, 1])
+}
+
+priv fn append_field(mut m: Making, mut out: Vec<u16>, field: u32) {
+    get_field(mut out, field, 1, 4)
+    let append = m.method(BUILDER, "append", [OBJECT], BUILDER)
+    call_method(mut out, 0x6e, append, [0, 1])
+}
+
+priv fn return_builder(mut m: Making, mut out: Vec<u16>) {
+    let to_string = m.method(BUILDER, "toString", [], STRING)
+    call_method(mut out, 0x6e, to_string, [0])
+    out.push(0x000c)
+    out.push(0x0011)
+}
+
+/// Adds a `toString` that appends texts, and the class's field for each piece like `@a`.
+priv fn Making.prints(mut m: Making, class: u64, name: str, pieces: [str]) {
+    let out: Vec<u16> = []
+    new_builder(mut m, mut out)
+    for p in pieces {
+        if p.starts_with("@") {
+            let field = m.field(name, p[1..p.len()], OBJECT)
+            append_field(mut m, mut out, field)
+        } else { append_text(mut m, mut out, p) }
+    }
+    return_builder(mut m, mut out)
+    m.to_string(class, name, out)
+}
+
+priv fn Making.to_string(mut m: Making, class: u64, name: str, insns: [u16]) {
+    let id = m.method(name, "toString", [], STRING)
+    m.code(class, id, 1, 1, insns)
+}
+
+/// A class as the Kotlin compiler makes it for `data class Printed(val x, val y)`.
+priv fn Making.data(mut m: Making, name: str, interfaces: [str], printed: str) -> u64 {
+    let c = m.class(name, OBJECT, interfaces, ["a", "b"])
+    m.equality(c, name)
+    m.prints(c, name, ["$printed(x=", "@a", ", y=", "@b", ")"])
+    c
+}
+
+/// What is known about a class in one line, from both ways, which must agree: name, confidence, labels by field.
+priv fn told(a: Apk, class: str) -> str needs { std.tasks.Tasks } {
+    let .Some(c) = first_definition(a, dex.mutf8(class)) else { return "no class" }
+    let one = a.class_names(c)
+    a.with_names { t =>
+        let .Some(row) = t.of(a, c) else {
+            assert one.name.is_none() && one.printed.is_none() && one.fields.len() == 0
+            return "nothing"
+        }
+        let out = if row.name is .Some(n) { "${n.full ?? n.name} ${n.confidence.wire()}" } else { "-" }
+        if one.name is .Some(n) { if row.name is .Some(known) { assert n.name == known.name } else { assert false } }
+        assert one.printed == row.printed && one.fields.len() <= row.fields.len()
+        for i in 0..one.fields.len() { assert one.fields[i].field == row.fields[i].field && one.fields[i].label == row.fields[i].label }
+        for f in row.fields { out.push(" ${a.dex(c).string(a.dex(c).field(f.field).name)}=${f.label}") }
+        out
+    }
+}
+
+/// `told` for the only class of an app.
+priv fn tells(m: Making, class: str) -> str needs { std.tasks.Tasks } fails { dex.Bad } {
+    let a = m.apk()?
+    let out = told(a, class)
+    close_apk(move a)
+    out
+}
+
+/// How many classes share each name that `find` finds.
+priv fn sharing(a: Apk, name: str) -> Vec<u32> needs { std.tasks.Tasks } {
+    a.with_names { t =>
+        let out: Vec<u32> = []
+        for i in t.find(name) { if t.row(i).name is .Some(n) { out.push(n.shared_by) } }
+        out
+    }
+}
+
+priv fn searched(a: Apk, text: str) -> u64 needs { std.tasks.Tasks } { a.with_names { t => t.search(text).len() } }
+
+/// What an app with one class says that prints these pieces.
+priv fn printing(pieces: [str], fields: [str], equality: bool) -> str needs { std.tasks.Tasks } fails { dex.Bad } {
+    let m = Making.new()
+    let c = m.class("Lp/a;", OBJECT, [], fields)
+    if equality { m.equality(c, "Lp/a;") }
+    m.prints(c, "Lp/a;", pieces)
+    tells(m, "Lp/a;")?
+}
+
+test "the shape of the text decides how much a name is worth" {
+    provide { std.tasks.PoolTasks } {
+        assert printing(["Point(x=", "@a", ", y=", "@b", ")"], ["a", "b"], true)? == "Point high a=x b=y"
+        assert printing(["Point(x=", "@a", ")"], ["a", "b"], true)? == "Point low a=x"
+        assert printing(["Point(x=", "@a", ", y=", "@b", ")"], ["a", "b"], false)? == "Point low a=x b=y"
+        assert printing(["Point{x=", "@a", ", y='", "@b", "'}"], ["a", "b"], false)? == "Point medium a=x b=y"
+        assert printing(["Point[x=", "@a", "]"], ["a", "b"], true)? == "Point low a=x"
+        assert printing(["Shapes.Point {x: ", "@a", "\n\ty: ", "@b"], ["a", "b"], false)? == "Point medium a=x b=y"
+        // Free text.
+        assert printing(["Error(", "@a", ")"], ["a"], false)? == "nothing"
+        assert printing(["Number of zeros: ", "@a"], ["a"], true)? == "nothing"
+    }
+}
+
+test "texts that are no class name" {
+    provide { std.tasks.PoolTasks } {
+        for text in ["Ab(x=", "point(x=", "a.b.c(x=", "GeneratedJsonAdapter(x=", "Foo.bar(x=", "Name x=", "(x="] {
+            assert printing([text.clone(), "@a", ")"], ["a"], true)? == "- a=x"
+        }
+    }
+}
+
+/// What an app with one class says that prints a constant.
+priv fn alone(text: str, fields: [str], equality: bool) -> str needs { std.tasks.Tasks } fails { dex.Bad } {
+    let m = Making.new()
+    let c = m.class("Lp/a;", OBJECT, [], fields)
+    if equality { m.equality(c, "Lp/a;") }
+    let string = m.text(text)
+    m.to_string(c, "Lp/a;", [0x001a, string.to_u16(), 0x0011])
+    tells(m, "Lp/a;")?
+}
+
+test "a constant is a name only for a data object" {
+    provide { std.tasks.PoolTasks } {
+        assert alone("Loading", [], true)? == "Loading high"
+        for text in ["LOADING", "Account.sq:query", "loading", "Not ready"] { assert alone(text, [], true)? == "nothing" }
+        assert alone("Loading", ["a"], true)? == "nothing"
+        assert alone("Loading", [], false)? == "nothing"
+    }
+}
+
+test "a union whose cases print its name gives none of them a name" {
+    let m = Making.new()
+    let _ = m.class("Lp/u;", OBJECT, [], [])
+    let _ = m.class("Lq/u;", OBJECT, [], [])
+    let _ = m.data("Lp/a;", ["Lp/u;"], "Union")
+    let _ = m.data("Lp/b;", ["Lp/u;"], "Union")
+    let _ = m.data("Lp/c;", ["Lp/u;"], "Other")
+    // The parent is in another package, or only the package is the same.
+    let _ = m.data("Lp/d;", ["Lq/u;"], "Pair")
+    let _ = m.data("Lp/e;", ["Lq/u;"], "Pair")
+    let _ = m.data("Lp/f;", [], "Union")
+    provide { std.tasks.PoolTasks } {
+        let a = m.apk()?
+        assert told(a, "Lp/a;") == "- a=x b=y" && told(a, "Lp/b;") == "- a=x b=y"
+        assert told(a, "Lp/c;") == "Other high a=x b=y" && told(a, "Lp/f;") == "Union high a=x b=y"
+        assert told(a, "Lp/d;") == "Pair high a=x b=y" && told(a, "Lp/e;") == "Pair high a=x b=y"
+        assert sharing(a, "Pair") == [2, 2] && sharing(a, "Other") == [1] && sharing(a, "Union") == [1] && sharing(a, "other").len() == 0
+        assert searched(a, "OTHE") == 1 && searched(a, "x") == 0 && searched(a, "") == 0
+        assert a.class_names(a.find("Lp/a;")[0]).printed == .Some("Union")
+        close_apk(move a)
+    }
+}
+
+/// Adds `if (this.a == null) { first } else { second }`, which are texts to append, and then `rest`.
+priv fn forked(mut m: Making, first: [str], second: [str], rest: [str]) -> Vec<u16> {
+    let out: Vec<u16> = []
+    new_builder(mut m, mut out)
+    let field = m.field("Lp/a;", "a", OBJECT)
+    get_field(mut out, field, 2, 4)
+    let at = out.len()
+    for unit in [0x0239u16, 0] { out.push(unit) }
+    for text in first { append_part(mut m, mut out, text) }
+    let over = out.len()
+    for unit in [0x0029u16, 0] { out.push(unit) }
+    out[at + 1] = (out.len() - at).to_u16()
+    for text in second { append_part(mut m, mut out, text) }
+    out[over + 1] = (out.len() - over).to_u16()
+    for text in rest { append_part(mut m, mut out, text) }
+    return_builder(mut m, mut out)
+    out
+}
+
+priv fn append_part(mut m: Making, mut out: Vec<u16>, text: str) {
+    if !text.starts_with("@") { return append_text(mut m, mut out, text) }
+    let field = m.field("Lp/a;", text[1..text.len()], OBJECT)
+    append_field(mut m, mut out, field)
+}
+
+priv fn forking(first: [str], second: [str], rest: [str]) -> str needs { std.tasks.Tasks } fails { dex.Bad } {
+    let m = Making.new()
+    let c = m.class("Lp/a;", OBJECT, [], ["a", "b"])
+    m.equality(c, "Lp/a;")
+    let insns = forked(mut m, first, second, rest)
+    m.to_string(c, "Lp/a;", insns)
+    tells(m, "Lp/a;")?
+}
+
+test "merged classes have no name, and paths of one class agree" {
+    provide { std.tasks.PoolTasks } {
+        assert forking(["First(x="], ["Second(x="], ["@b", ")"])? == "nothing"
+        assert forking(["First(x=", "@b"], ["Second(y=", "@b"], [")"])? == "nothing"
+        assert forking(["First(x=", "@a"], ["Second(y=", "@b"], [")"])? == "- b=y a=x"
+        // `a ?: "null"`, an optional part, and two forms of one name.
+        assert forking(["Pair(x=", "null"], ["Pair(x=", "@a"], [", y=", "@b", ")"])? == "Pair high a=x b=y"
+        assert forking(["Pair("], ["Pair(x=", "@a"], [", y=", "@b", ")"])? == "Pair high a=x b=y"
+    }
+}
+
+test "only the class's own toString and its own fields count" {
+    let m = Making.new()
+    let _ = m.data("Lp/a;", [], "Base")
+    let _ = m.class("Lp/b;", "Lp/a;", [], ["c"])
+    // `super.toString() + ", c=" + c`
+    let c = m.class("Lp/c;", "Lp/a;", [], ["c"])
+    let insns: Vec<u16> = []
+    new_builder(mut m, mut insns)
+    let base = m.method("Lp/a;", "toString", [], STRING)
+    call_method(mut insns, 0x6f, base, [4])
+    insns.push(0x010c)
+    let append = m.method(BUILDER, "append", [STRING], BUILDER)
+    call_method(mut insns, 0x6e, append, [0, 1])
+    append_text(mut m, mut insns, ", c=")
+    let field = m.field("Lp/c;", "c", OBJECT)
+    append_field(mut m, mut insns, field)
+    return_builder(mut m, mut insns)
+    m.to_string(c, "Lp/c;", insns)
+    // `"Holder(x=" + this.c.a`, where the value is another object's.
+    let d = m.class("Lp/d;", OBJECT, [], ["c"])
+    m.equality(d, "Lp/d;")
+    let deep: Vec<u16> = []
+    new_builder(mut m, mut deep)
+    append_text(mut m, mut deep, "Holder(x=")
+    let holder = m.field("Lp/d;", "c", OBJECT)
+    get_field(mut deep, holder, 2, 4)
+    let inner = m.field("Lp/a;", "a", OBJECT)
+    get_field(mut deep, inner, 1, 2)
+    let append_object = m.method(BUILDER, "append", [OBJECT], BUILDER)
+    call_method(mut deep, 0x6e, append_object, [0, 1])
+    return_builder(mut m, mut deep)
+    m.to_string(d, "Lp/d;", deep)
+    provide { std.tasks.PoolTasks } {
+        let a = m.apk()?
+        assert told(a, "Lp/a;") == "Base high a=x b=y"
+        assert told(a, "Lp/b;") == "nothing"
+        assert told(a, "Lp/c;") == "- c=c"
+        assert told(a, "Lp/d;") == "Holder low"
+        close_apk(move a)
+    }
+}
+
+/// Adds `static String join(String, Object, String)`, which an optimizer shares between classes.
+priv fn Making.joiner(mut m: Making, class: u64, name: str) -> u32 {
+    let id = m.method(name, "join", [STRING, OBJECT, STRING], STRING)
+    let insns: Vec<u16> = []
+    new_builder(mut m, mut insns)
+    for (i, ty) in [(4u16, STRING), (5u16, OBJECT), (6u16, STRING)] {
+        let append = m.method(BUILDER, "append", [ty.clone()], BUILDER)
+        call_method(mut insns, 0x6e, append, [0, i])
+    }
+    return_builder(mut m, mut insns)
+    m.code(class, id, 9, 3, insns)
+    id
+}
+
+test "helpers that build the text are followed, also into another DEX file" {
+    for split in [false, true] {
+        let m = Making.new()
+        let helpers = Making.new()
+        let c = m.class("Lp/a;", OBJECT, [], ["a"])
+        m.equality(c, "Lp/a;")
+        let join = if split {
+            let h = helpers.class("Lp/h;", OBJECT, [], [])
+            let _ = helpers.joiner(h, "Lp/h;")
+            m.method("Lp/h;", "join", [STRING, OBJECT, STRING], STRING)
+        } else {
+            let h = m.class("Lp/h;", OBJECT, [], [])
+            m.joiner(h, "Lp/h;")
+        }
+        let insns: Vec<u16> = []
+        let start = m.text("Ident(value=")
+        load_text(mut insns, start, 0)
+        let field = m.field("Lp/a;", "a", OBJECT)
+        get_field(mut insns, field, 1, 4)
+        let end = m.text(")")
+        load_text(mut insns, end, 2)
+        call_method(mut insns, 0x71, join, [0, 1, 2])
+        insns.push(0x000c)
+        insns.push(0x0011)
+        m.to_string(c, "Lp/a;", insns)
+        provide { std.tasks.PoolTasks } {
+            let files: Vec<view.Dex> = [view.open(dex.write(m.d)?)?]
+            if split { files.push(view.open(dex.write(helpers.d)?)?) }
+            let a = apk_of(move files)
+            assert told(a, "Lp/a;") == "Ident high a=value"
+            close_apk(move a)
+        }
+    }
+}
+
+test "an object inside the text keeps its labels to itself" {
+    provide { std.tasks.PoolTasks } {
+        // `"User(id=" + ("Ident(value=" + a + ")") + ")"`
+        let m = Making.new()
+        let c = m.class("Lp/a;", OBJECT, [], ["a"])
+        m.equality(c, "Lp/a;")
+        let h = m.class("Lp/h;", OBJECT, [], [])
+        let join = m.joiner(h, "Lp/h;")
+        let insns: Vec<u16> = []
+        let end = m.text(")")
+        for (i, text) in [(0u64, "Ident(value="), (1u64, "User(id=")] {
+            let start = m.text(text)
+            load_text(mut insns, start, 0)
+            if i == 0 {
+                let field = m.field("Lp/a;", "a", OBJECT)
+                get_field(mut insns, field, 1, 4)
+            }
+            load_text(mut insns, end, 2)
+            call_method(mut insns, 0x71, join, [0, 1, 2])
+            insns.push(0x010c)
+        }
+        insns.push(0x0111)
+        m.to_string(c, "Lp/a;", insns)
+        assert tells(m, "Lp/a;")? == "User high a=id"
+    }
+}
+
+test "the capacity of a builder is no text" {
+    provide { std.tasks.PoolTasks } {
+        let m = Making.new()
+        let c = m.class("Lp/a;", OBJECT, [], ["a"])
+        m.equality(c, "Lp/a;")
+        let insns: Vec<u16> = [0x0113, 65, 0x0022, m.ty(BUILDER).to_u16()]
+        let init = m.method(BUILDER, "<init>", ["I"], "V")
+        call_method(mut insns, 0x70, init, [0, 1])
+        append_text(mut m, mut insns, "Ident(value=")
+        let field = m.field("Lp/a;", "a", OBJECT)
+        append_field(mut m, mut insns, field)
+        return_builder(mut m, mut insns)
+        m.to_string(c, "Lp/a;", insns)
+        assert tells(m, "Lp/a;")? == "Ident high a=value"
+    }
+}
+
+/// Adds a generated serializer `name` for `target`, whose fields `a` and `b` are the elements.
+priv fn Making.serializer(mut m: Making, name: str, target: str, serial: str, elements: [str]) {
+    let c = m.class(name, OBJECT, ["Lk/f;"], [])
+    let own = m.constant(c, name, "a", 1)
+    let out: Vec<u16> = [0x0022, m.ty(name).to_u16()]
+    let object_init = m.method(OBJECT, "<init>", [], "V")
+    call_method(mut out, 0x70, object_init, [0])
+    for unit in [0x0069u16, own.to_u16(), 0x0122, m.ty(DESCRIPTOR).to_u16()] { out.push(unit) }
+    let full = m.text(serial)
+    load_text(mut out, full, 2)
+    out.push(0x0312 | (elements.len().to_u16() << 12))
+    let init = m.method(DESCRIPTOR, "<init>", [STRING, "Lk/f;", "I"], "V")
+    call_method(mut out, 0x70, init, [1, 2, 0, 3])
+    for e in elements {
+        let string = m.text(e)
+        load_text(mut out, string, 0)
+        out.push(0x0212)
+        let add = m.method(DESCRIPTOR, "add", [STRING, "Z"], "V")
+        call_method(mut out, 0x6e, add, [1, 0, 2])
+    }
+    out.push(RETURN_VOID.to_u16())
+    let clinit = m.method(name, "<clinit>", [], "V")
+    m.code(c, clinit, 0x10008, 0, out)
+    // serialize(Encoder, Object): this is v4.
+    let writes: Vec<u16> = [0x061f, m.ty(target).to_u16()]
+    for i in 0..elements.len() {
+        let field = m.field(target, ["a", "b"][i], OBJECT)
+        get_field(mut writes, field, 0, 6)
+        writes.push(0x0112 | (i.to_u16() << 12))
+        let encode = m.method(ENCODER, "encode", [DESCRIPTOR, "I", OBJECT], "V")
+        call_method(mut writes, 0x72, encode, [5, 2, 1, 0])
+    }
+    writes.push(RETURN_VOID.to_u16())
+    let serialize = m.method(name, "serialize", [ENCODER, OBJECT], "V")
+    m.code(c, serialize, 1, 3, writes)
+}
+
+test "serializers name their class, themselves and its fields" {
+    let m = Making.new()
+    let _ = m.class("Lp/a;", OBJECT, [], ["a", "b"])
+    m.serializer("Lp/b;", "Lp/a;", "p.Player.State", ["first", "second"])
+    // The label in toString is the name in the code, the element is the one in JSON.
+    let _ = m.data("Lp/c;", [], "Token")
+    m.serializer("Lp/d;", "Lp/c;", "p.Token", ["iat", "exp"])
+    // Names set by hand: another class name, and no class name.
+    let _ = m.data("Lp/e;", [], "New")
+    m.serializer("Lp/f;", "Lp/e;", "p.Old", ["x"])
+    let _ = m.class("Lp/g;", OBJECT, [], ["a"])
+    m.serializer("Lp/h;", "Lp/g;", "p.session.update", ["x"])
+    provide { std.tasks.PoolTasks } {
+        let a = m.apk()?
+        assert told(a, "Lp/a;") == "p.Player.State high a=first b=second"
+        assert told(a, "Lp/b;") == "p.Player.State.$$serializer high"
+        assert told(a, "Lp/c;") == "p.Token high a=x b=y"
+        assert told(a, "Lp/e;") == "New high a=x b=y"
+        assert told(a, "Lp/g;") == "nothing" && told(a, "Lp/h;") == "nothing"
+        for name in ["State", "Player.State", "p.Player.State"] { assert sharing(a, name) == [1] }
+        assert sharing(a, "layer.State").len() == 0 && searched(a, "player.st") == 2
+        close_apk(move a)
+    }
+}
+
+test "the class's constructor leads to its serializer" {
+    let m = Making.new()
+    let c = m.class("Lp/a;", OBJECT, [], ["a", "b"])
+    m.serializer("Lp/b;", "Lp/a;", "p.State", ["first", "second"])
+    let own = m.field("Lp/b;", "a", "Lp/b;")
+    let init = m.method("Lp/a;", "<init>", ["I", OBJECT], "V")
+    m.code(c, init, 0x10001, 3, [0x0062, own.to_u16(), 0x000e])
+    provide { std.tasks.PoolTasks } {
+        let a = m.apk()?
+        let one = a.class_names(a.find("Lp/a;")[0])
+        assert (if one.name is .Some(n) { n.full == .Some("p.State") && n.shared_by == 0 } else { false })
+        assert one.fields.len() == 2
+        assert told(a, "Lp/a;") == "p.State high a=first b=second"
+        close_apk(move a)
+    }
+}
+
+test "serializers made in different cases of a merged lambda are not mixed up" {
+    let m = Making.new()
+    for name in ["Lp/a;", "Lp/b;"] {
+        let c = m.class(name, OBJECT, [], [])
+        let _ = m.constant(c, name, "I", 1)
+    }
+    let c = m.class("Lp/l;", OBJECT, [], ["a"])
+    let out: Vec<u16> = [0x4054, m.field("Lp/l;", "a", OBJECT).to_u16()]
+    // The name of the second class is loaded first.
+    let second = m.text("p.Second")
+    load_text(mut out, second, 1)
+    let at = out.len()
+    for unit in [0x0038u16, 0] { out.push(unit) }
+    let object = m.field("Lp/b;", "I", "Lp/b;")
+    for unit in [0x0262u16, object.to_u16(), 0x0028] { out.push(unit) }
+    let over = out.len() - 1
+    out[at + 1] = (out.len() - at).to_u16()
+    let first = m.text("p.First")
+    load_text(mut out, first, 1)
+    let other = m.field("Lp/a;", "I", "Lp/a;")
+    for unit in [0x0262u16, other.to_u16()] { out.push(unit) }
+    let init = m.method("Lk/o;", "<init>", [STRING, OBJECT, "[Ljava/lang/annotation/Annotation;"], "V")
+    let make: Vec<u16> = [0x0022, m.ty("Lk/o;").to_u16(), 0x0312]
+    call_method(mut make, 0x70, init, [0, 1, 2, 3])
+    make.push(0x0011)
+    // Each case has its own copy of the call.
+    let after = out.len() + make.len()
+    out[over] = 0x0028 | ((after - over).to_u16() << 8)
+    for _ in 0..2 { for unit in make { out.push(unit) } }
+    let id = m.method("Lp/l;", "invoke", [], OBJECT)
+    m.code(c, id, 1, 1, out)
+    provide { std.tasks.PoolTasks } {
+        let a = m.apk()?
+        assert told(a, "Lp/a;") == "p.First high" && told(a, "Lp/b;") == "p.Second high"
+        close_apk(move a)
+    }
+}
+
+test "lateinit checks name the field that was tested, in this class or another" {
+    provide { std.tasks.PoolTasks } {
+        for far in [false, true] {
+            let m = Making.new()
+            let k = m.class("Lk/i;", OBJECT, [], [])
+            let check = m.method("Lk/i;", "a", [STRING], "V")
+            let message = m.text("lateinit property ")
+            m.code(k, check, 9, 1, [0x001a, message.to_u16(), 0x000e])
+            let other = m.method("Lk/i;", "b", [STRING], "V")
+            m.code(k, other, 9, 1, [0x000e])
+            let _ = m.class("Lp/a;", OBJECT, [], ["a", "b"])
+            let c = if far { m.class("Lp/b;", OBJECT, [], ["c"]) } else { 1 }
+            // The throw is at the end of the method, and the name was loaded before the test.
+            let out: Vec<u16> = []
+            if far {
+                let object = m.field("Lp/b;", "c", "Lp/a;")
+                get_field(mut out, object, 3, 4)
+            } else { for unit in [0x4307u16] { out.push(unit) } }
+            let name = m.text("adapter")
+            load_text(mut out, name, 1)
+            let field = m.field("Lp/a;", "a", OBJECT)
+            get_field(mut out, field, 0, 3)
+            for unit in [0x0038u16, 3, 0x000e] { out.push(unit) }
+            call_method(mut out, 0x71, check, [1])
+            out.push(0x000e)
+            let id = m.method(if far { "Lp/b;" } else { "Lp/a;" }, "m", [], "V")
+            m.code(c, id, 1, 1, out)
+            // Another method with a string is no check.
+            let text = m.text("title")
+            let noise = [0x4054u16, m.field("Lp/a;", "b", OBJECT).to_u16(), 0x0039, 7, 0x001a, text.to_u16(), 0x1071, other.to_u16(), 0, 0x000e]
+            let quiet = m.method("Lp/a;", "n", [], "V")
+            m.code(1, quiet, 1, 1, noise)
+            assert tells(m, "Lp/a;")? == "- a=adapter"
+        }
+    }
+}
+
+test "enum constants name their fields, aliases do not" {
+    provide { std.tasks.PoolTasks } {
+        let m = Making.new()
+        let c = m.class("Lp/a;", ENUM, [], [])
+        let init = m.method("Lp/a;", "<init>", [STRING, "I"], "V")
+        let out: Vec<u16> = []
+        for (i, field, name) in [(0u16, "a", "RED"), (1u16, "b", "GREEN")] {
+            let id = m.constant(c, "Lp/a;", field, 0x4019)
+            for unit in [0x0022u16, m.ty("Lp/a;").to_u16()] { out.push(unit) }
+            let string = m.text(name)
+            load_text(mut out, string, 1)
+            out.push(0x0212 | (i << 12))
+            call_method(mut out, 0x70, init, [0, 1, 2])
+            for unit in [0x0069u16, id.to_u16()] { out.push(unit) }
+        }
+        let alias = m.constant(c, "Lp/a;", "c", 0x19)
+        for unit in [0x0069u16, alias.to_u16(), 0x000e] { out.push(unit) }
+        let clinit = m.method("Lp/a;", "<clinit>", [], "V")
+        m.code(c, clinit, 0x10008, 0, out)
+        assert tells(m, "Lp/a;")? == "- a=RED b=GREEN"
+    }
+}
+
+test "a class that kept its name gets none, but its fields do" {
+    provide { std.tasks.PoolTasks } {
+        let m = Making.new()
+        let _ = m.data("Lp/LocationRequest;", [], "Request")
+        assert tells(m, "Lp/LocationRequest;")? == "- a=x b=y"
+        for name in ["La;", "Lp/b7;", "Lp/Foo$$a;", "Lp/Foo$$a$$1;", "Lzzbqp;", "LX/Abc;", "Lp/A1;", "Lp/0kFQ;", "Lp/abcde;"] { assert is_renamed(dex.mutf8(name)) }
+        for name in ["Lp/Foo;", "Lp/Foo$$1;", "Lp/a/Foo;", "Lp/a$$Foo;", "Lp/abcdef;", "Lp/Url;", "L;", "", "Lp/;", "Lp/Foo$$;"] {
+            assert !is_renamed(dex.mutf8(name))
+        }
+    }
+}
+
+test "full class names" {
+    for name in ["a.B", "com.x.User", "com.x.User.Name", "com.x.User$$Name", "com.x_y.A_1"] { assert is_full_name(dex.mutf8(name)) }
+    for name in ["", "User", "User.Name", "com.x.user", "com..User", "com.x.User.", ".com.User", "com.x.User.name", "com.x.User Name", "1a.Bcd", "http://a.B"] {
+        assert !is_full_name(dex.mutf8(name))
+    }
+}
+
+test "matching facts" {
+    let m = Making.new()
+    let _ = m.data("Lp/q/a;", ["Lp/i;"], "Point")
+    provide { std.tasks.PoolTasks } {
+        let a = m.apk()?
+        let c = a.find("Lp/q/a;")[0]
+        let f = a.with_names { t => a.class_facts(c, t.of(a, c)) }
+        assert f.package == "p/q" && f.printed == .Some("Point") && f.labels == ["x", "y"] && f.full.is_none()
+        assert f.super == .Some(OBJECT) && f.interfaces == ["Lp/i;"] && f.fields.len() == 2
+        assert f.fields[0].name == "a" && f.fields[0].label == .Some("x") && f.fields[0].ty == OBJECT && !f.fields[0].is_static
+        assert a.class_facts(c, .None).fields[1].label.is_none()
+        close_apk(move a)
+    }
+}
+
+/// What a class says whose `toString` is this code.
+priv fn code_tells(insns: [u16]) -> str needs { std.tasks.Tasks } fails { dex.Bad } {
+    let m = Making.new()
+    let c = m.class("Lp/a;", OBJECT, [], ["a"])
+    let _ = m.method("Lp/a;", "toString", [], STRING)
+    m.to_string(c, "Lp/a;", insns)
+    tells(m, "Lp/a;")?
+}
+
+test "loops and methods that call each other end" {
+    provide { std.tasks.PoolTasks } {
+        // goto -1, and a loop that counts.
+        assert code_tells([0x0000, 0xff28])? == "nothing"
+        assert code_tells([0x0012, 0x00d8, 0x0100, 0xfe28])? == "nothing"
+        let m = Making.new()
+        let c = m.class("Lp/a;", OBJECT, [], ["a"])
+        let f = m.method("Lp/a;", "f", [], STRING)
+        let g = m.method("Lp/a;", "g", [], STRING)
+        for (from, to) in [(f, g), (g, f)] {
+            let insns: Vec<u16> = []
+            for _ in 0..20 { call_method(mut insns, 0x6e, to, [4]) }
+            insns.push(0x000c)
+            insns.push(0x0011)
+            m.code(c, from, 1, 1, insns)
+        }
+        m.to_string(c, "Lp/a;", [0x106e, f.to_u16(), 4, 0x000c, 0x0011])
+        assert tells(m, "Lp/a;")? == "nothing"
+    }
+}
+
+test "a text that doubles many times" {
+    provide { std.tasks.PoolTasks } {
+        let m = Making.new()
+        let c = m.class("Lp/a;", OBJECT, [], ["a"])
+        let insns: Vec<u16> = []
+        new_builder(mut m, mut insns)
+        append_text(mut m, mut insns, "Ident(value=")
+        let append = m.method(BUILDER, "append", [OBJECT], BUILDER)
+        for _ in 0..60 { call_method(mut insns, 0x6e, append, [0, 0]) }
+        return_builder(mut m, mut insns)
+        m.to_string(c, "Lp/a;", insns)
+        assert tells(m, "Lp/a;")? == "nothing"
+    }
+}
+
+test "a long toString with many branches keeps its name" {
+    provide { std.tasks.PoolTasks } {
+        let m = Making.new()
+        let c = m.class("Lp/a;", OBJECT, [], ["a", "b"])
+        m.equality(c, "Lp/a;")
+        let insns: Vec<u16> = []
+        new_builder(mut m, mut insns)
+        append_text(mut m, mut insns, "Big(x=")
+        let field = m.field("Lp/a;", "a", OBJECT)
+        for i in 0..800u64 {
+            // v1 = a ?: "null"
+            get_field(mut insns, field, 1, 4)
+            for unit in [0x0139u16, 4] { insns.push(unit) }
+            let none = m.text("null")
+            load_text(mut insns, none, 1)
+            let append = m.method(BUILDER, "append", [OBJECT], BUILDER)
+            call_method(mut insns, 0x6e, append, [0, 1])
+            append_text(mut m, mut insns, if i == 799 { ", y=" } else { ", x=" })
+        }
+        let last = m.field("Lp/a;", "b", OBJECT)
+        append_field(mut m, mut insns, last)
+        return_builder(mut m, mut insns)
+        m.to_string(c, "Lp/a;", insns)
+        assert tells(m, "Lp/a;")? == "Big high a=x b=y"
+    }
+}
+
+test "damaged code gives no wrong answer and no trap" {
+    let m = Making.new()
+    let _ = m.class("Lp/u;", OBJECT, [], [])
+    let _ = m.data("Lp/a;", ["Lp/u;"], "Point")
+    let _ = m.data("Lp/b;", ["Lp/u;"], "Point")
+    let _ = m.class("Lp/c;", OBJECT, [], ["a", "b"])
+    m.serializer("Lp/d;", "Lp/c;", "p.Token", ["iat", "exp"])
+    let sound = dex.write(m.d)?
+    provide { std.tasks.PoolTasks } {
+        let seed: u64 = 20270101
+        let opened: u64 = 0
+        for round in 0..3000u64 {
+            let bytes = sound.clone()
+            for _ in 0..1 + round % 4 {
+                seed = (seed * 1103515245 + 12345) % 0x7fffffff
+                let at = 0x70 + seed % (bytes.len() - 0x70)
+                seed = (seed * 1103515245 + 12345) % 0x7fffffff
+                bytes[at] = (seed >> 8 & 255).to_u8()
+            }
+            let v = view.open(move bytes) catch { dex.Bad { .. } => continue }
+            // The two ways need not agree when types are out of order, since one of them searches for them.
+            let ordered = index_refs(v).searchable
+            let a = apk_of([move v])
+            opened = opened + 1
+            for name in ["Lp/a;", "Lp/b;", "Lp/c;", "Lp/d;"] {
+                if ordered { let _ = told(a, name) } else if first_definition(a, dex.mutf8(name)) is .Some(c) {
+                    let _ = a.class_names(c)
+                    let _ = a.with_names { t => t.len() }
+                }
+            }
+            close_apk(move a)
+        }
+        assert opened > 2000
+    }
+}
+
+test "many requests ask at once" {
+    let m = Making.new()
+    let _ = m.class("Lp/u;", OBJECT, [], [])
+    for i in 0..40u64 { let _ = m.data("Lp/c$i;", ["Lp/u;"], "Case${i / 2}") }
+    provide { std.tasks.PoolTasks } {
+        let a = m.apk()?
+        let found = std.tasks.for_n_bounded(400, 8) { i =>
+            if i % 50 == 0 { a.with_names { t => t.find("Case1").len() } } else {
+                let n = a.class_names(a.find("Lp/c${i % 40};")[0])
+                if n.name.is_none() && n.printed.is_some() { 0u64 } else { 1u64 }
+            }
+        }
+        for n in found { assert n == 0 }
+        close_apk(move a)
+    }
+}

@@ -15,12 +15,18 @@ pub struct Apk {
     pub sorted: Vec<ClassRef>,
     /// Which methods use what, see `Apk.with_refs`.
     pub refs: Lazy<ApkRefs>,
+    /// The original names of classes and fields, see `Apk.with_names`.
+    pub names: Lazy<AppNames>,
+    /// What `class_names` has found out about the siblings of classes, by their parent, see `family_names`.
+    pub families: std.sync.Mutex<Map<u64, Map<str, u32>>>,
 }
 
 /// Drops what was derived from an APK. Pass it to `Shared.release_with`.
 priv fn close_apk(move a: Apk) {
-    let Apk { refs, .. } = move a
+    let Apk { refs, names, families, .. } = move a
     Lazy.close(move refs)
+    Lazy.close(move names)
+    let _ = std.sync.Mutex.into_inner(move families)
 }
 
 pub fn Apk.dex(a: Apk, c: ClassRef) -> view view.Dex { a.entries[c.entry.to_u64()].dex }
@@ -130,7 +136,7 @@ priv fn load(path: str, apk: str, limits: Limits) -> Apk needs { std.sys.Fs, std
         entries.push(Entry { name, dex: move dex })
     }
     let sorted = sorted_classes(entries)
-    Apk { path: apk.clone(), entries: move entries, sorted: move sorted, refs: Lazy.new() }
+    Apk { path: apk.clone(), entries: move entries, sorted: move sorted, refs: Lazy.new(), names: Lazy.new(), families: std.sync.Mutex.new(Map.new<u64, Map<str, u32>>()) }
 }
 
 /// A class and where its descriptor is in the DEX file, so that comparing two classes does not look the
