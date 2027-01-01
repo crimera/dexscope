@@ -8,27 +8,27 @@ priv const DESCRIPTOR: str = "Lk/d;"
 priv const ENCODER: str = "Lk/e;"
 
 /// A DEX file under construction. The writer sorts the pools, so they are filled in any order.
-priv struct Making { d: dex.Dex }
+pub struct Making { d: dex.Dex }
 
-priv fn Making.new() -> Making {
+pub fn Making.new() -> Making {
     Making { d: dex.Dex { version: 39, strings: [], types: [], protos: [], fields: [], methods: [], handles: [], call_sites: [], classes: [] } }
 }
 
-priv fn Making.text(mut m: Making, s: str) -> u32 {
+pub fn Making.text(mut m: Making, s: str) -> u32 {
     let bytes = dex.mutf8(s)
     for i in 0..m.d.strings.len() { if std.bytes.eq(m.d.strings[i], bytes) { return i.to_u32() } }
     m.d.strings.push(move bytes)
     (m.d.strings.len() - 1).to_u32()
 }
 
-priv fn Making.ty(mut m: Making, s: str) -> u32 {
+pub fn Making.ty(mut m: Making, s: str) -> u32 {
     let string = m.text(s)
     for i in 0..m.d.types.len() { if m.d.types[i] == string { return i.to_u32() } }
     m.d.types.push(string)
     (m.d.types.len() - 1).to_u32()
 }
 
-priv fn Making.method(mut m: Making, class: str, name: str, params: [str], ret: str) -> u32 {
+pub fn Making.method(mut m: Making, class: str, name: str, params: [str], ret: str) -> u32 {
     let shorty = ""
     let types: Vec<u32> = []
     shorty.push(if ret.len() > 1 { "L" } else { ret })
@@ -50,7 +50,7 @@ priv fn Making.method(mut m: Making, class: str, name: str, params: [str], ret: 
     (m.d.methods.len() - 1).to_u32()
 }
 
-priv fn Making.field(mut m: Making, class: str, name: str, ty: str) -> u32 {
+pub fn Making.field(mut m: Making, class: str, name: str, ty: str) -> u32 {
     let id = dex.FieldId { class: m.ty(class), ty: m.ty(ty), name: m.text(name) }
     for i in 0..m.d.fields.len() { if m.d.fields[i] == id { return i.to_u32() } }
     m.d.fields.push(id)
@@ -58,7 +58,7 @@ priv fn Making.field(mut m: Making, class: str, name: str, ty: str) -> u32 {
 }
 
 /// Adds a class and returns its place.
-priv fn Making.class(mut m: Making, name: str, super: str, interfaces: [str], fields: [str]) -> u64 {
+pub fn Making.class(mut m: Making, name: str, super: str, interfaces: [str], fields: [str]) -> u64 {
     let c = dex.Class {
         ty: m.ty(name), flags: 1, super: m.ty(super), interfaces: [], source: dex.NO_INDEX, annotations: [], static_fields: [],
         instance_fields: [], direct_methods: [], virtual_methods: [],
@@ -70,27 +70,27 @@ priv fn Making.class(mut m: Making, name: str, super: str, interfaces: [str], fi
 }
 
 /// Adds a static field of the class's own type.
-priv fn Making.constant(mut m: Making, class: u64, name: str, field: str, flags: u32) -> u32 {
+pub fn Making.constant(mut m: Making, class: u64, name: str, field: str, flags: u32) -> u32 {
     let id = m.field(name, field, name)
     m.d.classes[class].static_fields.push(dex.Field { id, flags: flags | 8, value: [], annotations: [] })
     id
 }
 
 /// Adds a method with four local registers.
-priv fn Making.code(mut m: Making, class: u64, id: u32, flags: u32, ins: u16, insns: [u16]) {
+pub fn Making.code(mut m: Making, class: u64, id: u32, flags: u32, ins: u16, insns: [u16]) {
     let code = dex.Code { registers: ins + 4, ins, outs: 5, insns: insns.to_vec(), tries: [], handlers: [], debug: [] }
     let method = dex.Method { id, flags, code: .Some(move code), annotations: [], param_annotations: [] }
     if flags & 0x10008 != 0 { m.d.classes[class].direct_methods.push(move method) } else { m.d.classes[class].virtual_methods.push(move method) }
 }
 
-priv fn Making.equality(mut m: Making, class: u64, name: str) {
+pub fn Making.equality(mut m: Making, class: u64, name: str) {
     let equals = m.method(name, "equals", [OBJECT], "Z")
     m.code(class, equals, 1, 2, [0x0012, 0x000f])
     let hash = m.method(name, "hashCode", [], "I")
     m.code(class, hash, 1, 1, [0x0012, 0x000f])
 }
 
-priv fn Making.apk(m: Making) -> Apk needs { std.tasks.Tasks } fails { dex.Bad } { apk_of([view.open(dex.write(m.d)?)?]) }
+pub fn Making.apk(m: Making) -> Apk needs { std.tasks.Tasks } fails { dex.Bad } { apk_of([view.open(dex.write(m.d)?)?]) }
 
 // Instructions. Register v4 is `this` in a method without parameters.
 
@@ -142,7 +142,7 @@ priv fn return_builder(mut m: Making, mut out: Vec<u16>) {
 }
 
 /// Adds a `toString` that appends texts, and the class's field for each piece like `@a`.
-priv fn Making.prints(mut m: Making, class: u64, name: str, pieces: [str]) {
+pub fn Making.prints(mut m: Making, class: u64, name: str, pieces: [str]) {
     let out: Vec<u16> = []
     new_builder(mut m, mut out)
     for p in pieces {
@@ -155,13 +155,13 @@ priv fn Making.prints(mut m: Making, class: u64, name: str, pieces: [str]) {
     m.to_string(class, name, out)
 }
 
-priv fn Making.to_string(mut m: Making, class: u64, name: str, insns: [u16]) {
+pub fn Making.to_string(mut m: Making, class: u64, name: str, insns: [u16]) {
     let id = m.method(name, "toString", [], STRING)
     m.code(class, id, 1, 1, insns)
 }
 
 /// A class as the Kotlin compiler makes it for `data class Printed(val x, val y)`.
-priv fn Making.data(mut m: Making, name: str, interfaces: [str], printed: str) -> u64 {
+pub fn Making.data(mut m: Making, name: str, interfaces: [str], printed: str) -> u64 {
     let c = m.class(name, OBJECT, interfaces, ["a", "b"])
     m.equality(c, name)
     m.prints(c, name, ["$printed(x=", "@a", ", y=", "@b", ")"])
@@ -366,7 +366,7 @@ test "only the class's own toString and its own fields count" {
 }
 
 /// Adds `static String join(String, Object, String)`, which an optimizer shares between classes.
-priv fn Making.joiner(mut m: Making, class: u64, name: str) -> u32 {
+pub fn Making.joiner(mut m: Making, class: u64, name: str) -> u32 {
     let id = m.method(name, "join", [STRING, OBJECT, STRING], STRING)
     let insns: Vec<u16> = []
     new_builder(mut m, mut insns)
@@ -459,7 +459,7 @@ test "the capacity of a builder is no text" {
 }
 
 /// Adds a generated serializer `name` for `target`, whose fields `a` and `b` are the elements.
-priv fn Making.serializer(mut m: Making, name: str, target: str, serial: str, elements: [str]) {
+pub fn Making.serializer(mut m: Making, name: str, target: str, serial: str, elements: [str]) {
     let c = m.class(name, OBJECT, ["Lk/f;"], [])
     let own = m.constant(c, name, "a", 1)
     let out: Vec<u16> = [0x0022, m.ty(name).to_u16()]

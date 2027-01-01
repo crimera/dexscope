@@ -135,3 +135,27 @@ test "replies decode from both wire formats" {
     let json = decode(r#"{"ok":false,"error":{"message":"nope"}}"#)
     assert !json.ok && json.detail == "nope"
 }
+
+test "map takes two APKs, then classes and members, or all" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        assert encoded("map", ["/tmp/a.apk", "/tmp/b.apk", "x.Foo", "Lx/a;->b", "x.Foo.run(I)V", "--members"], false)?
+            == r#"{"id":"1","cmd":"map_classes","format":"compact","args":{"old_apk":"/tmp/a.apk","new_apk":"/tmp/b.apk","classes":["Lx/Foo;","Lx/a;->b","Lx/Foo;->run(I)V"],"members":true}}"#
+        assert encoded("map", ["/tmp/a.apk", "/tmp/b.apk", "--all", "--package", "com.x."], true)?
+            == r#"{"id":"1","cmd":"map_classes","format":"json","args":{"old_apk":"/tmp/a.apk","new_apk":"/tmp/b.apk","all":true,"package_filter":"com/x/"}}"#
+        assert refusal("map", ["/tmp/a.apk"]).contains("the old APK and the new APK")
+        assert refusal("map", ["/tmp/a.apk", "/tmp/b.apk"]).contains("at least one class")
+        assert refusal("map", ["/tmp/a.apk", "/tmp/b.apk", "La;", "--all"]).contains("takes no classes")
+        assert refusal("map", ["/tmp/a.apk", "/tmp/b.apk", "La;", "--package", "x"]).contains("require --all")
+    }
+}
+
+test "a class or member without a partner fails the command" {
+    assert !map_incomplete("La; -> Lb;  ~Name  certain: same name\n  (a in the new version is another class)", false)
+    // Of members that were not asked for, some can be missing.
+    assert !map_incomplete("@1 La; -> Lb;  certain: same code\n  a()V -> ?  not sure: several methods look the same", false)
+    assert map_incomplete("@1 La; -> Lb;  certain: same code\nLa;->a()V -> ?  not sure: several methods look the same", false)
+    assert map_incomplete("La; -> ?  not sure: 2 candidates", false)
+    assert !map_incomplete(r#"{"ok":true,"result":{"requested":2,"mapped":2}}"#, true)
+    assert map_incomplete(r#"{"ok":true,"result":{"requested":2,"mapped":1}}"#, true) && map_incomplete("nonsense", true)
+    assert !map_incomplete(r#"{"ok":true,"result":{"classes":[],"next_cursor":null}}"#, true)
+}

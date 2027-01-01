@@ -5,7 +5,7 @@ usage: client_parity.py [RUST_BIN BLOOD_BIN]
 
 The defaults are blood/build/dexscope-rust, the last Rust build, which git does not track, and blood/build/dexscope.
 """
-import json, os, random, socket, subprocess, sys, tempfile, threading
+import json, os, random, re, socket, subprocess, sys, tempfile, threading
 
 A, B, M, C = "/tmp/a.apk", "rel/../b.apk", "La/b/C;->run(I)V", "a.b.C"
 FP = '{"name":"n","class":"Lcom.x.","params":["int","*"],"filters":[{"call":"->x()"},{"literal":4096},{"literal":1.5}],"strings":["é\\u0001\\"\\\\"]}'
@@ -59,6 +59,18 @@ JADX = [c.split() for c in (f"jadx {A} {C}", f"jadx {A} {C} --limit 9 --line-sta
                             f"--json jadx {A} {C}", "jadx")]
 # Known difference: only the Blood client has `search-classes --name`; Rust does not know it. The request is checked here.
 NAME = ["search-classes", A, "--name", "x.Y"]
+# Only Blood has `map`. Each case has the arguments of the request, or the refusal.
+MAP = [
+    (["map", A, B, C, M, "--members"], {"old_apk": A, "new_apk": "ROOT/b.apk", "classes": ["La/b/C;", M], "members": True, "hints": True}),
+    (["--no-hints", "map", A, B, "La/b/C;->f"], {"old_apk": A, "new_apk": "ROOT/b.apk", "classes": ["La/b/C;->f"]}),
+    (["--json", "map", A, B, "--all", "--package", "Lcom.x.", "--cursor", "5"],
+     {"old_apk": A, "new_apk": "ROOT/b.apk", "all": True, "package_filter": "com/x/", "cursor": 5}),
+    (["map", A, B, "--all"], {"old_apk": A, "new_apk": "ROOT/b.apk", "all": True, "hints": False, "cursor": 0, "limit": 40000}),
+    (["map", A], "map requires the old APK and the new APK"), (["map", A, B], "map requires at least one class, or --all"),
+    (["map", A, B, C, "--all"], "map --all takes no classes"), (["map", A, B, C, "--package", "x"], "map --package and --cursor require --all"),
+    (["map", A, B, "--all", "--members"], "map --all and --members are mutually exclusive"),
+    (["map", A, B, "--all", "--cursor", "5"], "map --cursor requires --json"),
+]
 PING = ["ping"]
 for body in ["OK 200\n", "OK 200\nno newline", "OK 200", "ERR 404 not found here\nbody", "ERR 500\nonly body\n", "ERR 500\n", "OK x\ny",
              '{"ok":true,"r":1}\n', '{"ok":false,"error":{"message":"m"}}\n', '{"ok":false}', "plain\n\n", "OK 200\r\nx\n", "\n", "",
@@ -172,6 +184,8 @@ def main():
         # Part of the difference of --name: only the Blood usage text lists it.
         for k in ("stdout", "stderr"):
             b[k] = b[k].replace(b" [--name TEXT]", b"")
+        # Only the Blood usage text lists map, in the lines before anchors.
+        b["stdout"] = re.sub(rb"(?ms)^  map OLD_APK.*?(?=^  anchors )", b"", b["stdout"])
         if a != b:
             bad += 1
             print("DIFF", argv, repr(reply)[:80])
@@ -190,6 +204,17 @@ def main():
         bad += 1
         print("NAME not sent", b)
     print("1 --name case checked against the request, not against Rust")
+    for argv, want in MAP:
+        b = run(blood, argv, "OK 200\nLa; -> Lb;\n" if "--json" not in argv else '{"ok":true,"result":{}}\n', root)
+        if isinstance(want, str):
+            good = b["status"] == 2 and b["stderr"].decode() == f"dexscope: {want}\n" and not b["requests"]
+        else:
+            got = json.loads(b["requests"][0]) if len(b["requests"]) == 1 else {}
+            good = b["status"] == 0 and got.get("cmd") == "map_classes" and got.get("args") == json.loads(json.dumps(want).replace("ROOT", root))
+        if not good:
+            bad += 1
+            print("MAP differs", argv, b)
+    print(f"{len(MAP)} map cases checked against the requests they should send, not against Rust")
     print(f"{len(JADX)} jadx cases checked against the refusal, not against Rust")
     print(f"{len(CASES) - bad - local}/{len(CASES) - local} identical, {local} run locally and skipped, {sent} requests reached the daemon")
     return bad != 0 or sent == 0

@@ -157,7 +157,7 @@ priv fn Pairing.method_looks(p: Pairing, a: Apk, class: u32, new: bool) -> Vec<M
 
 /// What speaks for two members. The order of the fields is the order of their weight.
 @derive(Copy)
-priv struct MemberCase { y: u32, label: bool, votes: u32, color: bool, same: bool, likeness: u32 }
+priv struct MemberCase { y: u32, label: bool, votes: u32, color: bool, same: bool, telling: bool, likeness: u32 }
 
 pub fn MemberCase.rank(c: MemberCase) -> u64 {
     (if c.label { 1000000000u64 } else { 0 }) + std.num.min(c.votes, 100000).to_u64() * 1000 + (if c.color { 400u64 } else { 0 }) + (if c.same { 200u64 } else { 0 }) + c.likeness.to_u64()
@@ -173,10 +173,9 @@ pub fn MemberCase.reason(c: MemberCase, lone: bool, named: bool, method: bool) -
     if parts.len() == 0 { "nothing tells it from others with the same ${if method { "signature" } else { "type" }}" } else { std.text.join(parts, ", ") }
 }
 
-/// Pairs members by what speaks for them. `compare` gives the part of the code of two methods that is the same, in
-/// percent, and whether all of it is.
+/// Pairs members by what speaks for them. `compare` is `Pairing.same_part`.
 priv fn match_members(
-    xs: [MemberLook], ys: [MemberLook], votes: [MemberVote], method: bool, compare: |u32, u32| -> (u32, bool) from {},
+    xs: [MemberLook], ys: [MemberLook], votes: [MemberVote], method: bool, compare: |u32, u32| -> SamePart from {},
 ) -> Vec<MemberMatch> {
     let known: Map<(u32, u32), u32> = Map.new()
     for v in votes { known.insert((v.x, v.y), v.count) }
@@ -201,8 +200,8 @@ priv fn match_members(
                 let other = ys[y.to_u64()]
                 if work > MAX_MEMBER_PAIRS { break }
                 if x.label != 0 && other.label != 0 && x.label != other.label { continue }
-                let (likeness, same): (u32, bool) = if method && close { compare(x.at, y) } else { (0, false) }
-                let c = MemberCase { y, label: x.label != 0 && x.label == other.label, votes: known.lookup((x.at, y)) ?? 0, color: x.color == other.color, same, likeness }
+                let part = if method && close { compare(x.at, y) } else { NOTHING_SAME }
+                let c = MemberCase { y, label: x.label != 0 && x.label == other.label, votes: known.lookup((x.at, y)) ?? 0, color: x.color == other.color, same: part.all, telling: part.telling, likeness: part.percent }
                 let (best, count) = back[y.to_u64()]
                 if c.rank() > best { back[y.to_u64()] = (c.rank(), 1) } else if c.rank() == best { back[y.to_u64()] = (best, count + 1) }
                 list.push(c)
@@ -226,7 +225,7 @@ priv fn match_members(
         let rival: u32 = if cases[i].len() > 1 { cases[i][1].votes } else { 0 }
         let level: MapLevel = .Unsure
         if first {
-            if c.label || (xs[i].named && lone) || (lone && c.color && (!method || c.same)) || (c.votes > 0 && rival == 0 && (c.color || c.votes > 1)) {
+            if c.label || (xs[i].named && lone) || (lone && c.color && (!method || c.same)) || (c.votes > 0 && rival == 0 && (c.color || c.votes > 1)) || (c.same && c.color && c.telling) {
                 level = .Certain
             } else if lone || (c.votes > rival * 4) || (c.same && c.color) || (c.likeness >= 70 && c.likeness >= (if cases[i].len() > 1 { cases[i][1].likeness } else { 0 }) + 20) {
                 level = .Likely
@@ -254,7 +253,7 @@ pub fn Pairing.members(p: Pairing, a: Apk, b: Apk, x: u32, y: u32, users: [u32],
         }
     } else {
         let (nx, ny): (Option<ClassNames>, Option<ClassNames>) = if p.blind { (.None, .None) } else { (.Some(a.class_names(p.old.classes[x.to_u64()])), .Some(b.class_names(p.new.classes[y.to_u64()]))) }
-        out.fields = match_members(p.field_looks(a, x, false, nx), p.field_looks(b, y, true, ny), votes.fields, false, { _, _ => (0, false) })
+        out.fields = match_members(p.field_looks(a, x, false, nx), p.field_looks(b, y, true, ny), votes.fields, false, { _, _ => NOTHING_SAME })
         out.methods = match_members(p.method_looks(a, x, false), p.method_looks(b, y, true), votes.methods, true, { i, k => p.same_part(a, b, (x, i), (y, k)) })
         if !sure {
             // A member is no surer than its class.
@@ -291,7 +290,7 @@ pub fn Pairing.other_signatures(p: Pairing, a: Apk, b: Apk, x: u32, y: u32, mut 
             // A kept name does not become another one.
             let (nx, ny) = (vx.string(vx.method(xs[open[i].to_u64()].id).name), vy.string(vy.method(ys[options[k].to_u64()].id).name))
             if nx != ny && (is_kept_member(nx) || is_kept_member(ny)) { continue }
-            if p.code_size(a, x, open[i]) >= MIN_TELLING_CODE { scores[i * options.len() + k] = p.same_part(a, b, (x, open[i]), (y, options[k])).0 }
+            if p.code_size(a, x, open[i]) >= MIN_TELLING_CODE { scores[i * options.len() + k] = p.same_part(a, b, (x, open[i]), (y, options[k])).percent }
         }
     }
     for i in 0..open.len() {
@@ -330,7 +329,7 @@ pub fn Pairing.follow(p: Pairing, a: Apk, b: Apk, x: u32, votes: [AwayVote], mut
         if v.count > best.count { best = v }
     }
     if best.class != NONE && best.count * 5 >= all * 4 {
-        let (likeness, same) = p.same_part(a, b, (x, m.old), (best.class, best.y))
+        let SamePart { percent: likeness, all: same, .. } = p.same_part(a, b, (x, m.old), (best.class, best.y))
         if !p.types_agree((x, m.old), (best.class, best.y)) { return }
         if (same && (telling || best.count > 1)) || (likeness >= 50 && telling) {
             m.moved = .Some((best.class, best.y))
@@ -361,15 +360,22 @@ pub fn Pairing.types_agree(p: Pairing, old: (u32, u32), new: (u32, u32)) -> bool
     true
 }
 
-/// How much of the code of two methods is the same, in percent, and whether all of it is.
-/// Methods are a class and a position in it.
-pub fn Pairing.same_part(p: Pairing, a: Apk, b: Apk, old: (u32, u32), new: (u32, u32)) -> (u32, bool) needs { std.sys.Clock } {
+/// How much of the code of two methods is the same, in percent, whether all of it is, and whether there is enough of it
+/// to tell a method.
+@derive(Copy)
+priv struct SamePart { percent: u32, all: bool, telling: bool }
+
+priv const NOTHING_SAME: SamePart = SamePart { percent: 0, all: false, telling: false }
+
+/// Compares two methods, each a class and a position in it.
+pub fn Pairing.same_part(p: Pairing, a: Apk, b: Apk, old: (u32, u32), new: (u32, u32)) -> SamePart needs { std.sys.Clock } {
     let (x, y) = (old.0, new.0)
     let (mx, my) = (p.old.class_methods(x)[old.1.to_u64()], p.new.class_methods(y)[new.1.to_u64()])
-    if mx.hash == my.hash { return (100, true) }
     let (bx, by) = (MapBody.new(), MapBody.new())
-    if !p.read(a, x, mx, false, mut bx) || !p.read(b, y, my, true, mut by) { return (0, false) }
+    if !p.read(a, x, mx, false, mut bx) || !p.read(b, y, my, true, mut by) { return NOTHING_SAME }
+    let telling = bx.tokens.len() >= MIN_TELLING_CODE
+    if mx.hash == my.hash { return SamePart { percent: 100, all: true, telling } }
     let all = bx.tokens.len() + by.tokens.len()
-    if all == 0 { return (0, false) }
-    ((common_tokens(bx.tokens, by.tokens).len() * 200 / all).to_u32(), false)
+    if all == 0 { return NOTHING_SAME }
+    SamePart { percent: (common_tokens(bx.tokens, by.tokens).len() * 200 / all).to_u32(), all: false, telling }
 }

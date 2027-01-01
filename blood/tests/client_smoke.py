@@ -55,6 +55,12 @@ CASES = [
     (["verify-class", APK, "com.x.Screen"], "Lcom/x/Screen;", 0),
     (["verify-diff", APK, APK], "", 0),
     (["churn", APK, "-o", "OUT_APK", "--mode", "names", "--map", "OUT_MAP"], "churned", 0),
+    (["map", APK, "OUT_APK", "com.x.Screen", DRAW], "Lcom/x/Screen;->draw()V  certain: ", 0),
+    (["map", APK, "OUT_APK", "com.x.a", "--members"], "Lcom/x/a; -> Lcom/x/", 0),
+    (["map", APK, "OUT_APK", "com.x.Nope"], "Lcom/x/Nope; -> ?  not found", 1),
+    (["map", APK, "OUT_APK", "com.x.Screen->nope"], "not found: the old class has no such member", 1),
+    (["map", APK, "OUT_APK", "--all", "--package", "com.x"], "Lcom/x/Screen;\tLcom/x/Screen;\t", 0),
+    (["map", APK, "OUT_APK"], "map requires at least one class", 2),
     (["hook-diff", BASELINE, CHURNED, "--map", MAP, "--hook-prefix", "Lapp/ext/"], "FAILED:", 1),
     (["test-patch", "--patch", MAP, "--apk", APK], "no patch engine is installed", 1),
     (["manifest", APK], "AndroidManifest.xml is missing", 1),
@@ -136,7 +142,7 @@ def main():
                 out[" ".join(mode)] = got
                 if got[0] != status:
                     bad.append(f"{label}: exit {got[0]}, not {status}: {(got[2] or got[1])[:300]}")
-                elif mode == ["--json"] and argv[0] != "server" and "LISTING" not in argv:
+                elif mode == ["--json"] and argv[0] != "server" and "LISTING" not in argv and status != 2:
                     try:
                         reply = json.loads(got[1])
                         if reply.get("ok") and reply["result"] is None:
