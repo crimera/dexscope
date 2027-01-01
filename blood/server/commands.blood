@@ -78,6 +78,7 @@ priv fn whole_request(ctx: Ctx, command: str, args: Args) -> Option<Answer> need
         "check_anchor_stability" => .Some(check_anchor_stability(ctx, args)?)
         "diff_methods" => .Some(diff_methods(ctx, args)?)
         "dry_run_fingerprint" => .Some(dry_run_fingerprint(ctx, args)?)
+        "map_classes" => .Some(map_classes(ctx, args)?)
         "smali" => .Some(smali(ctx, args)?)
         "test_patch" => .Some(test_patch(ctx, args)?)
         "verify_diff" => .Some(verify_diff(ctx, args)?)

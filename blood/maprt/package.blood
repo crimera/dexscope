@@ -1,0 +1,8 @@
+Package {
+    name: "maprt"
+    version: "0.1.0"
+    entry: "maprt.main"
+    deps: [
+        Dep { name: "server", source: .Path { path: "../server" } }
+    ]
+}

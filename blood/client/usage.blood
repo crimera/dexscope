@@ -22,6 +22,10 @@ Commands:
   inspect-method APK METHOD --mode register_provider|sound [--at-index N]
                  [--at-offset OFFSET] [--exclude-registers vN,vM] [--simulate-alloc K] [--liveness]
   diff APK1 APK2 METHOD              (compare original vs patched methods)
+  map OLD_APK NEW_APK CLASS|CLASS->MEMBER [...] [--members]
+       What classes, fields and methods of one version are called in another (exits 1 if one
+       is not mapped). A name that both versions have is often another class in each.
+  map OLD_APK NEW_APK --all [--package PREFIX] [--cursor N]   (tab-separated table of all classes)
   anchors APK (--string TEXT|--method METHOD|--int VALUE|--type CLASS) [--limit N] [--cursor N] [--table]
   anchors [--apk APK ...] (--string TEXT|--method METHOD|--int VALUE|--type CLASS) [--limit N] [--cursor N]
   find APK "TEXT" [--exact] [--limit N]

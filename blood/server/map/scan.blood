@@ -1,0 +1,411 @@
+namespace server
+
+// What matching two versions of an app knows about each one: for every class and method a hash of what R8 keeps when it
+// renames things. The name of a renamed class or member is never part of it, only that there is one.
+
+priv const NONE: u32 = 0xffffffff
+
+/// More methods than this in one class, or units in one body, are not looked at. Only damaged files have them.
+priv const MAX_MAP_METHODS: u64 = 65536
+priv const MAX_MAP_UNITS: u32 = 200000
+priv const MAX_MAP_FIELDS: u64 = 65536
+
+/// A DEX file can use no more types, signatures, fields or methods.
+priv const MAX_POOL: u32 = 65536
+/// The most classes that are kept of the signatures of one DEX file. Real ones have a few for each.
+priv const MAX_NAMED: u64 = 1000000
+
+/// The hash that stands for a name that an obfuscator may have chosen.
+priv const RENAMED: u64 = 0x3f
+
+/// The pools of one DEX file, by index.
+pub struct MapPools {
+    /// The class of the app that a type is, or is an array of.
+    classes: Vec<u32>,
+    types: Vec<u64>,
+    protos: Vec<u64>,
+    /// Where the classes of the app in each signature start in `named`, the parameters first, and the end.
+    first: Vec<u32>,
+    named: Vec<u32>,
+    fields: Vec<u64>,
+    methods: Vec<u64>,
+}
+
+/// A method a class defines. `key` is its name, if kept, with its signature; `hash` adds its code.
+@derive(Copy)
+pub struct MapMethod { id: u32, code: u32, key: u64, hash: u64 }
+
+/// One of the two versions. Classes are numbered by descriptor, and only the first definition of each counts.
+pub struct Side {
+    classes: Vec<ClassRef>,
+    pools: Vec<MapPools>,
+    /// The package of each class.
+    packages: Vec<u64>,
+    /// Whether the descriptor tells which class it is, see `has_stable_name`.
+    stable: Vec<bool>,
+    /// Everything about a class that does not depend on what other classes are called.
+    shapes: Vec<u64>,
+    /// The same without texts and numbers.
+    families: Vec<u64>,
+    /// How many things `shapes` covers.
+    weights: Vec<u32>,
+    /// Where the methods of each class start in `methods`, and their count.
+    first: Vec<u32>,
+    methods: Vec<MapMethod>,
+}
+
+/// For measurements only: names that matching must do without. `percent` of the names in the app are hidden.
+@derive(Copy)
+pub struct Blind { pub percent: u64 }
+
+pub fn Blind.hides(b: Blind, name: [u8]) -> bool { b.percent > 0 && std.hash.xxh64(name, 77) % 100 < b.percent }
+
+/// Adds `x` to a hash. The order matters: `mix(a, b)` is not `mix(b, a)`.
+@inline
+@overflow(wrap)
+priv fn mix(h: u64, x: u64) -> u64 {
+    let n = (h * 0xff51afd7ed558ccd ^ x) * 0x9e3779b97f4a7c15
+    (n ^ (n >> 29)) * 0xbf58476d1ce4e5b9 + 0x1d
+}
+
+@inline
+@overflow(wrap)
+priv fn plus(a: u64, b: u64) -> u64 { a + b }
+
+priv fn hash_of(text: [u8]) -> u64 { std.hash.xxh64(text, 0) | 1 }
+
+/// Whether a class with this descriptor is the same class in every version. Lambdas and anonymous classes are numbered,
+/// and the numbers move.
+priv fn has_stable_name(descriptor: [u8]) -> bool {
+    if is_renamed(descriptor) || descriptor.len() < 3 { return false }
+    let end = descriptor.len() - 1
+    for i in 1..end { if descriptor[i] == '$' && descriptor[i - 1] == '$' { return false } }
+    !all_digits(descriptor[last_part(descriptor, 1, end)..end])
+}
+
+/// Whether a member name of the app is its original one. R8 gives names of up to three characters.
+priv fn is_kept_member(name: [u8]) -> bool { name.len() > 3 }
+
+pub fn Side.len(s: Side) -> u64 { s.classes.len() }
+
+pub fn Side.class_methods(s: Side, c: u32) -> [MapMethod] { s.methods.view_of()[s.first[c.to_u64()].to_u64()..s.first[c.to_u64() + 1].to_u64()] }
+
+/// The number of a class.
+pub fn Side.number(s: Side, a: Apk, descriptor: [u8]) -> Option<u32> {
+    let lo: u64 = 0
+    let hi = s.classes.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if std.bytes.cmp(a.descriptor_bytes(s.classes[mid]), descriptor) == .Less { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < s.classes.len() && std.bytes.eq(a.descriptor_bytes(s.classes[lo]), descriptor) { .Some(lo.to_u32()) } else { .None }
+}
+
+/// A piece of a side, for the classes of one task.
+priv struct MapPart { shapes: Vec<u64>, families: Vec<u64>, weights: Vec<u32>, counts: Vec<u32>, methods: Vec<MapMethod> }
+
+priv const SCAN_CHUNK: u64 = 1024
+
+priv fn scan_side(a: Apk, blind: Blind, resources: ResourceNames, deadline: Deadline) -> Side needs { std.sys.Clock, std.tasks.Tasks } {
+    let out = Side { classes: Vec.with_capacity<ClassRef>(a.sorted.len()), pools: [], packages: [], stable: [], shapes: [], families: [], weights: [], first: [0], methods: [] }
+    for i in 0..a.sorted.len() {
+        let c = a.sorted[i]
+        if i > 0 && std.bytes.eq(a.descriptor_bytes(a.sorted[i - 1]), a.descriptor_bytes(c)) { continue }
+        out.classes.push(c)
+    }
+    for c in out.classes {
+        let name = a.descriptor_bytes(c)
+        out.packages.push(hash_of(name[0..std.num.min(package_end(name), name.len())]))
+        out.stable.push(has_stable_name(name) && !blind.hides(name))
+    }
+    out.pools = std.tasks.par_map_dynamic(a.entries, 1) { e => read_pools(a, out, e.dex) }
+    let chunks = (out.classes.len() + SCAN_CHUNK - 1) / SCAN_CHUNK
+    let parts = std.tasks.for_n_bounded(chunks, LOAD_WORKERS) { i =>
+        scan_part(a, out, i * SCAN_CHUNK, std.num.min((i + 1) * SCAN_CHUNK, out.classes.len()), blind, resources, deadline)
+    }
+    let total: u64 = 0
+    for p in parts { total = total + p.methods.len() }
+    out.methods.reserve(total)
+    for p in move parts {
+        for i in 0..p.shapes.len() {
+            out.shapes.push(p.shapes[i])
+            out.families.push(p.families[i])
+            out.weights.push(p.weights[i])
+            out.first.push(out.first[out.first.len() - 1] + p.counts[i])
+        }
+        for m in p.methods { out.methods.push(m) }
+    }
+    out
+}
+
+priv fn read_pools(a: Apk, s: Side, v: view.Dex) -> MapPools {
+    let out = MapPools { classes: [], types: [], protos: [], first: [0], named: [], fields: [], methods: [] }
+    for i in 0..std.num.min(v.type_count, MAX_POOL) {
+        let name = v.type_bytes(i)
+        let from: u64 = 0
+        while from < name.len() && name[from] == '[' { from = from + 1 }
+        let class = if from < name.len() && name[from] == 'L' { s.number(a, name[from..name.len()]) ?? NONE } else { NONE }
+        out.classes.push(class)
+        out.types.push(if class != NONE && !s.stable[class.to_u64()] { mix(RENAMED, from) } else { hash_of(name) })
+    }
+    for i in 0..std.num.min(v.proto_count, MAX_POOL) {
+        let h: u64 = 7
+        let types = v.params(i)
+        types.push(v.proto(i).ret)
+        for t in types {
+            h = mix(h, out.type_hash(t))
+            if out.class(t) != NONE && out.named.len() < MAX_NAMED { out.named.push(out.class(t)) }
+        }
+        out.protos.push(h)
+        out.first.push(out.named.len().to_u32())
+    }
+    for i in 0..std.num.min(v.field_count, MAX_POOL) {
+        let f = v.field(i)
+        let (owner, app) = out.owner(f.class)
+        let name = v.string_bytes(f.name)
+        out.fields.push(mix(mix(owner, if app && !is_kept_member(name) { RENAMED } else { hash_of(name) }), out.type_hash(f.ty)))
+    }
+    for i in 0..std.num.min(v.method_count, MAX_POOL) {
+        let m = v.method(i)
+        let (owner, app) = out.owner(m.class)
+        let name = v.string_bytes(m.name)
+        let proto = if m.proto.to_u64() < out.protos.len() { out.protos[m.proto.to_u64()] } else { 0 }
+        out.methods.push(mix(mix(owner, if app && !is_kept_member(name) { RENAMED } else { hash_of(name) }), proto))
+    }
+    out
+}
+
+pub fn MapPools.type_hash(p: MapPools, ty: u32) -> u64 { if ty.to_u64() < p.types.len() { p.types[ty.to_u64()] } else { 0 } }
+pub fn MapPools.class(p: MapPools, ty: u32) -> u32 { if ty.to_u64() < p.classes.len() { p.classes[ty.to_u64()] } else { NONE } }
+
+/// The hash of a member's class, and whether that class is in the app.
+pub fn MapPools.owner(p: MapPools, ty: u32) -> (u64, bool) { (p.type_hash(ty), p.class(ty) != NONE) }
+
+/// A method body without registers and names: a token for each instruction that matters, and the classes of the app
+/// that the tokens refer to, in order. `family` is the hash of the tokens without texts and numbers. Bodies with the same tokens refer to classes in the same places.
+pub struct MapBody { tokens: Vec<u64>, refs: Vec<MapRef>, family: u64, with_sites: bool, sites: Vec<MapSite> }
+
+/// The field or method that a token refers to, if `with_sites` asks for it. `kind` is a `REF_*`, or zero.
+@derive(Copy)
+priv struct MapSite { kind: u8, id: u32 }
+
+@derive(Copy)
+pub struct MapRef { token: u32, class: u32 }
+
+pub fn MapBody.new() -> MapBody { MapBody { tokens: [], refs: [], family: 0, with_sites: false, sites: [] } }
+
+pub fn MapBody.clear(mut b: MapBody) {
+    b.family = 0
+    b.sites.clear()
+    b.tokens.clear()
+    b.refs.clear()
+}
+
+pub fn MapBody.refer(mut b: MapBody, class: u32) { if class != NONE { b.refs.push(MapRef { token: b.tokens.len().to_u32(), class }) } }
+
+/// The classes in a signature.
+pub fn MapBody.refer_proto(mut b: MapBody, p: MapPools, proto: u32) {
+    if proto.to_u64() >= p.protos.len() { return }
+    for i in p.first[proto.to_u64()]..p.first[proto.to_u64() + 1] { b.refer(p.named[i.to_u64()]) }
+}
+
+/// An opcode without the forms that only differ in how registers are numbered. Zero means that the instruction does not
+/// count: it moves values between registers, or jumps.
+@inline
+priv fn plain_op(op: u8) -> u64 {
+    if op <= 0x0d || (op >= 0x28 && op <= 0x2a) { return 0 }
+    if op >= 0x74 && op <= 0x78 { return op.to_u64() - 6 }
+    if op >= 0xb0 && op <= 0xcf { return op.to_u64() - 0x20 }
+    // Arithmetic with a literal of 16 and of 8 bits.
+    if op >= 0xd0 && op <= 0xd7 { return op.to_u64() + 8 }
+    op.to_u64()
+}
+
+/// Reads the body at `off`. False when it is damaged or too long.
+pub fn MapBody.read(mut b: MapBody, v: view.Dex, p: MapPools, off: u32, resources: ResourceNames, blind: bool) -> bool {
+    b.clear()
+    let code = v.code(off) catch { dex.Bad { .. } => return false }
+    if code.units > MAX_MAP_UNITS { return false }
+    let d = v.data.view_of()
+    let left = code.units.to_u64()
+    let at = code.insns
+    while left > 0 {
+        let units = units_at(d, at, left)
+        if units == 0 { return false }
+        let op = d[at]
+        let plain = plain_op(op)
+        if plain != 0 {
+            let token = plain
+            let loose = false
+            let kind = op_ref(op)
+            if b.with_sites { b.sites.push(if kind == REF_FIELD || kind == REF_METHOD { MapSite { kind, id: ref_at(d, at, kind).to_u32() } } else { MapSite { kind: 0, id: 0 } }) }
+            if kind != 0 {
+                let id = ref_at(d, at, kind).to_u32()
+                match kind {
+                    REF_TYPE => {
+                        token = mix(plain, p.type_hash(id))
+                        b.refer(p.class(id))
+                    }
+                    REF_FIELD => {
+                        token = mix(plain, if id.to_u64() < p.fields.len() { p.fields[id.to_u64()] } else { 0 })
+                        let f = v.field(id)
+                        b.refer(p.class(f.class))
+                        b.refer(p.class(f.ty))
+                    }
+                    REF_METHOD => {
+                        token = mix(plain, if id.to_u64() < p.methods.len() { p.methods[id.to_u64()] } else { 0 })
+                        let m = v.method(id)
+                        b.refer(p.class(m.class))
+                        b.refer_proto(p, m.proto)
+                    }
+                    _ => {
+                        let text = v.string_bytes(id)
+                        loose = true
+                        // Both string instructions give the same token.
+                        token = mix(0x1a, if blind && is_full_name(text) { 0 } else { hash_of(text) })
+                    }
+                }
+            } else if op_has_literal(op) {
+                let value = literal_at(d, at)
+                loose = true
+                // All the ways to load a number are the same.
+                token = mix(if op >= 0x12 && op <= 0x19 { 0x12 } else { plain }, if (value >> 24) == 0x7f { resources.hash(value.to_u32()) } else { value.to_u64() })
+            }
+            b.tokens.push(token)
+            b.family = mix(b.family, if loose { 0x1a } else { token })
+        } else if op == 0 && units > 1 {
+            // The cases of a switch, or the data of an array.
+            b.tokens.push(payload_hash(d, at, units * 2))
+            if b.with_sites { b.sites.push(MapSite { kind: 0, id: 0 }) }
+        }
+        at = at + units * 2
+        left = left - units
+    }
+    true
+}
+
+/// The hash of a payload without the jump targets.
+priv fn payload_hash(d: [u8], at: u64, size: u64) -> u64 {
+    let kind = d[at + 1]
+    let end = match kind {
+        1 => at + 8
+        2 => at + 4 + (size - 4) / 2
+        _ => at + size
+    }
+    std.hash.xxh64(d[at..end], kind.to_u64())
+}
+
+/// The hash and weight of a class and its methods.
+priv fn scan_part(a: Apk, s: Side, from: u64, to: u64, blind: Blind, resources: ResourceNames, deadline: Deadline) -> MapPart needs { std.sys.Clock } {
+    let out = MapPart { shapes: [], families: [], weights: [], counts: [], methods: [] }
+    let body = MapBody.new()
+    let list: Vec<view.Member> = []
+    for i in from..to {
+        let c = s.classes[i]
+        let v = a.dex(c)
+        let p: view MapPools = s.pools[c.entry.to_u64()]
+        let class = a.class(c)
+        let h = class_head(v, p, class)
+        let family = h
+        let weight: u32 = 0
+        for f in map_fields(v, class) {
+            h = plus(h, field_shape(v, p, f, blind.percent > 0))
+            family = plus(family, field_shape(v, p, f, true))
+            weight = weight + 1
+        }
+        list.clear()
+        methods_into(v, c.index, mut list) catch { dex.Bad { .. } => list.clear() }
+        if list.len() > MAX_MAP_METHODS || std.sys.Clock.now() >= deadline.at { list.clear() }
+        for m in list {
+            let id = v.method(m.id)
+            let name = v.string_bytes(id.name)
+            let proto = if id.proto.to_u64() < p.protos.len() { p.protos[id.proto.to_u64()] } else { 0 }
+            let key = mix(mix(if is_kept_member(name) { hash_of(name) } else { RENAMED }, proto), (m.flags & 0x508).to_u64())
+            let hash = key
+            let loose = key
+            // `toString` has the class's name.
+            let quiet = blind.percent > 0 && std.bytes.eq(name, b"toString")
+            if m.code != 0 && !quiet && std.sys.Clock.now() < deadline.at && body.read(v, p, m.code, resources, blind.percent > 0) {
+                for t in body.tokens { hash = mix(hash, t) }
+                loose = mix(loose, body.family)
+                weight = weight + std.num.min(body.tokens.len(), 10000).to_u32()
+            }
+            h = plus(h, mix(hash, 3))
+            family = plus(family, mix(loose, 3))
+            weight = weight + 1
+            out.methods.push(MapMethod { id: m.id, code: if quiet { 0 } else { m.code }, key, hash })
+        }
+        out.shapes.push(h)
+        out.families.push(family)
+        out.weights.push(weight)
+        out.counts.push(list.len().to_u32())
+    }
+    out
+}
+
+/// What kind of class it is, and its superclass and interfaces.
+priv fn class_head(v: view.Dex, p: MapPools, class: view.Class) -> u64 {
+    // Interface, abstract, annotation and enum. R8 changes the others.
+    let h = mix(11, (class.flags & 0x6600).to_u64())
+    h = mix(h, p.type_hash(class.super))
+    for i in map_interfaces(v, class) { h = mix(h, p.type_hash(i)) }
+    h
+}
+
+priv fn map_interfaces(v: view.Dex, class: view.Class) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let d = v.data.view_of()
+    let at = class.interfaces.to_u64()
+    if at == 0 || at + 4 > d.len() { return out }
+    let count = std.num.min(std.bytes.load_u32_le(d, at).to_u64(), MAX_INTERFACES)
+    for i in 0..std.num.min(count, (d.len() - at - 4) / 2) { out.push(std.bytes.load_u16_le(d, at + 4 + i * 2).to_u32()) }
+    out
+}
+
+/// The fields of a class, in file order.
+pub fn map_fields(v: view.Dex, class: view.Class) -> Vec<view.Member> {
+    let members = v.members(class) catch { dex.Bad { .. } => return [] }
+    let out = std.mem.take(mut members.instance_fields)
+    for f in members.static_fields { out.push(f) }
+    out.truncate(MAX_MAP_FIELDS)
+    out
+}
+
+/// A field's type, whether it is static, and its name if kept.
+priv fn field_shape(v: view.Dex, p: MapPools, f: view.Member, unnamed: bool) -> u64 {
+    let id = v.field(f.id)
+    let name = v.string_bytes(id.name)
+    mix(mix(if !unnamed && is_kept_member(name) { hash_of(name) } else { RENAMED }, p.type_hash(id.ty)), (f.flags & 8).to_u64())
+}
+
+/// The names of resource ids, as hashes, since the numbers change between versions.
+pub struct ResourceNames { ids: Map<u32, u64> }
+
+pub fn ResourceNames.none() -> ResourceNames { ResourceNames { ids: Map.new<u32, u64>() } }
+
+/// The names of both versions, or none of both, since a name on one side only would make the same code look different.
+pub fn resource_names(a: Apk, b: Apk) -> (ResourceNames, ResourceNames) needs { std.sys.Fs, std.tasks.Tasks } {
+    let old = names_in(a) catch { Failure { .. } => return (ResourceNames.none(), ResourceNames.none()) }
+    let new = names_in(b) catch { Failure { .. } => return (ResourceNames.none(), ResourceNames.none()) }
+    (old, new)
+}
+
+priv fn names_in(a: Apk) -> ResourceNames needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+    with_arsc(a.path) { table, _ =>
+        let out = ResourceNames.none()
+        let ids = table.ids() catch { ResBad { .. } => [] }
+        for id in ids {
+            // The app's own resources, which is what its code loads by number.
+            if id >> 24 != 0x7f { continue }
+            let name = table.name(id) catch { ResBad { .. } => .None }
+            let kind = table.type_name(id) catch { ResBad { .. } => .None }
+            if name is .Some(n) { out.ids.insert(id, mix(hash_of(kind ?? ""), hash_of(n))) }
+        }
+        .Ok(out)
+    }?
+}
+
+/// An id without a name counts as some id.
+pub fn ResourceNames.hash(r: ResourceNames, id: u32) -> u64 { r.ids.lookup(id) ?? 0x7f }
+
+pub fn ResourceNames.len(r: ResourceNames) -> u64 { r.ids.len() }

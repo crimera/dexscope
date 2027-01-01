@@ -1,0 +1,282 @@
+namespace server
+
+// Pairs classes whose code changed: each class without a partner gets a set of features, and two classes belong together
+// when they share the rare ones and no other class comes close.
+
+/// The most features of a class. Of more, those with the smallest hashes count, which are the same ones in both
+/// versions.
+priv const MAX_FEATURES: u64 = 160
+/// A feature that more classes than this have does not suggest partners, though it counts for those found.
+priv const MAX_SHARERS: u64 = 12
+/// How many partners of a class are looked at closely.
+priv const MAX_CANDIDATES: u64 = 8
+
+@derive(Copy)
+pub struct Candidate { pub to: u32, pub score: f32 }
+
+/// The features of the classes of one side that are looked at.
+priv struct Features {
+    classes: Vec<u32>,
+    /// Where those of each class start in `hashes`, which are in order, and the end.
+    first: Vec<u32>,
+    hashes: Vec<u64>,
+    weights: Vec<f32>,
+}
+
+/// A feature of a class, by position in `Features.hashes`.
+@derive(Copy)
+priv struct FeatureUse { hash: u64, class: u32, slot: u32 }
+
+/// What a class with the features of `class` is like, with the classes it refers to. `users` are the numbers of the pairs
+/// that refer to it, in order.
+pub fn Pairing.features(p: Pairing, a: Apk, class: u32, new: bool, users: [PairUse], mut body: MapBody) -> Vec<u64> needs { std.sys.Clock } {
+    let s: view Side = if new { p.new } else { p.old }
+    let c = s.classes[class.to_u64()]
+    let v = a.dex(c)
+    let pools: view MapPools = s.pools[c.entry.to_u64()]
+    let out: Vec<u64> = [mix(21, s.packages[class.to_u64()])]
+    for t in class_links(v, a.class(c)) { out.push(mix(mix(22, pools.type_hash(t)), if pools.class(t) != NONE { p.label(pools.class(t), new) } else { 0 })) }
+    for f in map_fields(v, a.class(c)) {
+        let ty = pools.class(v.field(f.id).ty)
+        out.push(mix(mix(23, field_shape(v, pools, f, p.blind)), if ty != NONE { p.label(ty, new) } else { 0 }))
+    }
+    for m in s.class_methods(class) {
+        out.push(mix(24, m.key))
+        out.push(mix(25, m.hash))
+        if !p.read(a, class, m, new, mut body) { continue }
+        let r: u64 = 0
+        for i in 0..body.tokens.len() {
+            let h = mix(26, body.tokens[i])
+            while r < body.refs.len() && body.refs[r].token.to_u64() == i {
+                h = mix(h, p.label(body.refs[r].class, new))
+                r = r + 1
+            }
+            out.push(h)
+        }
+    }
+    let lo: u64 = 0
+    let hi = users.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if users[mid].to < class { lo = mid + 1 } else { hi = mid }
+    }
+    while lo < users.len() && users[lo].to == class {
+        out.push(mix(27, users[lo].pair.to_u64()))
+        lo = lo + 1
+    }
+    out.sort()
+    let kept: Vec<u64> = []
+    for h in out { if kept.len() < MAX_FEATURES && (kept.len() == 0 || kept[kept.len() - 1] != h) { kept.push(h) } }
+    kept
+}
+
+/// A class that the pair with the number `pair` refers to.
+@derive(Copy)
+pub struct PairUse { to: u32, pair: u32 }
+
+/// Which pairs refer to the classes without a partner, by class.
+priv fn open_links(p: Pairing, a: Apk, new: bool) -> Vec<PairUse> needs { std.sys.Clock, std.tasks.Tasks } {
+    let s: view Side = if new { p.new } else { p.old }
+    let partners: [u32] = if new { p.back.view_of() } else { p.forth.view_of() }
+    let parts = std.tasks.for_n_bounded((s.len() + SOLVE_CHUNK - 1) / SOLVE_CHUNK, LOAD_WORKERS) { k =>
+        let out: Vec<PairUse> = []
+        let body = MapBody.new()
+        let seen: Vec<u32> = []
+        for i in k * SOLVE_CHUNK..std.num.min((k + 1) * SOLVE_CHUNK, s.len()) {
+            if partners[i] == NONE || p.late() { continue }
+            seen.clear()
+            let c = s.classes[i]
+            let v = a.dex(c)
+            let pools: view MapPools = s.pools[c.entry.to_u64()]
+            for t in class_links(v, a.class(c)) { open_class(partners, pools.class(t), mut seen) }
+            for f in map_fields(v, a.class(c)) { open_class(partners, pools.class(v.field(f.id).ty), mut seen) }
+            for m in s.class_methods(i.to_u32()) {
+                if p.read(a, i.to_u32(), m, new, mut body) { for r in body.refs { open_class(partners, r.class, mut seen) } }
+            }
+            seen.sort()
+            for j in 0..seen.len() {
+                if j == 0 || seen[j - 1] != seen[j] { out.push(PairUse { to: seen[j], pair: if new { partners[i] } else { i.to_u32() } }) }
+            }
+        }
+        out
+    }
+    let out: Vec<PairUse> = []
+    for part in parts { for l in part { out.push(l) } }
+    out.sort_by { (x: PairUse, y: PairUse) -> std.Ordering => if x.to != y.to { x.to.cmp(y.to) } else { x.pair.cmp(y.pair) } }
+    out
+}
+
+priv fn open_class(partners: [u32], class: u32, mut out: Vec<u32>) {
+    if class != NONE && out.len() < MAX_PAIR_VOTES { if partners[class.to_u64()] == NONE { out.push(class) } }
+}
+
+priv fn open_features(p: Pairing, a: Apk, new: bool) -> Features needs { std.sys.Clock, std.tasks.Tasks } {
+    let links = open_links(p, a, new)
+    let partners: [u32] = if new { p.back.view_of() } else { p.forth.view_of() }
+    let classes: Vec<u32> = []
+    for i in 0..partners.len() { if partners[i] == NONE { classes.push(i.to_u32()) } }
+    let parts = std.tasks.for_n_bounded((classes.len() + SOLVE_CHUNK - 1) / SOLVE_CHUNK, LOAD_WORKERS) { k =>
+        let out: Vec<Vec<u64>> = []
+        let body = MapBody.new()
+        for i in k * SOLVE_CHUNK..std.num.min((k + 1) * SOLVE_CHUNK, classes.len()) { out.push(if p.late() { [] } else { p.features(a, classes[i], new, links, mut body) }) }
+        out
+    }
+    let out = Features { classes: move classes, first: [0], hashes: [], weights: [] }
+    for part in parts {
+        for one in part {
+            for h in one { out.hashes.push(h) }
+            out.first.push(out.hashes.len().to_u32())
+        }
+    }
+    out.weights = Vec.filled<f32>(out.hashes.len(), 0.0)
+    out
+}
+
+/// The features whose hash is in one of `LOAD_WORKERS` ranges, with their classes, in order.
+priv fn feature_uses(f: Features, range: u64) -> Vec<FeatureUse> {
+    let out: Vec<FeatureUse> = Vec.with_capacity<FeatureUse>(f.hashes.len() / LOAD_WORKERS + 1024)
+    for c in 0..f.classes.len() {
+        for slot in f.first[c].to_u64()..f.first[c + 1].to_u64() {
+            if f.hashes[slot] % LOAD_WORKERS == range { out.push(FeatureUse { hash: f.hashes[slot], class: c.to_u32(), slot: slot.to_u32() }) }
+        }
+    }
+    out.sort_by { (x: FeatureUse, y: FeatureUse) -> std.Ordering => if x.hash != y.hash { x.hash.cmp(y.hash) } else { x.slot.cmp(y.slot) } }
+    out
+}
+
+/// What one range of features says: what each is worth, by slot, and which classes share a rare one, by parts of the old
+/// classes.
+priv struct Shared { old: Vec<(u32, f32)>, new: Vec<(u32, f32)>, hints: Vec<Vec<(u32, u32)>> }
+
+priv fn shared_features(old: Features, new: Features, range: u64) -> Shared {
+    let (xs, ys) = (feature_uses(old, range), feature_uses(new, range))
+    let out = Shared { old: Vec.with_capacity<(u32, f32)>(xs.len()), new: Vec.with_capacity<(u32, f32)>(ys.len()), hints: [] }
+    for _ in 0..LOAD_WORKERS { out.hints.push([]) }
+    let all = (old.classes.len() + new.classes.len() + 2).to_f64()
+    let part = old.classes.len() / LOAD_WORKERS + 1
+    let i: u64 = 0
+    let k: u64 = 0
+    while i < xs.len() || k < ys.len() {
+        let hash = if k >= ys.len() || (i < xs.len() && xs[i].hash <= ys[k].hash) { xs[i].hash } else { ys[k].hash }
+        let n: u64 = 0
+        while i + n < xs.len() && xs[i + n].hash == hash { n = n + 1 }
+        let m: u64 = 0
+        while k + m < ys.len() && ys[k + m].hash == hash { m = m + 1 }
+        // What a feature is worth falls with the number of classes that have it.
+        let worth = std.f64.log2(all / (n + m).to_f64()).to_f32()
+        for j in 0..n { out.old.push((xs[i + j].slot, worth)) }
+        for j in 0..m { out.new.push((ys[k + j].slot, worth)) }
+        if n <= MAX_SHARERS && m <= MAX_SHARERS {
+            for j in 0..n { for l in 0..m { out.hints[xs[i + j].class.to_u64() / part].push((xs[i + j].class, ys[k + l].class)) } }
+        }
+        i = i + n
+        k = k + m
+    }
+    out
+}
+
+/// For each open class of the old version, the open classes of the new one that are most like it, best first. Classes are
+/// positions in `Features.classes`.
+priv struct Alike { old: Features, new: Features, forth: Vec<Vec<Candidate>>, back: Vec<Vec<Candidate>> }
+
+priv fn find_alike(p: Pairing, a: Apk, b: Apk) -> Alike needs { std.sys.Clock, std.tasks.Tasks } {
+    let old = open_features(p, a, false)
+    let new = open_features(p, b, true)
+    let shared = std.tasks.for_n_bounded(LOAD_WORKERS, LOAD_WORKERS) { range => shared_features(old, new, range) }
+    for s in shared {
+        for (slot, worth) in s.old { old.weights[slot.to_u64()] = worth }
+        for (slot, worth) in s.new { new.weights[slot.to_u64()] = worth }
+    }
+    let scored = std.tasks.for_n_bounded(LOAD_WORKERS, LOAD_WORKERS) { part =>
+        let hints: Vec<(u32, u32)> = []
+        for s in shared { for h in s.hints[part] { hints.push(h) } }
+        hints.sort_by { (x: (u32, u32), y: (u32, u32)) -> std.Ordering => if x.0 != y.0 { x.0.cmp(y.0) } else { x.1.cmp(y.1) } }
+        let out: Vec<(u32, Vec<Candidate>)> = []
+        let from: u64 = 0
+        while from < hints.len() {
+            let to = from + 1
+            while to < hints.len() && hints[to].0 == hints[from].0 { to = to + 1 }
+            out.push((hints[from].0, closest(old, new, hints.view_of()[from..to])))
+            from = to
+        }
+        out
+    }
+    let forth: Vec<Vec<Candidate>> = []
+    for _ in old.classes { forth.push([]) }
+    let back: Vec<Vec<Candidate>> = []
+    for _ in new.classes { back.push([]) }
+    for part in scored {
+        for (x, list) in part {
+            for c in list {
+                forth[x.to_u64()].push(c)
+                back[c.to.to_u64()].push(Candidate { to: x, score: c.score })
+            }
+        }
+    }
+    for list in 0..back.len() { best_first(mut back[list]) }
+    Alike { old: move old, new: move new, forth: move forth, back: move back }
+}
+
+priv fn best_first(mut list: Vec<Candidate>) {
+    list.sort_by { (x: Candidate, y: Candidate) -> std.Ordering => if x.score == y.score { x.to.cmp(y.to) } else if x.score > y.score { .Less } else { .Greater } }
+    list.truncate(MAX_CANDIDATES)
+}
+
+/// Scores the new classes that `hints`, all for one old class, name most often.
+priv fn closest(old: Features, new: Features, hints: [(u32, u32)]) -> Vec<Candidate> {
+    let counts: Vec<Candidate> = []
+    for (_, y) in hints {
+        let last = counts.len()
+        if last > 0 && counts[last - 1].to == y { counts[last - 1].score = counts[last - 1].score + 1.0 } else { counts.push(Candidate { to: y, score: 1.0 }) }
+    }
+    best_first(mut counts)
+    let out: Vec<Candidate> = []
+    for c in counts { out.push(Candidate { to: c.to, score: shared_weight(old, hints[0].0, new, c.to) }) }
+    best_first(mut out)
+    out
+}
+
+/// The weight of what two classes have in common, as a part of what they have together.
+priv fn shared_weight(old: Features, x: u32, new: Features, y: u32) -> f32 {
+    let (i, n) = (old.first[x.to_u64()].to_u64(), old.first[x.to_u64() + 1].to_u64())
+    let (k, m) = (new.first[y.to_u64()].to_u64(), new.first[y.to_u64() + 1].to_u64())
+    let common: f32 = 0.0
+    let all: f32 = 0.0
+    while i < n || k < m {
+        if k >= m || (i < n && old.hashes[i] < new.hashes[k]) {
+            all = all + old.weights[i]
+            i = i + 1
+        } else if i >= n || new.hashes[k] < old.hashes[i] {
+            all = all + new.weights[k]
+            k = k + 1
+        } else {
+            all = all + old.weights[i]
+            common = common + old.weights[i]
+            i = i + 1
+            k = k + 1
+        }
+    }
+    if all > 0.0 { common / all } else { 0.0 }
+}
+
+/// Pairs the classes that are each other's best candidate, well before the next one. `least` is the lowest score.
+pub fn Solver.by_likeness(mut s: Solver, a: Apk, b: Apk, least: f32) -> u64 needs { std.sys.Clock, std.tasks.Tasks } {
+    let alike = find_alike(s.p, a, b)
+    let n: u64 = 0
+    for x in 0..alike.forth.len() {
+        if alike.forth[x].len() == 0 { continue }
+        s.alike.insert(alike.old.classes[x], [Candidate { to: alike.new.classes[c.to.to_u64()], score: c.score } for c in alike.forth[x]])
+        let best = alike.forth[x][0]
+        let back: view Vec<Candidate> = alike.back[best.to.to_u64()]
+        if best.score < least || back[0].to.to_u64() != x { continue }
+        let next = std.num.max(if alike.forth[x].len() > 1 { alike.forth[x][1].score } else { 0.0 }, if back.len() > 1 { back[1].score } else { 0.0 })
+        if next > best.score * 0.7 { continue }
+        let (from, to) = (alike.old.classes[x], alike.new.classes[best.to.to_u64()])
+        if !s.p.same_kind(a, b, from, to) { continue }
+        if s.add(from, to, .Likeness) {
+            s.scores[from.to_u64()] = (best.score, next)
+            n = n + 1
+        }
+    }
+    n
+}

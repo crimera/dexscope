@@ -1,0 +1,271 @@
+namespace server
+
+const DEFAULT_MAP_MILLIS: i32 = 60000
+const MAX_MAP_TARGETS: u64 = 500
+const DEFAULT_MAP_ROWS: i32 = 40000
+
+/// Classes that have less in common are not worth a look.
+priv const LEAST_ALIKE: f32 = 0.15
+
+/// What a request asks about: a class, and a member of it if `member` is not empty.
+priv struct MapTarget { class: str, member: str }
+
+/// `map_classes`: what classes and members of one version of an app are called in another.
+pub fn map_classes(ctx: Ctx, args: Args) -> Answer needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+    let old = normalize(args.required_string(["old_apk", "source_apk"])?)?
+    let new = normalize(args.required_string(["new_apk", "target_apk"])?)?
+    let millis = args.strict_int("timeout_millis", DEFAULT_MAP_MILLIS)?
+    check_timeout(millis)?
+    let stop = Deadline.after(millis.to_i64())
+    if args.bool("all", false)? {
+        let limit = args.int("limit", DEFAULT_MAP_ROWS)?
+        let cursor = args.int("cursor", 0)?
+        if limit < 1 || limit > DEFAULT_MAP_ROWS || cursor < 0 { fail invalid_argument("limit must be between 1 and $DEFAULT_MAP_ROWS, and cursor must not be negative.") }
+        let package = args.optional_string(["package_filter", "package_prefix"])?
+        return ctx.repo.with_map(old, new, stop) { a, b, m => .Ok(map_table(a, b, m, package, cursor.to_u64(), limit.to_u64())) }?
+    }
+    let members = args.bool("members", false)?
+    let targets: Vec<MapTarget> = []
+    for raw in args.string_list("classes")? { targets.push(map_target(raw)?) }
+    if targets.len() == 0 || targets.len() > MAX_MAP_TARGETS { fail invalid_argument("classes must name 1 to $MAX_MAP_TARGETS classes or members.") }
+    ctx.repo.with_map(old, new, stop) { a, b, m => try answer_map(a, b, m, targets, members, stop) }?
+}
+
+priv fn map_target(raw: str) -> MapTarget fails { Failure } {
+    let arrow = raw.find("->") catch { NotFound {} => raw.len() }
+    let class = as_class_descriptor(raw[0..arrow])
+    let member = if arrow < raw.len() { trim_space(raw[arrow + 2..raw.len()]) } else { "" }
+    if arrow < raw.len() && member == "" { fail invalid_argument("'$raw' names no member after the arrow.") }
+    MapTarget { class, member }
+}
+
+/// What is known about the partner of an old class.
+priv struct Partner { new: Option<u32>, level: MapLevel, reason: str, others: Vec<(u32, str)> }
+
+pub fn Matched.level_of(m: Matched, x: u32) -> MapLevel { if m.facts[x.to_u64()] is .Some(f) { f.level() } else { .Unsure } }
+
+/// Whether a new class is the partner of an old one for sure or nearly so.
+pub fn Matched.taken(m: Matched, y: u32) -> bool {
+    let x = m.p.back[y.to_u64()]
+    x != NONE && m.level_of(x) != .Unsure
+}
+
+pub fn Matched.class_match(m: Matched, x: u32) -> Partner {
+    let found = m.facts[x.to_u64()]
+    if found is .Some(f) { if f.level() != .Unsure { return Partner { new: .Some(f.new), level: f.level(), reason: f.reason(), others: [] } } }
+    let out: Vec<(u32, str)> = []
+    if found is .Some(f) { out.push((f.new, f.reason())) }
+    let more: Vec<Count> = []
+    let at: u64 = 0
+    let end = m.stray.len()
+    while at < end {
+        let mid = (at + end) / 2
+        if m.stray[mid].from < x { at = mid + 1 } else { end = mid }
+    }
+    while at < m.stray.len() && m.stray[at].from == x {
+        if !m.taken(m.stray[at].to) { more.push(m.stray[at]) }
+        at = at + 1
+    }
+    more.sort_by { (p: Count, q: Count) -> std.Ordering => q.sum().cmp(p.sum()) }
+    for c in more { add_option(mut out, c.to, "same place in ${plural((c.strong + c.weak).to_u64(), "class")}") }
+    if m.alike.get_view(x) is .Some(list) {
+        for c in list { if c.score >= LEAST_ALIKE && !m.taken(c.to) { add_option(mut out, c.to, "${(c.score * 100.0).to_u32()}% alike") } }
+    }
+    out.truncate(MAX_LISTED_CANDIDATES)
+    let reason = if out.len() == 0 { "nothing like it found, so it may be gone" } else { "${plural(out.len(), "candidate")}" }
+    Partner { new: .None, level: .Unsure, reason, others: out }
+}
+
+/// Adds a candidate, or a reason for one that is there.
+priv fn add_option(mut list: Vec<(u32, str)>, class: u32, reason: str) {
+    for i in 0..list.len() {
+        if list[i].0 == class {
+            let (_, known) = list[i].clone()
+            if !known.contains(reason) && !known.contains("alike") { list[i] = (class, "$known, $reason") }
+            return
+        }
+    }
+    list.push((class, reason.clone()))
+}
+
+/// `j3` of `Lcom/x/j3;`.
+priv fn short_class(descriptor: str) -> str {
+    let end = if descriptor.ends_with(";") { descriptor.len() - 1 } else { descriptor.len() }
+    descriptor[std.num.min(package_end(descriptor) + 1, end)..end].clone()
+}
+
+/// Whether the new version uses the old name for another class. None when that is not known.
+pub fn Matched.reused(m: Matched, b: Apk, class: str, new: Option<u32>) -> Option<bool> {
+    let .Some(same) = m.p.new.number(b, dex.mutf8(class)) else { return .Some(false) }
+    if new is .Some(y) { return .Some(y != same) }
+    if m.taken(same) { .Some(true) } else { .None }
+}
+
+priv fn shown_name(n: Option<RealName>) -> str { if n is .Some(real) { "  ~${real.name}" } else { "" } }
+
+priv fn answer_map(a: Apk, b: Apk, m: Matched, targets: [MapTarget], members: bool, stop: Deadline) -> Answer needs { std.sys.Clock } fails { Failure } {
+    let items: Vec<str> = []
+    let lines: Vec<str> = []
+    let mapped: u64 = 0
+    for t in targets {
+        let o = Obj.new()
+        o.text("old", if t.member == "" { t.class } else { "${t.class}->${t.member}" })
+        let .Some(x) = m.p.old.number(a, dex.mutf8(t.class)) else {
+            o.null("new")
+            o.null("name")
+            o.text("confidence", "not_found")
+            o.text("reason", "the old version has no such class")
+            lines.push("${t.class} -> ?  not found: the old version has no such class")
+            items.push(o.done())
+            continue
+        }
+        let c = m.class_match(x)
+        let name = a.class_names(m.p.old.classes[x.to_u64()]).name
+        let complete = c.new.is_some()
+        o.opt_text("new", if c.new is .Some(y) { .Some(b.descriptor(m.p.new.classes[y.to_u64()])) } else { .None })
+        o.opt_text("name", if name is .Some(n) { .Some(n.full.clone() ?? n.name.clone()) } else { .None })
+        o.text("confidence", c.level.wire())
+        o.text("reason", c.reason)
+        if c.new is .Some(y) {
+            lines.push("${t.class} -> ${b.descriptor(m.p.new.classes[y.to_u64()])}${shown_name(name)}  ${c.level.shown()}: ${c.reason}")
+        } else {
+            lines.push("${t.class} -> ?${shown_name(name)}  not sure: ${c.reason}")
+        }
+        let reused = m.reused(b, t.class, c.new)
+        if reused is .Some(known) { o.bool("old_name_reused", known) } else { o.null("old_name_reused") }
+        if reused != .Some(false) { lines.push("  (${short_class(t.class)} in the new version ${if reused.is_some() { "is" } else { "may be" }} another class)") }
+        let options: Vec<str> = []
+        for (y, why) in c.others {
+            let class = m.p.new.classes[y.to_u64()]
+            let real = b.class_names(class).name
+            let item = Obj.new()
+            item.text("class", b.descriptor(class))
+            item.opt_text("name", if real is .Some(n) { .Some(n.full.clone() ?? n.name.clone()) } else { .None })
+            item.text("reason", why)
+            options.push(item.done())
+            lines.push("  ${b.descriptor(class)}${shown_name(real)}  $why")
+        }
+        o.json("candidates", array(options))
+        if members || t.member != "" {
+            if c.new is .Some(y) {
+                let found = m.p.members(a, b, x, y, m.users.of(x), c.level == .Certain, stop) catch { TimedOut { stage } => fail map_timeout(stage) }
+                let (listed, all) = list_members(a, b, m, x, y, t, found, mut lines)
+                if !all { complete = false }
+                o.json("members", array(listed))
+            } else {
+                if t.member != "" { lines.push("${t.class}->${t.member} -> ?  not sure: its class is not mapped") }
+                o.json("members", "[]")
+            }
+        }
+        if complete { mapped = mapped + 1 }
+        items.push(o.done())
+    }
+    let o = Obj.new()
+    o.text("old_apk", a.path)
+    o.text("new_apk", b.path)
+    o.int("requested", targets.len().to_i64())
+    o.int("mapped", mapped.to_i64())
+    o.json("classes", array(items))
+    answer(o.done(), std.text.join(lines, "\n"))
+}
+
+/// Lists the members of a class that a request asks for, and says whether a member it names is mapped.
+priv fn list_members(
+    a: Apk, b: Apk, m: Matched, x: u32, y: u32, t: MapTarget, found: MemberMatches, mut lines: Vec<str>,
+) -> (Vec<str>, bool) {
+    let (cx, cy) = (m.p.old.classes[x.to_u64()], m.p.new.classes[y.to_u64()])
+    let (vx, vy): (view view.Dex, view view.Dex) = (a.dex(cx), b.dex(cy))
+    let (fx, fy) = (map_fields(vx, a.class(cx)), map_fields(vy, b.class(cy)))
+    let (mx, my) = (m.p.old.class_methods(x), m.p.new.class_methods(y))
+    let names = a.class_names(cx)
+    let target = b.descriptor(cy)
+    let out: Vec<str> = []
+    let hits: u64 = 0
+    let all = true
+    for kind in ["field", "method"] {
+        let method = kind == "method"
+        for f in if method { found.methods.view_of() } else { found.fields.view_of() } {
+            let id = if method { mx[f.old.to_u64()].id } else { fx[f.old.to_u64()].id }
+            let old = if method { vx.signature(id) } else { field_signature(vx, id) }
+            if t.member != "" {
+                let simple = vx.string(if method { vx.method(id).name } else { vx.field(id).name })
+                if t.member != old && t.member != simple { continue }
+            }
+            hits = hits + 1
+            let others: Vec<str> = []
+            for o in f.others { others.push(if method { vy.signature(my[o.to_u64()].id) } else { field_signature(vy, fy[o.to_u64()].id) }) }
+            let new: Option<str> = .None
+            if f.new is .Some(k) { new = .Some(if method { vy.signature(my[k.to_u64()].id) } else { field_signature(vy, fy[k.to_u64()].id) }) }
+            let label: Option<str> = .None
+            if !method { if names.field(id) is .Some(l) { label = .Some(l.label.clone()) } }
+            let o = Obj.new()
+            o.text("kind", kind)
+            o.text("old", old)
+            o.opt_text("new", new)
+            o.opt_text("name", label)
+            o.text("confidence", f.level.wire())
+            o.text("reason", f.reason)
+            o.texts("candidates", others)
+            out.push(o.done())
+            // A line that does not start with a space says whether what was asked for is mapped.
+            let line = if t.member != "" { "${t.class}->$old" } else { "  $old" }
+            line.push(if new is .Some(n) { " -> $target->$n" } else { " -> ?" })
+            if label is .Some(l) { line.push("  ~$l") }
+            line.push("  ${f.level.shown()}: ${f.reason}")
+            if others.len() > 0 { line.push(": ${std.text.join(others, ", ")}") }
+            lines.push(line)
+            if f.new.is_none() { all = false }
+        }
+    }
+    if t.member != "" && hits == 0 {
+        lines.push("${t.class}->${t.member} -> ?  not found: the old class has no such member")
+        all = false
+    }
+    (out, all || t.member == "")
+}
+
+priv fn field_signature(v: view.Dex, id: u32) -> str {
+    let f = v.field(id)
+    "${v.string(f.name)}:${v.type_text(f.ty)}"
+}
+
+/// Lines of old class, new class, original name, confidence and reason, by old class. A dash stands for nothing.
+priv fn map_table(a: Apk, b: Apk, m: Matched, package: Option<str>, cursor: u64, limit: u64) -> Answer needs { std.tasks.Tasks } {
+    let from: u32 = 0
+    let to = m.p.old.len().to_u32()
+    if package is .Some(given) {
+        let prefix = dex.mutf8("L${strip_package_l(given).replace(".", "/")}")
+        while from < to && std.bytes.cmp(a.descriptor_bytes(m.p.old.classes[from.to_u64()]), prefix) == .Less { from = from + 1 }
+        let end = from
+        while end < to && std.bytes.starts_with(a.descriptor_bytes(m.p.old.classes[end.to_u64()]), prefix) { end = end + 1 }
+        to = end
+    }
+    let first = std.num.min(from.to_u64() + cursor, to.to_u64())
+    let last = std.num.min(first + limit, to.to_u64())
+    a.with_names { t =>
+        let lines: Vec<str> = []
+        let items: Vec<str> = []
+        for i in first..last {
+            let c = m.class_match(i.to_u32())
+            let old = a.descriptor(m.p.old.classes[i])
+            let new: Option<str> = .None
+            if c.new is .Some(y) { new = .Some(b.descriptor(m.p.new.classes[y.to_u64()])) }
+            let name: Option<str> = .None
+            if t.of(a, m.p.old.classes[i]) is .Some(r) { if r.name is .Some(n) { name = .Some(n.full.clone() ?? n.name.clone()) } }
+            let reason = c.reason.clone()
+            if c.others.len() > 0 { reason = "maybe ${b.descriptor(m.p.new.classes[c.others[0].0.to_u64()])}: ${c.others[0].1}" }
+            lines.push("$old\t${new ?? "-"}\t${name ?? "-"}\t${c.level.wire()}\t$reason")
+            let o = Obj.new()
+            o.text("old", old)
+            o.opt_text("new", new)
+            o.opt_text("name", name)
+            o.text("confidence", c.level.wire())
+            o.text("reason", reason)
+            items.push(o.done())
+        }
+        let o = Obj.new()
+        o.json("classes", array(items))
+        if last < to.to_u64() { o.int("next_cursor", (last - from.to_u64()).to_i64()) } else { o.null("next_cursor") }
+        answer(o.done(), std.text.join(lines, "\n"))
+    }
+}

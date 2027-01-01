@@ -21,6 +21,8 @@ pub struct Apk {
     pub named: std.sync.Mutex<bool>,
     /// What `class_names` has found out about the siblings of classes, by their parent, see `family_names`.
     pub families: std.sync.Mutex<Map<u64, Map<str, u32>>>,
+    /// Counts the loads, so no two open APKs have the same.
+    pub serial: u64 = 0,
 }
 
 /// Drops what was derived from an APK. Pass it to `Shared.release_with`.
@@ -266,15 +268,20 @@ priv linear struct Cached { path: str, stamp: Stamp, apk: std.sync.Shared<Apk> }
 /// `loading` is held while an APK is read, so loads run one at a time and two requests for the same APK
 /// read it once. `cached` is held only to look at the list or change it, so a request for an APK that is
 /// open never waits for a load. `loading` is always taken first. It counts the loads.
+///
+/// `maps` has what `with_map` found, only for APKs that are in `cached`, which is taken first.
 pub struct Repository {
     priv cached: std.sync.Mutex<Vec<Cached>>,
     priv loading: std.sync.Mutex<u64>,
+    priv maps: std.sync.Mutex<Vec<CachedMap>>,
+    /// Held while two APKs are matched, which takes much memory.
+    priv matching: std.sync.Semaphore,
     priv max: u64,
     priv limits: Limits,
 }
 
 pub fn Repository.new(max: u64, move limits: Limits) -> Repository {
-    Repository { cached: std.sync.Mutex.new(Vec.new_linear<Cached>()), loading: std.sync.Mutex.new(0u64), max, limits }
+    Repository { cached: std.sync.Mutex.new(Vec.new_linear<Cached>()), loading: std.sync.Mutex.new(0u64), maps: std.sync.Mutex.new(Vec.new_linear<CachedMap>()), matching: std.sync.Semaphore.new(1), max, limits }
 }
 
 priv fn drop_cached(move c: Cached) {
@@ -283,7 +290,8 @@ priv fn drop_cached(move c: Cached) {
 }
 
 pub fn Repository.close(move r: Repository) {
-    let Repository { cached, loading, .. } = move r
+    let Repository { cached, loading, maps, .. } = move r
+    Vec.drain_with(std.sync.Mutex.into_inner(move maps)) { move m => drop_map(move m) }
     let _ = std.sync.Mutex.into_inner(move loading)
     Vec.drain_with(std.sync.Mutex.into_inner(move cached)) { move c => drop_cached(move c) }
 }
@@ -293,6 +301,7 @@ pub fn Repository.capacity(r: Repository) -> u64 { r.max }
 
 pub fn Repository.clear(r: Repository) {
     let old = r.cached.with { mut list => std.mem.replace(mut list, Vec.new_linear<Cached>()) }
+    r.drop_stale_maps()
     Vec.drain_with(move old) { move c => drop_cached(move c) }
 }
 
@@ -346,6 +355,7 @@ priv fn Repository.share(r: Repository, name: str) -> std.sync.Shared<Apk> needs
                 )
             }
         }
+        apk.serial = loads
         let fresh = std.sync.Shared.new(move apk)
         let handle = fresh.share()
         r.keep(Cached { path, stamp: now, apk: move fresh })
@@ -379,6 +389,7 @@ priv fn Repository.keep(r: Repository, move c: Cached) {
         while list.len_linear() > r.max { out.push_linear(list.pop_linear() catch { NotFound {} => break }) }
         out
     }
+    r.drop_stale_maps()
     // Freeing an APK takes a while, so it is not done under the lock.
     Vec.drain_with(move dropped) { move old => drop_cached(move old) }
 }

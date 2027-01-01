@@ -78,6 +78,7 @@ needs {
     }
     let long = command == "index" && tokens[0] == "prewarm"
     let seconds: i64 = if long { 600 } else { parse_int(std.sys.Env.var("DEXSCOPE_REQUEST_TIMEOUT") ?? "", 10) ?? 120 }
+    if command == "map" && !json && listed(tokens, "--all") { return print_map_table(mut request, std.num.max(seconds, 0).to_u64() * 1000)? }
     let reply = if command == "churn" || command == "hook-diff" {
         run_local(request)
     } else {
@@ -194,6 +195,7 @@ priv fn failed(command: str, body: str, json: bool) -> bool {
         "verify-method" | "verify-class" | "verify-diff" => verification_failed(body, json),
         "verify-hook" => hook_failed(body, json),
         "churn" | "hook-diff" => churn_failed(body, json),
+        "map" => map_incomplete(body, json),
         _ => false,
     }
 }

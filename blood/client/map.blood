@@ -1,0 +1,66 @@
+namespace dexscope
+
+/// How many classes one request for the whole table asks for. All of a large app do not fit in one answer.
+priv const MAP_PAGE: u64 = 40000
+
+priv fn build_map(tokens: [str], json: bool) -> Request needs { std.sys.Fs } fails { Fail } {
+    let o = parse_options(tokens, ["--package", "--cursor"], ["--all", "--members"])?
+    if o.positionals.len() < 2 { fail bad("map requires the old APK and the new APK") }
+    let args = Args.new()
+    args.text("old_apk", apk_path(o.positionals[0])?)
+    args.text("new_apk", apk_path(o.positionals[1])?)
+    let wanted = o.positionals.slice(2, o.positionals.len())
+    if o.flag("--all") {
+        if wanted.len() > 0 { fail bad("map --all takes no classes") }
+        if o.flag("--members") { fail bad("map --all and --members are mutually exclusive") }
+        args.bool("all", true)
+        if o.value("--package") is .Some(p) { args.text("package_filter", package_prefix(p)) }
+        if o.value("--cursor") is .Some(v) {
+            if !json { fail bad("map --cursor requires --json") }
+            args.int("cursor", non_negative(v, "--cursor")?)
+        }
+        return request("map_classes", [], move args, json)
+    }
+    if o.value("--package").is_some() || o.value("--cursor").is_some() { fail bad("map --package and --cursor require --all") }
+    if wanted.len() == 0 { fail bad("map requires at least one class, or --all") }
+    args.list("classes", [if name.contains("->") || name.contains("(") { method_signature(name) } else { class_descriptor(name) } for name in wanted])
+    args.set_flag(o, "--members", "members")
+    request("map_classes", [], move args, json)
+}
+
+/// Prints the table of all classes, page by page.
+priv fn print_map_table(mut r: Request, millis: u64) -> u8
+needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio, std.sys.Unix,
+} fails { Exit, std.sys.IoError } {
+    r.args.bool("hints", false)
+    let cursor: u64 = 0
+    while true {
+        r.args.int("cursor", cursor.to_i64())
+        r.args.int("limit", MAP_PAGE.to_i64())
+        let reply = execute(r, millis) catch { Fail { message } => fail Exit { code: 1, message } }
+        if !reply.ok { fail Exit { code: 1, message: reply.detail.clone() } }
+        if cursor == 0 { print("old\tnew\tname\tconfidence\treason\n")? }
+        if reply.body == "" { return 0 }
+        print(reply.body)?
+        if !reply.body.ends_with("\n") { print("\n")? }
+        let rows: u64 = 0
+        for _ in reply.body.lines() { rows = rows + 1 }
+        if rows < MAP_PAGE { return 0 }
+        cursor = cursor + rows
+    }
+    0
+}
+
+/// Whether a class or member that was asked for has no partner.
+priv fn map_incomplete(body: str, json: bool) -> bool {
+    if !json {
+        // Lines that start with a space are about a candidate, or a member that was not asked for.
+        for line in body.lines() { if !line.starts_with(" ") && line.contains(" -> ?") { return true } }
+        return false
+    }
+    let .Some(root) = json_of(body.trim()) else { return true }
+    let .Some(mapped) = json_at(root, ["result", "mapped"]) else { return false }
+    let .Some(requested) = json_at(root, ["result", "requested"]) else { return true }
+    mapped.as_i64() != requested.as_i64()
+}

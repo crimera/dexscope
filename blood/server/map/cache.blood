@@ -1,0 +1,88 @@
+namespace server
+
+/// How many pairs of APKs keep what was found about them.
+priv const MAX_CACHED_MAPS: u64 = 2
+
+/// What two open APKs have in common, by their `Apk.serial`.
+priv linear struct CachedMap { old: u64, new: u64, map: std.sync.Shared<Matched> }
+
+priv fn drop_map(move m: CachedMap) {
+    let CachedMap { map, .. } = move m
+    std.sync.Shared.release(move map)
+}
+
+/// Runs `f` on two APKs and what belongs together in them. That is found on first use, and kept while both are open.
+pub fn Repository.with_map(
+    r: Repository, old: str, new: str, stop: Deadline, f: (Apk, Apk, Matched) -> Result<Answer, Failure> from { f },
+) -> Answer needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+    r.with_apk(old) { a => try r.with_apk(new) { b => try {
+        let shared = r.share_map(a, b, stop)?
+        let result = shared.with { m => f(a, b, m) }
+        std.sync.Shared.release(move shared)
+        result?
+    } } }?
+}
+
+pub fn Repository.share_map(r: Repository, a: Apk, b: Apk, stop: Deadline) -> std.sync.Shared<Matched>
+needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+    if r.cached_map(a.serial, b.serial) is .Some(found) { return found }
+    let left = stop.at - std.num.min(std.sys.Clock.now(), stop.at)
+    if !r.matching.acquire_timeout(1, std.time.nanos(left)) { fail map_timeout("waiting for another request") }
+    defer r.matching.release(1)
+    // Another request may have found it while this one waited.
+    if r.cached_map(a.serial, b.serial) is .Some(found) { return found }
+    let found = match_versions(a, b, resource_names(a, b), Blind { percent: 0 }, stop) catch { TimedOut { stage } => fail map_timeout(stage) }
+    let fresh = std.sync.Shared.new(move found)
+    let handle = fresh.share()
+    r.keep_map(CachedMap { old: a.serial, new: b.serial, map: move fresh })
+    // The search takes a few times as much memory as what it found.
+    let _ = std.mem.trim_heap()
+    handle
+}
+
+priv fn map_timeout(stage: str) -> Failure {
+    Failure {
+        retryable: true,
+        ..failure("MAP_TIMEOUT", "Matching the two versions exceeded its bounded timeout while $stage.", "Use a larger bounded timeout.")
+    }
+}
+
+pub fn Repository.cached_map(r: Repository, old: u64, new: u64) -> Option<std.sync.Shared<Matched>> {
+    r.maps.with { mut list =>
+        for m in list.view_linear() { if m.old == old && m.new == new { return .Some(m.map.share()) } }
+        .None
+    }
+}
+
+/// Keeps what was found if both APKs are still open.
+pub fn Repository.keep_map(r: Repository, move m: CachedMap) {
+    let (old, new) = (m.old, m.new)
+    let dropped = Vec.new_linear<CachedMap>()
+    r.cached.with { mut list =>
+        r.maps.with { mut maps =>
+            if is_open(list.view_linear(), old) && is_open(list.view_linear(), new) { maps.push_linear(move m) } else { dropped.push_linear(move m) }
+            while maps.len_linear() > MAX_CACHED_MAPS { dropped.push_linear(maps.remove(0) catch { NotFound {} => break }) }
+        }
+    }
+    Vec.drain_with(move dropped) { move m => drop_map(move m) }
+}
+
+priv fn is_open(list: [Cached], serial: u64) -> bool {
+    for c in list { if (c.apk.with { a => a.serial == serial }) { return true } }
+    false
+}
+
+/// Frees what was found about APKs that are no longer open.
+pub fn Repository.drop_stale_maps(r: Repository) {
+    let dropped = Vec.new_linear<CachedMap>()
+    r.cached.with { mut list =>
+        r.maps.with { mut maps =>
+            let i: u64 = 0
+            while i < maps.len_linear() {
+                let (old, new) = (maps.view_linear()[i].old, maps.view_linear()[i].new)
+                if is_open(list.view_linear(), old) && is_open(list.view_linear(), new) { i = i + 1 } else { dropped.push_linear(maps.remove(i) catch { NotFound {} => break }) }
+            }
+        }
+    }
+    Vec.drain_with(move dropped) { move m => drop_map(move m) }
+}

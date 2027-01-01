@@ -333,6 +333,7 @@ pub fn build(command: str, tokens: [str], json: bool) -> Request needs { std.sys
             args.set_flag(o, "--table", "table")
             request("verify_diff", [], move args, json)
         }
+        "map" => build_map(tokens, json)?
         "churn" => build_churn(tokens, json)?
         "hook-diff" => {
             let o = parse_options(tokens, ["--map", "--hook-prefix", "--exclude-hook", "--limit"], [])?
