@@ -145,17 +145,22 @@ pub fn Dex.proto(v: Dex, i: u32) -> Proto {
     Proto { shorty: u32_at(v.data, at), ret: u32_at(v.data, at + 4), params: u32_at(v.data, at + 8) }
 }
 
+/// A method has at most 255 parameters. A damaged list can claim millions, for each call of the method.
+priv const MAX_PARAMS: u64 = 255
+
 /// The parameter types of a proto.
-pub fn Dex.params(v: Dex, i: u32) -> Vec<u32> { v.type_list(v.proto(i).params) }
+pub fn Dex.params(v: Dex, i: u32) -> Vec<u32> { v.first_types(v.proto(i).params, MAX_PARAMS) }
 
 /// The types of a list at `off`, or none for zero. A list that runs past the end is cut short.
-pub fn Dex.type_list(v: Dex, off: u32) -> Vec<u32> {
+pub fn Dex.type_list(v: Dex, off: u32) -> Vec<u32> { v.first_types(off, std.u64.MAX) }
+
+priv fn Dex.first_types(v: Dex, off: u32, limit: u64) -> Vec<u32> {
     let out: Vec<u32> = []
     let d = v.data.view_of()
     let at = off.to_u64()
     if at == 0 || at + 4 > d.len() { return out }
     let count = u32_at(d, at).to_u64()
-    for i in 0..std.num.min(count, (d.len() - at - 4) / 2) { out.push(u16_at(d, at + 4 + i * 2)) }
+    for i in 0..std.num.min(std.num.min(count, limit), (d.len() - at - 4) / 2) { out.push(u16_at(d, at + 4 + i * 2)) }
     out
 }
 
@@ -258,11 +263,12 @@ pub fn Dex.member_counts(v: Dex, c: Class) -> (u32, u32) fails { dex.Bad } {
 
 priv fn member_list(d: [u8], mut at: u64, count: u32, methods: bool) -> Vec<Member> fails { dex.Bad } {
     let out: Vec<Member> = []
-    let id: u32 = 0
+    let id: u64 = 0
     for _ in 0..count {
-        id = id + dex.get_uleb(d, mut at)?
+        id = id + dex.get_uleb(d, mut at)?.to_u64()
+        if id >= dex.NO_INDEX.to_u64() { fail dex.Bad { at, what: "member index out of range" } }
         let flags = dex.get_uleb(d, mut at)?
-        out.push(Member { id, flags, code: if methods { dex.get_uleb(d, mut at)? } else { 0 } })
+        out.push(Member { id: id.to_u32(), flags, code: if methods { dex.get_uleb(d, mut at)? } else { 0 } })
     }
     out
 }
