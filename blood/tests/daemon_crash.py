@@ -284,6 +284,25 @@ def slow_others():
         check(max(times) < 7 * slow + 1, "took too long:", times)
 
 
+def full_house():
+    """As many requests at once as the daemon takes do not cost it a worker that is well."""
+    with Daemon() as d:
+        for _ in range(3):
+            got, _ = d.together([("spin_300",)] * 12)
+            check(all(g.startswith(STALLED) for g in got), got)
+        check(d.deaths() == 0, "a worker was lost:", d.text())
+
+
+def control():
+    """Control requests are not blamed for the crashes of others that they run into."""
+    with Daemon() as d:
+        for crashes in ([("crash_index",)], [("crash_index",), ("crash_overflow",), ("crash_assert",)]):
+            for _ in range(30):
+                got, _ = d.together([*crashes, *[("trim_cache",), ("ping",)] * 3])
+                check(all(g.startswith(BLAMED) for g in got[:len(crashes)]), got)
+                check(all(g.startswith(b"OK 200") for g in got[len(crashes):]), got)
+
+
 def no_start():
     with Daemon(CRASH_AT_START="1") as d:
         for cmd in ("ping", "search_classes", "trim_cache"):
@@ -312,7 +331,7 @@ def recovery():
 
 failed = 0
 tests = [alone, client, among_others, in_a_row, during_load_and_trim, during_shutdown, killed_worker, killed_front, signals,
-         half_sent, slow_others, no_start, recovery]
+         half_sent, slow_others, full_house, control, no_start, recovery]
 old = set(glob.glob("/tmp/dexscope-*.sock"))
 for test in tests:
     if only not in test.__name__:

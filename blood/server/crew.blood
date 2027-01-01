@@ -5,6 +5,8 @@ priv const START_TIME: u64 = 20 * SECOND
 /// How long after its arrival a request may still wait for others after a crash. Clients give up after 120 seconds.
 /// Running next to the others instead could crash them too, and then nobody knows which one is to blame.
 priv const GATE_TIME: u64 = 60 * SECOND
+/// How often a control request runs before it is the one to blame. Each other connection can crash twice.
+priv const MAX_CONTROL_RUNS: u64 = 2 * MAX_CONNECTIONS
 /// The most of an answer the front holds. A longer one goes to the client in pieces.
 priv const CHUNK: u64 = 1048576
 /// The worker process as the front sees it. A trap ends the process it happens in, so the commands run in a worker,
@@ -88,10 +90,9 @@ pub fn Crew.dismiss(c: Crew) needs { std.sys.Process } {
 
 /// Starts the first worker, then passes on what each worker prints and records how it ended.
 priv fn keeper_task(c: Crew) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio } {
-    // If this fails, so does the next request that needs a worker, and that one says why.
-    let link = Link.new()
-    let _ = c.enter(mut link, false)
-    Link.close(move link)
+    // If this fails, so does the next request that needs a worker, and that one says why. The connections of the worker
+    // are all for the other tasks, so this takes none.
+    c.state.with { mut s => if !s.up { let _ = try c.start(mut s) } }
     while true {
         let Hired { generation, child } = c.hired.recv() catch { std.sync.ChannelClosed { .. } => return }
         let printed = std.bytes.Bytes.new()
@@ -396,7 +397,9 @@ needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, s
             .Died { end } => {
                 what = end.detail
                 if kind == ASK_FAILURE { break }
-                if runs == 2 || (end.alone && end.trapped) {
+                // Control requests do not wait for their turn, so several crashes of others can hit one of them, and
+                // `alone` does not count them.
+                if runs == (if counted { 2 } else { MAX_CONTROL_RUNS }) || (counted && end.alone && end.trapped) {
                     std.sys.Stdio.eprintln("Dexscope request failed: $what: ${line[0..line.floor_char_boundary(std.num.min(line.len(), 2000))]}")
                     if sent.count > 0 { break }
                     kind = ASK_FAILURE
