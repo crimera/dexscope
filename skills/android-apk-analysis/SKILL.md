@@ -11,7 +11,7 @@ description: Android APK and Dalvik bytecode analysis, class inspection, cross-r
   or `DEXSCOPE_SOCKET`) and prints the reply.
 - **Daemon**: the same binary, run as `dexscope server`. The first command that needs it starts it, and it stops
   after 30 idle minutes. It keeps opened APKs and the indexes built from them in memory. There is no index
-  on disk.
+  on disk. It shows as two processes: one that talks to clients and one that does the work.
 - **`churn` and `hook-diff`** run in the client process, without the daemon.
 
 To install it, build it from source: see "Install" in the repository's `README.md`.
@@ -234,7 +234,8 @@ dexscope daemon logs     # Last 200 lines of ~/.dexscope/daemon.log (--tail N)
 
 - The client waits 120 s for a reply (`DEXSCOPE_REQUEST_TIMEOUT`, in seconds) and 25 s for a new daemon to start
   (`DEXSCOPE_STARTUP_TIMEOUT`).
-- A daemon that crashed is started again by the next command.
+- A command that crashes answers `INTERNAL_ERROR` with the place of the fault, and exits 1. Other commands still get
+  their answers, and there is no need to restart the daemon. Repeating the same command crashes again.
 - To run the daemon yourself, use `dexscope server`. `--persistent` turns the idle limit off,
   `--idle-timeout MINUTES` changes it, and `--socket PATH` sets the socket.
 

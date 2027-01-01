@@ -72,13 +72,38 @@ On macOS the daemon starts itself over once with `MallocLargeCache=0`. Without i
 the daemon drops, even after `dexscope daemon trim`. macOS does not document the variable, so
 `tests/daemon_memory.py` checks that it still works.
 
+## Crashes
+
+Blood 0.0.28 cannot contain a trap in an executable: it ends the process. So the daemon is two processes
+(`blood/server/crew.blood` and `blood/server/worker.blood`):
+
+- The **front** owns the socket, the lock file, the limits, signals, and the idle time. It passes requests and answers on
+  without reading what they say. It only looks for `ping`, `shutdown`, and `trim_cache` in the line, so that these do not
+  wait for others after a crash.
+- The **worker** opens the APKs, runs every command, and writes the handle file. It ends when the front does.
+
+When the worker dies, the front starts another one and runs the interrupted requests again, once and one at a time.
+Meanwhile new requests wait. A request that was alone when the worker trapped is the one to blame. One that would have
+to wait for more than 60 seconds after its arrival gets `INTERNAL_ERROR` too. A worker that does not start is an error
+at once.
+
+An answer over 1 MB goes to the client in pieces. If the worker dies halfway, the answer is made again and continues
+where it stopped, after a check that it starts the same. If it does not, the connection is closed without more text.
+
+The second process costs about 0.02 ms for a small answer, 2 ms for each MB of a large one, and 1 to 3 MB of memory.
+
+`tests/daemon_crash.py` checks all this with `build/crashrt`, a daemon with commands that crash it.
+`tests/daemon_fuzz.py` looks for input that traps.
+
 ## Known differences
 
 - `diff` works with hints on, which is the default, and tags its output with handles. Rust rejects the `hints` argument.
-- A trap in a command (index out of range, overflow) ends the whole Blood daemon. Rust answers `INTERNAL_ERROR` and keeps
-  running. The client starts a new daemon on the next command.
+- A trap in a command (index out of range, overflow) ends the worker process, not the daemon. The request that caused it
+  gets `INTERNAL_ERROR`, as in Rust, and the other requests run again. The open APKs are dropped, so the next command
+  reads its APK again. See "Crashes".
 - `stack` reads `DBG_START_LOCAL_EXTENDED` correctly. Rust's `line_events` reads five numbers where the DEX format has
   four, so it can give wrong lines for methods with generic locals in their debug info.
 - `res`, `color`, and `find` read resource tables with several packages, as in X. Rust refuses them.
+- `res` and `color` refuse a table in which a resource leads through more than 1,000 others.
 - Unusual regular expressions (`\h`, a leading `{2}`, `[\d-z]`, `(?-u)`) can behave differently.
 - The wording of errors for damaged APK and DEX files can differ.
