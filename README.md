@@ -13,9 +13,24 @@ dexscope server
 
 ## Install
 
-Dexscope runs on Apple Silicon Macs. Build it from source with
-[Blood](https://github.com/anomalyco/blood) 0.0.28. `blood/workspace.blood` pins
-that version, and a newer `blood` offers to download it.
+Dexscope needs an Apple Silicon Mac with macOS 15 or newer. Download the
+[latest release](https://github.com/crimera/dexscope/releases/latest), or:
+
+```bash
+mkdir -p ~/.local/bin
+curl -fsSL https://github.com/crimera/dexscope/releases/latest/download/dexscope-macos-arm64.tar.gz |
+  tar -xz -C ~/.local/bin --strip-components 1 dexscope-macos-arm64/dexscope
+```
+
+The binary is not notarized: if you download the archive with a browser, clear
+the quarantine flag with `xattr -d com.apple.quarantine <archive>` before
+extracting it. Version 0.0.1 also installed `dexscope-server`, which is no longer
+used and can be deleted.
+
+### From source
+
+Install [Blood](https://github.com/anomalyco/blood) 0.0.28. `blood/workspace.blood`
+pins that version, and a newer `blood` offers to download it.
 
 ```bash
 git clone https://github.com/crimera/dexscope
@@ -25,16 +40,17 @@ mkdir -p ~/.local/bin
 install -m 755 build/dexscope ~/.local/bin/dexscope
 ```
 
-Verify the installation. After an upgrade, `restart` replaces a daemon that still
-runs the old version:
+A build from source reports version `0.0.0-dev`.
+
+### Verify
+
+After an upgrade, `restart` replaces a daemon that still runs the old version:
 
 ```bash
 dexscope --version
 dexscope daemon restart
 dexscope ping
 ```
-
-A build from source reports version `0.0.0-dev`.
 
 ## Common commands
 
@@ -96,7 +112,9 @@ versions. They need builds of those in `blood/build`, which are not in git.
 Every push to `main` runs the tests and then
 [semantic-release](https://semantic-release.gitbook.io), which picks the next
 version from the commit subjects since the last tag and publishes the macOS
-archives:
+archive. Pull requests run the same tests and build the archive without
+publishing it.
+
 
 - `fix:` and `perf:` release a patch version.
 - `feat:` and breaking changes (`feat!:`) release a minor version while
@@ -104,8 +122,11 @@ archives:
   `.releaserc.json` and push a breaking change.
 - Other types (`docs:`, `test:`, `ci:`, `chore:`) release nothing.
 
-To rebuild the archives of an existing tag, run the Release workflow manually
-with that tag.
+To rebuild the archive of an existing tag from v0.1.0 on, run the Release
+workflow manually with that tag.
+
+To move to another Blood version, run `blood toolchain use X.Y.Z` in `blood/` and
+update the commit of `setup-blood` in `.github/workflows/release.yml`.
 
 ## License
 
