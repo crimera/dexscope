@@ -20,6 +20,12 @@ priv struct PackedRow {
 @derive(Copy)
 priv struct PackedField { field: u32, label: Span, source: NameSource }
 
+/// The name of a row, empty when it has none. Unlike `row`, this copies nothing.
+pub fn AppNames.name_bytes(t: AppNames, row: u64) -> [u8] { t.bytes(t.rows[row].name) }
+
+/// The full name of a row, empty when it is not known.
+pub fn AppNames.full_bytes(t: AppNames, row: u64) -> [u8] { t.bytes(t.rows[row].full) }
+
 /// Runs `f` on the names of the whole app. They are found once and kept with the APK.
 pub fn Apk.with_names<R>(a: Apk, f: (AppNames) -> R from { f }) -> R needs { std.tasks.Tasks } { a.names.with({ => find_names(a) }, f) }
 

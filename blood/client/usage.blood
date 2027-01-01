@@ -4,9 +4,9 @@ priv const USAGE: str = r#"Usage: dexscope [--json] COMMAND [OPTIONS]
 
 Commands:
   search-classes APK [--prefix PREFIX] [--query TEXT] [--super CLASS]
-                 [--implements INTERFACE] [--limit N] [--table]
+                 [--implements INTERFACE] [--name TEXT] [--limit N] [--table]
   search-classes [--apk APK ...] [--prefix PREFIX] [--query TEXT] [--super CLASS]
-                 [--implements INTERFACE] [--limit N] [--table]
+                 [--implements INTERFACE] [--name TEXT] [--limit N] [--table]
   inspect-class APK CLASS [--methods|--fields] [--filter TEXT] [--limit N]
   inspect-class [--apk APK ...] CLASS [--methods|--fields] [--filter TEXT] [--limit N] [--table]
   smali APK CLASS [--color auto|always|never] (alias: dump-class)

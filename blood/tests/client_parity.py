@@ -57,6 +57,8 @@ CASES += [
 # Rust sends a request, Blood must refuse the command like any other it does not know.
 JADX = [c.split() for c in (f"jadx {A} {C}", f"jadx {A} {C} --limit 9 --line-start 2 --around-line 3 --around-method m --table",
                             f"--json jadx {A} {C}", "jadx")]
+# Known difference: only the Blood client has `search-classes --name`; Rust does not know it. The request is checked here.
+NAME = ["search-classes", A, "--name", "x.Y"]
 PING = ["ping"]
 for body in ["OK 200\n", "OK 200\nno newline", "OK 200", "ERR 404 not found here\nbody", "ERR 500\nonly body\n", "ERR 500\n", "OK x\ny",
              '{"ok":true,"r":1}\n', '{"ok":false,"error":{"message":"m"}}\n', '{"ok":false}', "plain\n\n", "OK 200\r\nx\n", "\n", "",
@@ -167,6 +169,9 @@ def main():
         sent += len(a["requests"])
         # Part of the same difference: only the Rust usage text lists jadx.
         a["stdout"] = b"".join(l for l in a["stdout"].splitlines(True) if not l.startswith(b"  jadx APK CLASS "))
+        # Part of the difference of --name: only the Blood usage text lists it.
+        for k in ("stdout", "stderr"):
+            b[k] = b[k].replace(b" [--name TEXT]", b"")
         if a != b:
             bad += 1
             print("DIFF", argv, repr(reply)[:80])
@@ -179,6 +184,12 @@ def main():
         if b != want:
             bad += 1
             print("JADX not refused", argv, b)
+    b = run(blood, NAME, OK, root)
+    sent_args = json.loads(b["requests"][0])["args"] if len(b["requests"]) == 1 else {}
+    if b["status"] != 0 or sent_args.get("real_name") != "x.Y":
+        bad += 1
+        print("NAME not sent", b)
+    print("1 --name case checked against the request, not against Rust")
     print(f"{len(JADX)} jadx cases checked against the refusal, not against Rust")
     print(f"{len(CASES) - bad - local}/{len(CASES) - local} identical, {local} run locally and skipped, {sent} requests reached the daemon")
     return bad != 0 or sent == 0

@@ -793,3 +793,119 @@ test "many requests ask at once" {
         close_apk(move a)
     }
 }
+
+priv fn named_app() -> Apk needs { std.tasks.Tasks } fails { dex.Bad } {
+    let m = Making.new()
+    let _ = m.data("Lp/a;", [], "AdPrerollContent")
+    let _ = m.data("Lp/b;", ["Lp/I;"], "PrerollContent")
+    // Nothing says that this one is a data class, so its name is less sure.
+    let low = m.class("Lp/c;", "Lp/Base;", [], ["a"])
+    m.prints(low, "Lp/c;", ["PrerollContentExtra(x=", "@a", ")"])
+    let _ = m.class("Lcom/x/PrerollContentView;", "Lp/Base;", ["Lp/I;"], [])
+    let _ = m.class("Lcom/x/Player$$State;", OBJECT, [], [])
+    let _ = m.class("Lp/d;", OBJECT, [], [])
+    m.serializer("Lp/e;", "Lp/d;", "com.y.Screen.State", ["x"])
+    m.apk()?
+}
+
+priv fn name_search(text: str) -> Search {
+    Search {
+        query: .None, mode: .Contains, regex: .None, package: .None, super: .None, interface: .None, inner: true,
+        name: .Some(folded_name(text)), offset: 0, limit: 25,
+    }
+}
+
+/// The class and the name of each line: `p/b PrerollContent`.
+priv fn scanned(a: Apk, s: Search) -> Page needs { std.tasks.Tasks } {
+    scan_classes(a, s) catch { Failure { .. } => Page { lines: [], items: [], total: 0 } }
+}
+
+priv fn filter(name: str) -> Option<ClassFilter> {
+    class_filter(.Some(name.clone()), "superclass") catch { Failure { .. } => .None }
+}
+
+priv fn listed(a: Apk, s: Search) -> str needs { std.tasks.Tasks } {
+    let out: Vec<str> = []
+    for line in scanned(a, s).lines {
+        let words: Vec<str> = []
+        for w in line.split(" ") { words.push(w.clone()) }
+        let text = ""
+        for i in 0..words.len() {
+            if words[i].starts_with("L") && text == "" {
+                text = words[i][1..words[i].len() - 1].clone()
+                if i + 1 < words.len() && words[i + 1].starts_with("~") { text.push(" ${words[i + 1]}") }
+            }
+        }
+        out.push(text)
+    }
+    std.text.join(out, ", ")
+}
+
+priv const ALL: str = "p/b ~PrerollContent, com/x/PrerollContentView, p/c ~?PrerollContentExtra, p/a ~AdPrerollContent"
+
+test "a search by name puts exact names first, then names that start with the text, in any case" {
+    provide { std.tasks.PoolTasks } {
+        let a = named_app()?
+        for text in ["PrerollContent", "prerollcontent", "PREROLLCONTENT"] { assert listed(a, name_search(text)) == ALL }
+        assert listed(a, name_search("rollContentE")) == "p/c ~?PrerollContentExtra"
+        close_apk(move a)
+    }
+}
+
+test "dots, slashes and dollar signs are one separator, and kept names are found" {
+    provide { std.tasks.PoolTasks } {
+        let a = named_app()?
+        for text in ["Player.State", "Player$$State", "player/state", "com.x.Player.State", "com/x/Player$$State"] {
+            assert listed(a, name_search(text)) == "com/x/Player$$State"
+        }
+        assert listed(a, name_search("Screen.State")) == "p/d ~com.y.Screen.State, p/e ~com.y.Screen.State.$$serializer"
+        assert listed(a, name_search("State")) == "com/x/Player$$State, p/d ~com.y.Screen.State, p/e ~com.y.Screen.State.$$serializer"
+        // A renamed class is not found by its descriptor.
+        assert listed(a, name_search("p.b")) == ""
+        close_apk(move a)
+    }
+}
+
+test "a search by name combines with the other filters" {
+    provide { std.tasks.PoolTasks } {
+        let a = named_app()?
+        let package = Search { package: .Some(dex.mutf8("com/")), ..name_search("preroll") }
+        assert listed(a, package) == "com/x/PrerollContentView"
+        let super = Search { super: filter("p.Base"), ..name_search("preroll") }
+        assert listed(a, super) == "com/x/PrerollContentView, p/c ~?PrerollContentExtra"
+        let interface = Search { interface: filter("I"), ..name_search("preroll") }
+        assert listed(a, interface) == "com/x/PrerollContentView, p/b ~PrerollContent"
+        let query = Search { query: .Some("p/"), ..name_search("preroll") }
+        assert listed(a, query) == "p/b ~PrerollContent, p/c ~?PrerollContentExtra, p/a ~AdPrerollContent"
+        let outer = Search { inner: false, ..name_search("state") }
+        assert listed(a, outer) == "p/d ~com.y.Screen.State, p/e ~com.y.Screen.State.$$serializer"
+        close_apk(move a)
+    }
+}
+
+test "the limit applies after the order, and the answer tells names" {
+    provide { std.tasks.PoolTasks } {
+        let a = named_app()?
+        let s = Search { offset: 1, limit: 2, ..name_search("PrerollContent") }
+        assert listed(a, s) == "com/x/PrerollContentView, p/c ~?PrerollContentExtra"
+        let page = scanned(a, s)
+        assert page.total == 4
+        assert page.items[0].contains("\"real_name\":null")
+        assert page.items[1].contains(
+            "\"real_name\":{\"name\":\"PrerollContentExtra\",\"full_name\":null,\"source\":\"toString\",\"confidence\":\"low\",\"shared_by\":1}"
+        )
+        let out = found_classes(s, page, false)
+        assert out.json.contains("\"total_matches\":4") && out.json.contains("\"has_more\":true")
+        close_apk(move a)
+    }
+}
+
+test "no match by name says that names are partial" {
+    provide { std.tasks.PoolTasks } {
+        let a = named_app()?
+        let s = name_search("Missing")
+        assert found_classes(s, scanned(a, s), false).text == "0 matches\n$PARTIAL_NAMES"
+        assert found_classes(s, scanned(a, s), true).text == ""
+        close_apk(move a)
+    }
+}

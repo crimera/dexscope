@@ -74,6 +74,9 @@ dexscope smali /tmp/patched-sample.apk "Lcom/example/Loader;" | head -n 30
 dexscope search-classes /data/sample_1.2.3.apk --prefix Lcom/example/ | head -n 20
 dexscope search-classes /data/sample_1.2.3.apk --query SampleView | head -n 20
 
+# Find an obfuscated class by its original name (`~Name` in rows, `~?` if less sure). Only some classes have one.
+dexscope search-classes /data/sample_1.2.3.apk --name PrerollContent
+
 # Filter classes by superclass or implemented interface (supports smali, dot notation, or simple name)
 dexscope search-classes /data/sample_1.2.3.apk --super Activity | head -n 20
 dexscope search-classes /data/sample_1.2.3.apk --implements Runnable | head -n 20

@@ -145,6 +145,11 @@ dexscope search-classes /data/sample_1.2.3.apk --super android.app.Activity | he
 dexscope search-classes /data/sample_1.2.3.apk --implements Lcom/example/Task;
 ```
 
+`--name TEXT` finds classes by their original name, also in obfuscated apps, where the code still has it (`toString`,
+serializers, enums, `lateinit`), and classes that kept their name. It ignores case, treats `.`, `/` and `$` as the same,
+lists exact names first, and combines with the other filters. Rows show a recovered name as `~Name`, or `~?Name` when
+it is less sure.
+
 ---
 
 ## 3. Feature 3: Multi-Argument Batch Resource Resolution (`dexscope res`)

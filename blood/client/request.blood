@@ -165,10 +165,11 @@ pub fn build(command: str, tokens: [str], json: bool) -> Request needs { std.sys
             request("ping", [], move args, json)
         }
         "search-classes" => {
-            let o = parse_options(tokens, ["--prefix", "--query", "--super", "--implements", "--limit", "--apk", "--apks"], ["--table"])?
+            let o = parse_options(tokens, ["--prefix", "--query", "--name", "--super", "--implements", "--limit", "--apk", "--apks"], ["--table"])?
             let i = inputs(o, 1)?
             if o.value("--prefix") is .Some(p) { args.text("package_filter", package_prefix(p)) }
             args.option(o, "--query", "query")
+            args.option(o, "--name", "real_name")
             args.option(o, "--super", "superclass")
             args.option(o, "--implements", "implements_interface")
             args.lenient_int(o, "--limit", "limit")
