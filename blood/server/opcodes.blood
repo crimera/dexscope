@@ -1,0 +1,379 @@
+namespace server
+
+/// dexlib2's operand formats, including the payloads.
+@derive(Copy, Eq, Show)
+pub enum InsnFormat {
+    ArrayPayload,
+    F10t,
+    F10x,
+    F11n,
+    F11x,
+    F12x,
+    F20bc,
+    F20t,
+    F21c,
+    F21ih,
+    F21lh,
+    F21s,
+    F21t,
+    F22b,
+    F22c,
+    F22cs,
+    F22s,
+    F22t,
+    F22x,
+    F23x,
+    F30t,
+    F31c,
+    F31i,
+    F31t,
+    F32x,
+    F35c,
+    F35mi,
+    F35ms,
+    F3rc,
+    F3rmi,
+    F3rms,
+    F45cc,
+    F4rcc,
+    F51l,
+    PackedSwitchPayload,
+    SparseSwitchPayload,
+}
+
+/// The kind of pool index an instruction carries.
+@derive(Copy, Eq, Show)
+pub enum ReferenceKind { None, String, Type, Field, Method, MethodProto, CallSite, MethodHandle }
+
+/// One dexlib2 `Opcode` constant, by its position in `Opcode.values()`. `name` and `smali` spell it.
+@derive(Copy, Eq)
+pub struct OpcodeInfo { pub at: u16, pub format: InsnFormat, pub reference: ReferenceKind }
+
+/// The enum name, such as `CONST_4`.
+pub fn OpcodeInfo.name(o: OpcodeInfo) -> str { OPCODE_NAMES[o.at.to_u64()].clone() }
+
+/// The smali spelling, such as `const/4`.
+pub fn OpcodeInfo.smali(o: OpcodeInfo) -> str { OPCODE_SMALI[o.at.to_u64()].clone() }
+
+/// The byte or payload identifier that decodes to it, if any.
+pub fn OpcodeInfo.value(o: OpcodeInfo) -> Option<u16> {
+    let value = OPCODE_VALUES[o.at.to_u64()]
+    if value == NO_OPCODE { .None } else { .Some(value) }
+}
+
+pub const OPCODE_COUNT: u64 = 264
+
+/// The opcode at a position in `Opcode.values()`.
+pub fn opcode_at(at: u64) -> OpcodeInfo {
+    OpcodeInfo { at: at.to_u16(), format: OPCODE_FORMATS[at], reference: OPCODE_REFERENCES[at] }
+}
+
+/// Width in code units. Payloads are 0, since their size comes from the data.
+pub fn InsnFormat.width(f: InsnFormat) -> u64 {
+    match f {
+        .F10x | .F10t | .F11n | .F11x | .F12x => 1
+        .F20t | .F20bc | .F21c | .F21ih | .F21lh | .F21s | .F21t | .F22b | .F22c | .F22cs | .F22s | .F22t | .F22x | .F23x => 2
+        .F30t | .F31c | .F31i | .F31t | .F32x | .F35c | .F35mi | .F35ms | .F3rc | .F3rmi | .F3rms => 3
+        .F45cc | .F4rcc => 4
+        .F51l => 5
+        .PackedSwitchPayload | .SparseSwitchPayload | .ArrayPayload => 0
+    }
+}
+
+/// The opcode of `op`, a byte or a payload identifier (0x0100, 0x0200, 0x0300), or none where
+/// dexlib2 reads an unknown instruction.
+///
+/// The names are those of dexlib2's API 20 table, so 0xe3 to 0xf9 have their ODEX names. 0xfa to
+/// 0xff are the DEX 038 instructions, since every DEX written since Android 8 means those.
+pub fn dexlib2_opcode_info(op: u16) -> Option<OpcodeInfo> {
+    let i = opcode_position(op)
+    if i == NO_OPCODE { .None } else { .Some(opcode_at(i.to_u64())) }
+}
+
+priv fn opcode_position(op: u16) -> u16 {
+    if op < 256 { return OPCODE_OF_BYTE[op.to_u64()] }
+    match op {
+        0x0100 => 255
+        0x0200 => 256
+        0x0300 => 257
+        _ => NO_OPCODE
+    }
+}
+
+pub fn dexlib2_opcode_name(op: u16) -> Option<str> {
+    if dexlib2_opcode_info(op) is .Some(info) { .Some(info.name()) } else { .None }
+}
+
+/// The smali spelling, such as `const/4`.
+pub fn dexlib2_opcode_smali_name(op: u16) -> Option<str> {
+    if dexlib2_opcode_info(op) is .Some(info) { .Some(info.smali()) } else { .None }
+}
+
+/// ` const/4 ` to `CONST_4`.
+pub fn normalize_opcode_name(raw: str) -> str { std.text.upper(trim_space(raw)).replace("/", "_").replace("-", "_") }
+
+/// The opcode that `name` means, in any spelling `normalize_opcode_name` accepts. Knows every
+/// constant of every API level, as filters are checked against all of them.
+pub fn dexlib2_opcode_by_name(name: str) -> Option<OpcodeInfo> {
+    let wanted = normalize_opcode_name(name)
+    for i in 0..OPCODE_COUNT { if OPCODE_NAMES[i] == wanted { return .Some(opcode_at(i)) } }
+    .None
+}
+
+pub fn is_dexlib2_opcode_name(name: str) -> bool { dexlib2_opcode_by_name(name).is_some() }
+
+pub fn dexlib2_opcode_value(name: str) -> Option<u16> {
+    if dexlib2_opcode_by_name(name) is .Some(info) { info.value() } else { .None }
+}
+
+/// Without leading and trailing Unicode white space, which `text.trim()` would keep.
+pub fn trim_space(s: str) -> str {
+    let from: u64 = 0
+    while from < s.len() {
+        let d = std.text.decode_char(s, from)
+        if !std.text.is_whitespace(d.c) { break }
+        from = from + d.len
+    }
+    let to = s.len()
+    while to > from {
+        let at = std.text.char_start_before(s, to)
+        if !std.text.is_whitespace(std.text.decode_char(s, at).c) { break }
+        to = at
+    }
+    s[from..to].clone()
+}
+
+priv const NO_OPCODE: u16 = 0xffff
+
+/// Byte to position in `Opcode.values()`.
+priv const OPCODE_OF_BYTE: [u16; 256] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+    16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+    32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
+    48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, NO_OPCODE, NO_OPCODE,
+    NO_OPCODE, NO_OPCODE, NO_OPCODE, NO_OPCODE, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73,
+    74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
+    90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105,
+    106, 107, 108, NO_OPCODE, 109, 110, 111, 112, 113, NO_OPCODE, NO_OPCODE, 114, 115, 116, 117, 118,
+    119, 120, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134,
+    135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150,
+    151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166,
+    167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 178, 179, 180, 181, 182,
+    183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195, 196, 197, 198,
+    199, 200, 201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211, 212, 213, 214,
+    215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 225, 226, NO_OPCODE, 227, 228, 229,
+    231, 232, 234, 235, 236, 237, 238, 239, 248, 249, 258, 259, 260, 261, 262, 263,
+]
+
+priv const OPCODE_NAMES: [str; 264] = [
+    "NOP", "MOVE", "MOVE_FROM16", "MOVE_16",
+    "MOVE_WIDE", "MOVE_WIDE_FROM16", "MOVE_WIDE_16", "MOVE_OBJECT",
+    "MOVE_OBJECT_FROM16", "MOVE_OBJECT_16", "MOVE_RESULT", "MOVE_RESULT_WIDE",
+    "MOVE_RESULT_OBJECT", "MOVE_EXCEPTION", "RETURN_VOID", "RETURN",
+    "RETURN_WIDE", "RETURN_OBJECT", "CONST_4", "CONST_16",
+    "CONST", "CONST_HIGH16", "CONST_WIDE_16", "CONST_WIDE_32",
+    "CONST_WIDE", "CONST_WIDE_HIGH16", "CONST_STRING", "CONST_STRING_JUMBO",
+    "CONST_CLASS", "MONITOR_ENTER", "MONITOR_EXIT", "CHECK_CAST",
+    "INSTANCE_OF", "ARRAY_LENGTH", "NEW_INSTANCE", "NEW_ARRAY",
+    "FILLED_NEW_ARRAY", "FILLED_NEW_ARRAY_RANGE", "FILL_ARRAY_DATA", "THROW",
+    "GOTO", "GOTO_16", "GOTO_32", "PACKED_SWITCH",
+    "SPARSE_SWITCH", "CMPL_FLOAT", "CMPG_FLOAT", "CMPL_DOUBLE",
+    "CMPG_DOUBLE", "CMP_LONG", "IF_EQ", "IF_NE",
+    "IF_LT", "IF_GE", "IF_GT", "IF_LE",
+    "IF_EQZ", "IF_NEZ", "IF_LTZ", "IF_GEZ",
+    "IF_GTZ", "IF_LEZ", "AGET", "AGET_WIDE",
+    "AGET_OBJECT", "AGET_BOOLEAN", "AGET_BYTE", "AGET_CHAR",
+    "AGET_SHORT", "APUT", "APUT_WIDE", "APUT_OBJECT",
+    "APUT_BOOLEAN", "APUT_BYTE", "APUT_CHAR", "APUT_SHORT",
+    "IGET", "IGET_WIDE", "IGET_OBJECT", "IGET_BOOLEAN",
+    "IGET_BYTE", "IGET_CHAR", "IGET_SHORT", "IPUT",
+    "IPUT_WIDE", "IPUT_OBJECT", "IPUT_BOOLEAN", "IPUT_BYTE",
+    "IPUT_CHAR", "IPUT_SHORT", "SGET", "SGET_WIDE",
+    "SGET_OBJECT", "SGET_BOOLEAN", "SGET_BYTE", "SGET_CHAR",
+    "SGET_SHORT", "SPUT", "SPUT_WIDE", "SPUT_OBJECT",
+    "SPUT_BOOLEAN", "SPUT_BYTE", "SPUT_CHAR", "SPUT_SHORT",
+    "INVOKE_VIRTUAL", "INVOKE_SUPER", "INVOKE_DIRECT", "INVOKE_STATIC",
+    "INVOKE_INTERFACE", "INVOKE_VIRTUAL_RANGE", "INVOKE_SUPER_RANGE", "INVOKE_DIRECT_RANGE",
+    "INVOKE_STATIC_RANGE", "INVOKE_INTERFACE_RANGE", "NEG_INT", "NOT_INT",
+    "NEG_LONG", "NOT_LONG", "NEG_FLOAT", "NEG_DOUBLE",
+    "INT_TO_LONG", "INT_TO_FLOAT", "INT_TO_DOUBLE", "LONG_TO_INT",
+    "LONG_TO_FLOAT", "LONG_TO_DOUBLE", "FLOAT_TO_INT", "FLOAT_TO_LONG",
+    "FLOAT_TO_DOUBLE", "DOUBLE_TO_INT", "DOUBLE_TO_LONG", "DOUBLE_TO_FLOAT",
+    "INT_TO_BYTE", "INT_TO_CHAR", "INT_TO_SHORT", "ADD_INT",
+    "SUB_INT", "MUL_INT", "DIV_INT", "REM_INT",
+    "AND_INT", "OR_INT", "XOR_INT", "SHL_INT",
+    "SHR_INT", "USHR_INT", "ADD_LONG", "SUB_LONG",
+    "MUL_LONG", "DIV_LONG", "REM_LONG", "AND_LONG",
+    "OR_LONG", "XOR_LONG", "SHL_LONG", "SHR_LONG",
+    "USHR_LONG", "ADD_FLOAT", "SUB_FLOAT", "MUL_FLOAT",
+    "DIV_FLOAT", "REM_FLOAT", "ADD_DOUBLE", "SUB_DOUBLE",
+    "MUL_DOUBLE", "DIV_DOUBLE", "REM_DOUBLE", "ADD_INT_2ADDR",
+    "SUB_INT_2ADDR", "MUL_INT_2ADDR", "DIV_INT_2ADDR", "REM_INT_2ADDR",
+    "AND_INT_2ADDR", "OR_INT_2ADDR", "XOR_INT_2ADDR", "SHL_INT_2ADDR",
+    "SHR_INT_2ADDR", "USHR_INT_2ADDR", "ADD_LONG_2ADDR", "SUB_LONG_2ADDR",
+    "MUL_LONG_2ADDR", "DIV_LONG_2ADDR", "REM_LONG_2ADDR", "AND_LONG_2ADDR",
+    "OR_LONG_2ADDR", "XOR_LONG_2ADDR", "SHL_LONG_2ADDR", "SHR_LONG_2ADDR",
+    "USHR_LONG_2ADDR", "ADD_FLOAT_2ADDR", "SUB_FLOAT_2ADDR", "MUL_FLOAT_2ADDR",
+    "DIV_FLOAT_2ADDR", "REM_FLOAT_2ADDR", "ADD_DOUBLE_2ADDR", "SUB_DOUBLE_2ADDR",
+    "MUL_DOUBLE_2ADDR", "DIV_DOUBLE_2ADDR", "REM_DOUBLE_2ADDR", "ADD_INT_LIT16",
+    "RSUB_INT", "MUL_INT_LIT16", "DIV_INT_LIT16", "REM_INT_LIT16",
+    "AND_INT_LIT16", "OR_INT_LIT16", "XOR_INT_LIT16", "ADD_INT_LIT8",
+    "RSUB_INT_LIT8", "MUL_INT_LIT8", "DIV_INT_LIT8", "REM_INT_LIT8",
+    "AND_INT_LIT8", "OR_INT_LIT8", "XOR_INT_LIT8", "SHL_INT_LIT8",
+    "SHR_INT_LIT8", "USHR_INT_LIT8", "IGET_VOLATILE", "IPUT_VOLATILE",
+    "SGET_VOLATILE", "SPUT_VOLATILE", "IGET_OBJECT_VOLATILE", "IGET_WIDE_VOLATILE",
+    "IPUT_WIDE_VOLATILE", "SGET_WIDE_VOLATILE", "SPUT_WIDE_VOLATILE", "THROW_VERIFICATION_ERROR",
+    "EXECUTE_INLINE", "EXECUTE_INLINE_RANGE", "INVOKE_DIRECT_EMPTY", "INVOKE_OBJECT_INIT_RANGE",
+    "RETURN_VOID_BARRIER", "RETURN_VOID_NO_BARRIER", "IGET_QUICK", "IGET_WIDE_QUICK",
+    "IGET_OBJECT_QUICK", "IPUT_QUICK", "IPUT_WIDE_QUICK", "IPUT_OBJECT_QUICK",
+    "IPUT_BOOLEAN_QUICK", "IPUT_BYTE_QUICK", "IPUT_CHAR_QUICK", "IPUT_SHORT_QUICK",
+    "IGET_BOOLEAN_QUICK", "IGET_BYTE_QUICK", "IGET_CHAR_QUICK", "IGET_SHORT_QUICK",
+    "INVOKE_VIRTUAL_QUICK", "INVOKE_VIRTUAL_QUICK_RANGE", "INVOKE_SUPER_QUICK", "INVOKE_SUPER_QUICK_RANGE",
+    "IPUT_OBJECT_VOLATILE", "SGET_OBJECT_VOLATILE", "SPUT_OBJECT_VOLATILE", "PACKED_SWITCH_PAYLOAD",
+    "SPARSE_SWITCH_PAYLOAD", "ARRAY_PAYLOAD", "INVOKE_POLYMORPHIC", "INVOKE_POLYMORPHIC_RANGE",
+    "INVOKE_CUSTOM", "INVOKE_CUSTOM_RANGE", "CONST_METHOD_HANDLE", "CONST_METHOD_TYPE",
+]
+
+priv const OPCODE_SMALI: [str; 264] = [
+    "nop", "move", "move/from16", "move/16",
+    "move-wide", "move-wide/from16", "move-wide/16", "move-object",
+    "move-object/from16", "move-object/16", "move-result", "move-result-wide",
+    "move-result-object", "move-exception", "return-void", "return",
+    "return-wide", "return-object", "const/4", "const/16",
+    "const", "const/high16", "const-wide/16", "const-wide/32",
+    "const-wide", "const-wide/high16", "const-string", "const-string/jumbo",
+    "const-class", "monitor-enter", "monitor-exit", "check-cast",
+    "instance-of", "array-length", "new-instance", "new-array",
+    "filled-new-array", "filled-new-array/range", "fill-array-data", "throw",
+    "goto", "goto/16", "goto/32", "packed-switch",
+    "sparse-switch", "cmpl-float", "cmpg-float", "cmpl-double",
+    "cmpg-double", "cmp-long", "if-eq", "if-ne",
+    "if-lt", "if-ge", "if-gt", "if-le",
+    "if-eqz", "if-nez", "if-ltz", "if-gez",
+    "if-gtz", "if-lez", "aget", "aget-wide",
+    "aget-object", "aget-boolean", "aget-byte", "aget-char",
+    "aget-short", "aput", "aput-wide", "aput-object",
+    "aput-boolean", "aput-byte", "aput-char", "aput-short",
+    "iget", "iget-wide", "iget-object", "iget-boolean",
+    "iget-byte", "iget-char", "iget-short", "iput",
+    "iput-wide", "iput-object", "iput-boolean", "iput-byte",
+    "iput-char", "iput-short", "sget", "sget-wide",
+    "sget-object", "sget-boolean", "sget-byte", "sget-char",
+    "sget-short", "sput", "sput-wide", "sput-object",
+    "sput-boolean", "sput-byte", "sput-char", "sput-short",
+    "invoke-virtual", "invoke-super", "invoke-direct", "invoke-static",
+    "invoke-interface", "invoke-virtual/range", "invoke-super/range", "invoke-direct/range",
+    "invoke-static/range", "invoke-interface/range", "neg-int", "not-int",
+    "neg-long", "not-long", "neg-float", "neg-double",
+    "int-to-long", "int-to-float", "int-to-double", "long-to-int",
+    "long-to-float", "long-to-double", "float-to-int", "float-to-long",
+    "float-to-double", "double-to-int", "double-to-long", "double-to-float",
+    "int-to-byte", "int-to-char", "int-to-short", "add-int",
+    "sub-int", "mul-int", "div-int", "rem-int",
+    "and-int", "or-int", "xor-int", "shl-int",
+    "shr-int", "ushr-int", "add-long", "sub-long",
+    "mul-long", "div-long", "rem-long", "and-long",
+    "or-long", "xor-long", "shl-long", "shr-long",
+    "ushr-long", "add-float", "sub-float", "mul-float",
+    "div-float", "rem-float", "add-double", "sub-double",
+    "mul-double", "div-double", "rem-double", "add-int/2addr",
+    "sub-int/2addr", "mul-int/2addr", "div-int/2addr", "rem-int/2addr",
+    "and-int/2addr", "or-int/2addr", "xor-int/2addr", "shl-int/2addr",
+    "shr-int/2addr", "ushr-int/2addr", "add-long/2addr", "sub-long/2addr",
+    "mul-long/2addr", "div-long/2addr", "rem-long/2addr", "and-long/2addr",
+    "or-long/2addr", "xor-long/2addr", "shl-long/2addr", "shr-long/2addr",
+    "ushr-long/2addr", "add-float/2addr", "sub-float/2addr", "mul-float/2addr",
+    "div-float/2addr", "rem-float/2addr", "add-double/2addr", "sub-double/2addr",
+    "mul-double/2addr", "div-double/2addr", "rem-double/2addr", "add-int/lit16",
+    "rsub-int", "mul-int/lit16", "div-int/lit16", "rem-int/lit16",
+    "and-int/lit16", "or-int/lit16", "xor-int/lit16", "add-int/lit8",
+    "rsub-int/lit8", "mul-int/lit8", "div-int/lit8", "rem-int/lit8",
+    "and-int/lit8", "or-int/lit8", "xor-int/lit8", "shl-int/lit8",
+    "shr-int/lit8", "ushr-int/lit8", "iget-volatile", "iput-volatile",
+    "sget-volatile", "sput-volatile", "iget-object-volatile", "iget-wide-volatile",
+    "iput-wide-volatile", "sget-wide-volatile", "sput-wide-volatile", "throw-verification-error",
+    "execute-inline", "execute-inline/range", "invoke-direct-empty", "invoke-object-init/range",
+    "return-void-barrier", "return-void-no-barrier", "iget-quick", "iget-wide-quick",
+    "iget-object-quick", "iput-quick", "iput-wide-quick", "iput-object-quick",
+    "iput-boolean-quick", "iput-byte-quick", "iput-char-quick", "iput-short-quick",
+    "iget-boolean-quick", "iget-byte-quick", "iget-char-quick", "iget-short-quick",
+    "invoke-virtual-quick", "invoke-virtual-quick/range", "invoke-super-quick", "invoke-super-quick/range",
+    "iput-object-volatile", "sget-object-volatile", "sput-object-volatile", "packed-switch-payload",
+    "sparse-switch-payload", "array-payload", "invoke-polymorphic", "invoke-polymorphic/range",
+    "invoke-custom", "invoke-custom/range", "const-method-handle", "const-method-type",
+]
+
+priv const OPCODE_VALUES: [u16; 264] = [
+    0x0000, 0x0001, 0x0002, 0x0003, 0x0004, 0x0005, 0x0006, 0x0007, 0x0008, 0x0009, 0x000a, 0x000b,
+    0x000c, 0x000d, 0x000e, 0x000f, 0x0010, 0x0011, 0x0012, 0x0013, 0x0014, 0x0015, 0x0016, 0x0017,
+    0x0018, 0x0019, 0x001a, 0x001b, 0x001c, 0x001d, 0x001e, 0x001f, 0x0020, 0x0021, 0x0022, 0x0023,
+    0x0024, 0x0025, 0x0026, 0x0027, 0x0028, 0x0029, 0x002a, 0x002b, 0x002c, 0x002d, 0x002e, 0x002f,
+    0x0030, 0x0031, 0x0032, 0x0033, 0x0034, 0x0035, 0x0036, 0x0037, 0x0038, 0x0039, 0x003a, 0x003b,
+    0x003c, 0x003d, 0x0044, 0x0045, 0x0046, 0x0047, 0x0048, 0x0049, 0x004a, 0x004b, 0x004c, 0x004d,
+    0x004e, 0x004f, 0x0050, 0x0051, 0x0052, 0x0053, 0x0054, 0x0055, 0x0056, 0x0057, 0x0058, 0x0059,
+    0x005a, 0x005b, 0x005c, 0x005d, 0x005e, 0x005f, 0x0060, 0x0061, 0x0062, 0x0063, 0x0064, 0x0065,
+    0x0066, 0x0067, 0x0068, 0x0069, 0x006a, 0x006b, 0x006c, 0x006d, 0x006e, 0x006f, 0x0070, 0x0071,
+    0x0072, 0x0074, 0x0075, 0x0076, 0x0077, 0x0078, 0x007b, 0x007c, 0x007d, 0x007e, 0x007f, 0x0080,
+    0x0081, 0x0082, 0x0083, 0x0084, 0x0085, 0x0086, 0x0087, 0x0088, 0x0089, 0x008a, 0x008b, 0x008c,
+    0x008d, 0x008e, 0x008f, 0x0090, 0x0091, 0x0092, 0x0093, 0x0094, 0x0095, 0x0096, 0x0097, 0x0098,
+    0x0099, 0x009a, 0x009b, 0x009c, 0x009d, 0x009e, 0x009f, 0x00a0, 0x00a1, 0x00a2, 0x00a3, 0x00a4,
+    0x00a5, 0x00a6, 0x00a7, 0x00a8, 0x00a9, 0x00aa, 0x00ab, 0x00ac, 0x00ad, 0x00ae, 0x00af, 0x00b0,
+    0x00b1, 0x00b2, 0x00b3, 0x00b4, 0x00b5, 0x00b6, 0x00b7, 0x00b8, 0x00b9, 0x00ba, 0x00bb, 0x00bc,
+    0x00bd, 0x00be, 0x00bf, 0x00c0, 0x00c1, 0x00c2, 0x00c3, 0x00c4, 0x00c5, 0x00c6, 0x00c7, 0x00c8,
+    0x00c9, 0x00ca, 0x00cb, 0x00cc, 0x00cd, 0x00ce, 0x00cf, 0x00d0, 0x00d1, 0x00d2, 0x00d3, 0x00d4,
+    0x00d5, 0x00d6, 0x00d7, 0x00d8, 0x00d9, 0x00da, 0x00db, 0x00dc, 0x00dd, 0x00de, 0x00df, 0x00e0,
+    0x00e1, 0x00e2, 0x00e3, 0x00e4, 0x00e5, 0x00e6, 0x00e7, 0x00e8, 0x00e9, 0x00ea, 0x00eb, 0x00ed,
+    0x00ee, 0x00ef, NO_OPCODE, 0x00f0, 0x00f1, NO_OPCODE, 0x00f2, 0x00f3, 0x00f4, 0x00f5, 0x00f6, 0x00f7,
+    NO_OPCODE, NO_OPCODE, NO_OPCODE, NO_OPCODE, NO_OPCODE, NO_OPCODE, NO_OPCODE, NO_OPCODE, 0x00f8, 0x00f9, NO_OPCODE, NO_OPCODE,
+    NO_OPCODE, NO_OPCODE, NO_OPCODE, 0x0100, 0x0200, 0x0300, 0x00fa, 0x00fb, 0x00fc, 0x00fd, 0x00fe, 0x00ff,
+]
+
+priv const OPCODE_FORMATS: [InsnFormat; 264] = [
+    .F10x, .F12x, .F22x, .F32x, .F12x, .F22x, .F32x, .F12x, .F22x, .F32x, .F11x, .F11x,
+    .F11x, .F11x, .F10x, .F11x, .F11x, .F11x, .F11n, .F21s, .F31i, .F21ih, .F21s, .F31i,
+    .F51l, .F21lh, .F21c, .F31c, .F21c, .F11x, .F11x, .F21c, .F22c, .F12x, .F21c, .F22c,
+    .F35c, .F3rc, .F31t, .F11x, .F10t, .F20t, .F30t, .F31t, .F31t, .F23x, .F23x, .F23x,
+    .F23x, .F23x, .F22t, .F22t, .F22t, .F22t, .F22t, .F22t, .F21t, .F21t, .F21t, .F21t,
+    .F21t, .F21t, .F23x, .F23x, .F23x, .F23x, .F23x, .F23x, .F23x, .F23x, .F23x, .F23x,
+    .F23x, .F23x, .F23x, .F23x, .F22c, .F22c, .F22c, .F22c, .F22c, .F22c, .F22c, .F22c,
+    .F22c, .F22c, .F22c, .F22c, .F22c, .F22c, .F21c, .F21c, .F21c, .F21c, .F21c, .F21c,
+    .F21c, .F21c, .F21c, .F21c, .F21c, .F21c, .F21c, .F21c, .F35c, .F35c, .F35c, .F35c,
+    .F35c, .F3rc, .F3rc, .F3rc, .F3rc, .F3rc, .F12x, .F12x, .F12x, .F12x, .F12x, .F12x,
+    .F12x, .F12x, .F12x, .F12x, .F12x, .F12x, .F12x, .F12x, .F12x, .F12x, .F12x, .F12x,
+    .F12x, .F12x, .F12x, .F23x, .F23x, .F23x, .F23x, .F23x, .F23x, .F23x, .F23x, .F23x,
+    .F23x, .F23x, .F23x, .F23x, .F23x, .F23x, .F23x, .F23x, .F23x, .F23x, .F23x, .F23x,
+    .F23x, .F23x, .F23x, .F23x, .F23x, .F23x, .F23x, .F23x, .F23x, .F23x, .F23x, .F12x,
+    .F12x, .F12x, .F12x, .F12x, .F12x, .F12x, .F12x, .F12x, .F12x, .F12x, .F12x, .F12x,
+    .F12x, .F12x, .F12x, .F12x, .F12x, .F12x, .F12x, .F12x, .F12x, .F12x, .F12x, .F12x,
+    .F12x, .F12x, .F12x, .F12x, .F12x, .F12x, .F12x, .F22s, .F22s, .F22s, .F22s, .F22s,
+    .F22s, .F22s, .F22s, .F22b, .F22b, .F22b, .F22b, .F22b, .F22b, .F22b, .F22b, .F22b,
+    .F22b, .F22b, .F22c, .F22c, .F21c, .F21c, .F22c, .F22c, .F22c, .F21c, .F21c, .F20bc,
+    .F35mi, .F3rmi, .F35c, .F3rc, .F10x, .F10x, .F22cs, .F22cs, .F22cs, .F22cs, .F22cs, .F22cs,
+    .F22cs, .F22cs, .F22cs, .F22cs, .F22cs, .F22cs, .F22cs, .F22cs, .F35ms, .F3rms, .F35ms, .F3rms,
+    .F22c, .F21c, .F21c, .PackedSwitchPayload, .SparseSwitchPayload, .ArrayPayload, .F45cc, .F4rcc, .F35c, .F3rc, .F21c, .F21c,
+]
+
+priv const OPCODE_REFERENCES: [ReferenceKind; 264] = [
+    .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None,
+    .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None,
+    .None, .None, .String, .String, .Type, .None, .None, .Type, .Type, .None, .Type, .Type,
+    .Type, .Type, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None,
+    .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None,
+    .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None,
+    .None, .None, .None, .None, .Field, .Field, .Field, .Field, .Field, .Field, .Field, .Field,
+    .Field, .Field, .Field, .Field, .Field, .Field, .Field, .Field, .Field, .Field, .Field, .Field,
+    .Field, .Field, .Field, .Field, .Field, .Field, .Field, .Field, .Method, .Method, .Method, .Method,
+    .Method, .Method, .Method, .Method, .Method, .Method, .None, .None, .None, .None, .None, .None,
+    .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None,
+    .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None,
+    .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None,
+    .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None,
+    .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None,
+    .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None,
+    .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None,
+    .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None,
+    .None, .None, .Field, .Field, .Field, .Field, .Field, .Field, .Field, .Field, .Field, .None,
+    .None, .None, .Method, .Method, .None, .None, .None, .None, .None, .None, .None, .None,
+    .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None,
+    .Field, .Field, .Field, .None, .None, .None, .Method, .Method, .CallSite, .CallSite, .MethodHandle, .MethodProto,
+]

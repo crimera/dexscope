@@ -1,0 +1,87 @@
+namespace dexscope
+
+priv const USAGE: str = r#"Usage: dexscope [--json] COMMAND [OPTIONS]
+
+Commands:
+  search-classes APK [--prefix PREFIX] [--query TEXT] [--super CLASS]
+                 [--implements INTERFACE] [--name TEXT] [--limit N] [--table]
+  search-classes [--apk APK ...] [--prefix PREFIX] [--query TEXT] [--super CLASS]
+                 [--implements INTERFACE] [--name TEXT] [--limit N] [--table]
+  inspect-class APK CLASS [--methods|--fields] [--filter TEXT] [--limit N]
+  inspect-class [--apk APK ...] CLASS [--methods|--fields] [--filter TEXT] [--limit N] [--table]
+  smali APK CLASS [--color auto|always|never] (alias: dump-class)
+  smali --apk APK CLASS [--color auto|always|never]
+      auto (default) highlights only on a terminal; redirected output remains plain smali
+  manifest APK [--activities|--services|--receivers|--schemes|--package|--xml] [--table]
+           [--action ACTION] [--scheme SCHEME] [--query TEXT]
+  manifest [--apk APK ...] [--activities|--services|--receivers|--schemes|--package|--xml]
+           [--action ACTION] [--scheme SCHEME] [--query TEXT]
+  inspect-method APK METHOD [--around-offset OFFSET] [--limit N] [--all] [--out FILE] [--table]
+  inspect-method [--apk APK ...] METHOD [--around-offset OFFSET] [--limit N] [--all] [--out FILE]
+                 [-p|--pattern TEXT] [-C|--context N] [--filter TEXT] [--enum-cases]
+  inspect-method APK METHOD --mode register_provider|sound [--at-index N]
+                 [--at-offset OFFSET] [--exclude-registers vN,vM] [--simulate-alloc K] [--liveness]
+  diff APK1 APK2 METHOD              (compare original vs patched methods)
+  map OLD_APK NEW_APK CLASS|CLASS->MEMBER [...] [--members]
+       What classes, fields and methods of one version are called in another (exits 1 if one
+       is not mapped). A name that both versions have is often another class in each.
+  map OLD_APK NEW_APK --all [--package PREFIX] [--cursor N]   (tab-separated table of all classes)
+  anchors APK (--string TEXT|--method METHOD|--int VALUE|--type CLASS) [--limit N] [--cursor N] [--table]
+  anchors [--apk APK ...] (--string TEXT|--method METHOD|--int VALUE|--type CLASS) [--limit N] [--cursor N]
+  find APK "TEXT" [--exact] [--limit N]
+       UI text to code: matching @string resources, the XML that uses them, and the methods
+       that load those ids (or const-string the text). Default is a case-insensitive substring;
+       --exact is case-sensitive equality. --limit caps resource hits (default 20).
+  find [--apk APK ...] "TEXT" [--exact] [--limit N]
+  xref APK TARGET [--direction in|out] [--kind method|field|type|all|string]
+       [--opcode OPCODE[,OPCODE...]] [--package PREFIX] [--offset OFFSET] [--limit N]
+       [--depth N]   (caller tree, 2-6 levels with entry labels; method/field targets, direction in)
+  xref [--apk APK ...] TARGET [--direction in|out] [--kind method|field|type|all|string]
+       [--opcode OPCODE[,OPCODE...]] [--package PREFIX] [--offset OFFSET] [--limit N]
+  check-stability TARGET APK [APK ...] [--kind string|type|method|integer]
+  dry-run APK [APK ...] [--class CLASS] [--name NAME] [--return TYPE]
+           [--param TYPE ...] [--string TEXT ...] [--access FLAG ...]
+           [--opcode OPCODE ...] [--call METHOD ...] [--field FIELD ...]
+           [--called-by METHOD ...] [--filter KEY=VALUE,... ...] [--fingerprint JSON|FILE]
+           [--limit N] [--table] [--explain]
+  registers APK METHOD [--param INDEX] [--value OVERRIDE]
+           [--mode register_provider|sound] [--at-index N] [--at-offset OFFSET]
+           [--exclude-registers vN,vM] [--simulate-alloc K] [--liveness]
+  enum APK CLASS [--table]
+  trace-arg APK METHOD (--at-offset OFFSET|--at-index N) --reg vN [--table]
+  ctor-fields APK CLASS [--table]
+  grep-insns APK --package PREFIX --pattern REGEX [--class-filter TEXT]
+              [--method-name NAME] [--limit N] [--allow-broad] [--table]
+  grep-insns [--apk APK ...] --package PREFIX --pattern REGEX
+              [--class-filter TEXT] [--method-name NAME] [--limit N] [--allow-broad]
+  data-class APK CLASS [--table]
+  res APK QUERY [QUERY ...] [--table]
+  res values APK RESOURCE [--flatten]
+  res refs APK RESOURCE
+  res search APK VALUE [--type TYPE]
+  res values|refs|search [--apk APK ...] RESOURCE_OR_VALUE [--flatten] [--type TYPE]
+  verify-hook PATCHED_APK METHOD --expect REGEX [--expect REGEX ...] [--at-index N]
+  stack APK [FILE|-]                 (reads stdin when FILE is omitted or '-'; companion to diff)
+  color APK COLOR [--limit N] [--table]
+  verify-method APK METHOD [--table]
+  verify-class APK CLASS [--table]
+  verify-diff APK1 APK2 [--table]
+  churn APK -o OUT_APK --mode MODE[,MODE...] [--mode MODE ...] [--scope PREFIX ...]
+        [--touched-from BASELINE_PATCHED_APK] [--seed N] [--repack-to PACKAGE] [--map FILE]
+        (modes: names, members, repack, append-i, prepend-param, swap, hoist, decoy, nop, outline;
+         presets: strict = names,append-i,hoist,decoy,outline; stress = strict,swap,prepend-param)
+  hook-diff BASELINE_PATCHED_APK CHURNED_PATCHED_APK --map FILE [--hook-prefix PREFIX]
+        [--exclude-hook PREFIX ...] [--limit N]   (exits 1 on missing calls, clobbered reads,
+        or arguments with another origin)
+  test-patch --patch FILE --apk APK
+  index stats|list|verify|gc|prewarm
+  daemon status|start|stop|restart|trim|logs [--tail N]
+  ping
+  server [--socket PATH] [--idle-timeout MINUTES] [--persistent]
+
+inspect-method --all bypasses paging; --out FILE implies --all and writes the
+listing instead of printing it. Offset options accept decimal or 0x-prefixed
+hexadecimal DEX code-unit offsets.
+"#
+
+priv const SERVER_USAGE: str = "Usage: dexscope server [--socket PATH] [--idle-timeout MINUTES] [--max-cached-apks N] [--max-index-bytes BYTES] [--persistent]\n"

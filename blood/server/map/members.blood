@@ -1,0 +1,382 @@
+namespace server
+
+// Maps the fields and methods of a class whose partner is known.
+
+/// The most classes whose code is asked where it uses the members of a class. Of more, some are picked at even steps.
+priv const MAX_MEMBER_USERS: u64 = 200
+/// The most pairs of members with the same signature that are compared.
+priv const MAX_MEMBER_PAIRS: u64 = 250000
+/// Of this many members with the same signature the code is compared.
+priv const MAX_MEMBER_GROUP: u64 = 400
+
+/// What became of a member. Members are positions in `map_fields` and `Side.class_methods`. `moved` is set for a method
+/// that is now in another class, with that class.
+pub struct MemberMatch { pub old: u32, pub new: Option<u32>, pub moved: Option<(u32, u32)>, pub level: MapLevel, pub reason: str, pub others: Vec<u32> }
+
+pub struct MemberMatches { pub fields: Vec<MemberMatch>, pub methods: Vec<MemberMatch> }
+
+/// How often code in the same place uses an old and a new member.
+@derive(Copy)
+priv struct MemberVote { x: u32, y: u32, count: u32 }
+
+/// The votes for the fields and the methods of two classes, and those for methods of other classes.
+priv struct MemberVotes { fields: Vec<MemberVote>, methods: Vec<MemberVote>, away: Vec<AwayVote> }
+
+@derive(Copy)
+priv struct AwayVote { x: u32, class: u32, y: u32, count: u32 }
+
+/// What is compared of a member. `label` is a field's original name, or zero. Members of different `group` do not
+/// belong together.
+@derive(Copy)
+priv struct MemberLook { group: u64, label: u64, color: u64, at: u32, named: bool }
+
+priv struct MemberIndex { fields: Map<u64, u32>, methods: Map<u64, u32> }
+
+priv fn member_index(a: Apk, s: Side, class: u32) -> MemberIndex {
+    let out = MemberIndex { fields: Map.new<u64, u32>(), methods: Map.new<u64, u32>() }
+    let c = s.classes[class.to_u64()]
+    let v = a.dex(c)
+    let fields = map_fields(v, a.class(c))
+    for i in 0..fields.len() { out.fields.insert(field_key(v, fields[i].id), i.to_u32()) }
+    let methods = s.class_methods(class)
+    for i in 0..methods.len() { out.methods.insert(hash_of(v.signature(methods[i].id)), i.to_u32()) }
+    out
+}
+
+priv fn field_key(v: view.Dex, id: u32) -> u64 {
+    let f = v.field(id)
+    mix(hash_of(v.string_bytes(f.name)), hash_of(v.type_bytes(f.ty)))
+}
+
+/// The member of `class` that a token refers to, and whether it is a method.
+priv fn MemberIndex.at(i: MemberIndex, v: view.Dex, p: MapPools, class: u32, site: MapSite) -> Option<(bool, u32)> {
+    if site.kind == REF_FIELD && p.class(v.field(site.id).class) == class {
+        if i.fields.lookup(field_key(v, site.id)) is .Some(n) { return .Some((false, n)) }
+    }
+    if site.kind == REF_METHOD && p.class(v.method(site.id).class) == class {
+        if i.methods.lookup(hash_of(v.signature(site.id))) is .Some(n) { return .Some((true, n)) }
+    }
+    .None
+}
+
+/// Which members the code of this class and of its users has in the same places. `y` is `NONE` if the class has no
+/// partner.
+priv fn Pairing.member_votes(p: Pairing, a: Apk, b: Apk, x: u32, y: u32, users: [u32], stop: Deadline) -> MemberVotes
+needs { std.sys.Clock } fails { TimedOut } {
+    let ix = member_index(a, p.old, x)
+    let iy = if y == NONE { MemberIndex { fields: Map.new(), methods: Map.new() } } else { member_index(b, p.new, y) }
+    let away: Map<(u32, u32, u32), u32> = Map.new()
+    let fields: Map<(u32, u32), u32> = Map.new()
+    let methods: Map<(u32, u32), u32> = Map.new()
+    let (bx, by) = (MapBody.new(), MapBody.new())
+    bx.with_sites = true
+    by.with_sites = true
+    let sources: Vec<u32> = [x]
+    let count = std.num.min(users.len(), MAX_MEMBER_USERS)
+    for i in 0..count { if users[i * users.len() / count] != x { sources.push(users[i * users.len() / count]) } }
+    for source in sources {
+        let target = p.forth[source.to_u64()]
+        if target == NONE { continue }
+        let (cx, cy) = (p.old.classes[source.to_u64()], p.new.classes[target.to_u64()])
+        for m in p.pair_methods(a, b, source, target, mut bx) {
+            stop.check("comparing members")?
+            if !p.read(a, source, p.old.class_methods(source)[m.x.to_u64()], false, mut bx) { continue }
+            if !p.read(b, target, p.new.class_methods(target)[m.y.to_u64()], true, mut by) { continue }
+            for (i, k) in common_tokens(bx.tokens, by.tokens) {
+                if bx.sites[i.to_u64()].kind == 0 { continue }
+                let .Some((is_method, mx)) = ix.at(a.dex(cx), p.old.pools[cx.entry.to_u64()], x, bx.sites[i.to_u64()]) else { continue }
+                if is_method && by.sites[k.to_u64()].kind == REF_METHOD {
+                    let id = by.sites[k.to_u64()].id
+                    let class = p.new.pools[cy.entry.to_u64()].class(b.dex(cy).method(id).class)
+                    if class != y && class != NONE {
+                        if method_number(b, p.new, class, b.dex(cy).signature(id)) is .Some(my) { away.insert((mx, class, my), (away.lookup((mx, class, my)) ?? 0) + 1) }
+                        continue
+                    }
+                }
+                let .Some((other, my)) = iy.at(b.dex(cy), p.new.pools[cy.entry.to_u64()], y, by.sites[k.to_u64()]) else { continue }
+                if other != is_method { continue }
+                if is_method { methods.insert((mx, my), (methods.lookup((mx, my)) ?? 0) + 1) } else { fields.insert((mx, my), (fields.lookup((mx, my)) ?? 0) + 1) }
+            }
+        }
+    }
+    let out = MemberVotes { fields: member_list(fields), methods: member_list(methods), away: [] }
+    away.for_each { key, count => out.away.push(AwayVote { x: key.0, class: key.1, y: key.2, count }) }
+    out
+}
+
+/// The position of a method among those its class defines.
+priv fn method_number(a: Apk, s: Side, class: u32, signature: str) -> Option<u32> {
+    let v = a.dex(s.classes[class.to_u64()])
+    let methods = s.class_methods(class)
+    for i in 0..methods.len() { if v.signature(methods[i].id) == signature { return .Some(i.to_u32()) } }
+    .None
+}
+
+priv fn member_list(counts: Map<(u32, u32), u32>) -> Vec<MemberVote> {
+    let out: Vec<MemberVote> = []
+    counts.for_each { key, count => out.push(MemberVote { x: key.0, y: key.1, count }) }
+    out
+}
+
+/// The classes of the app in a type or signature, as what they belong to. Two members can only belong together when these
+/// are the same.
+priv fn Pairing.member_types(p: Pairing, classes: [u32], new: bool) -> u64 {
+    let h: u64 = 9
+    for c in classes { if c != NONE { h = mix(h, p.label(c, new)) } }
+    h
+}
+
+priv fn Pairing.field_looks(p: Pairing, a: Apk, class: u32, new: bool, names: Option<ClassNames>) -> Vec<MemberLook> {
+    let s: view Side = if new { p.new } else { p.old }
+    let c = s.classes[class.to_u64()]
+    let v = a.dex(c)
+    let pools: view MapPools = s.pools[c.entry.to_u64()]
+    let out: Vec<MemberLook> = []
+    for f in map_fields(v, a.class(c)) {
+        let label: u64 = 0
+        if names is .Some(n) { if n.field(f.id) is .Some(known) { label = hash_of(known.label) } }
+        let id = v.field(f.id)
+        out.push(MemberLook {
+            group: field_shape(v, pools, f, p.blind), label, color: p.member_types([pools.class(id.ty)], new), at: out.len().to_u32(),
+            named: !p.blind && is_kept_member(v.string_bytes(id.name)),
+        })
+    }
+    out
+}
+
+priv fn Pairing.method_looks(p: Pairing, a: Apk, class: u32, new: bool) -> Vec<MemberLook> needs { std.sys.Clock } {
+    let s: view Side = if new { p.new } else { p.old }
+    let c = s.classes[class.to_u64()]
+    let v = a.dex(c)
+    let out: Vec<MemberLook> = []
+    let body = MapBody.new()
+    for m in s.class_methods(class) {
+        out.push(MemberLook { group: m.key, label: 0, color: p.method_color(a, class, m, new, mut body), at: out.len().to_u32(), named: is_kept_member(v.string_bytes(v.method(m.id).name)) })
+    }
+    out
+}
+
+/// What speaks for two members. The order of the fields is the order of their weight.
+@derive(Copy)
+priv struct MemberCase { y: u32, label: bool, votes: u32, color: bool, same: bool, telling: bool, likeness: u32 }
+
+pub fn MemberCase.rank(c: MemberCase) -> u64 {
+    (if c.label { 1000000000u64 } else { 0 }) + std.num.min(c.votes, 100000).to_u64() * 1000 + (if c.color { 400u64 } else { 0 }) + (if c.same { 200u64 } else { 0 }) + c.likeness.to_u64()
+}
+
+pub fn MemberCase.reason(c: MemberCase, lone: bool, named: bool, method: bool) -> str {
+    let parts: Vec<str> = []
+    if c.label { parts.push("same original name") }
+    if named { parts.push("kept its name") }
+    if c.votes > 0 { parts.push("used in the same place ${plural(c.votes.to_u64(), "time")}") }
+    if method && c.same { parts.push("same code") } else if method && c.likeness > 0 { parts.push("${c.likeness}% same code") }
+    if lone && !named { parts.push(if method { "only one with this signature" } else { "only one of this type" }) }
+    if parts.len() == 0 { "nothing tells it from others with the same ${if method { "signature" } else { "type" }}" } else { std.text.join(parts, ", ") }
+}
+
+/// Pairs members by what speaks for them. `compare` is `Pairing.same_part`.
+priv fn match_members(
+    xs: [MemberLook], ys: [MemberLook], votes: [MemberVote], method: bool, compare: |u32, u32| -> SamePart from {},
+) -> Vec<MemberMatch> {
+    let known: Map<(u32, u32), u32> = Map.new()
+    for v in votes { known.insert((v.x, v.y), v.count) }
+    let groups: Map<u64, Vec<u32>> = Map.new()
+    for y in ys {
+        let list = groups.remove(y.group) ?? []
+        list.push(y.at)
+        groups.insert(y.group, move list)
+    }
+    let sizes: Map<u64, u32> = Map.new()
+    for x in xs { sizes.insert(x.group, (sizes.lookup(x.group) ?? 0) + 1) }
+    let cases: Vec<Vec<MemberCase>> = []
+    let work: u64 = 0
+    // The best that each new member has, and how many have that.
+    let back = Vec.filled<(u64, u32)>(ys.len(), (0, 0))
+    for x in xs {
+        let list: Vec<MemberCase> = []
+        if groups.get_view(x.group) is .Some(options) {
+            work = work + options.len()
+            let close = options.len() * (sizes.lookup(x.group) ?? 0).to_u64() <= MAX_MEMBER_GROUP
+            for y in options {
+                let other = ys[y.to_u64()]
+                if work > MAX_MEMBER_PAIRS { break }
+                if x.label != 0 && other.label != 0 && x.label != other.label { continue }
+                let part = if method && close { compare(x.at, y) } else { NOTHING_SAME }
+                let c = MemberCase { y, label: x.label != 0 && x.label == other.label, votes: known.lookup((x.at, y)) ?? 0, color: x.color == other.color, same: part.all, telling: part.telling, likeness: part.percent }
+                let (best, count) = back[y.to_u64()]
+                if c.rank() > best { back[y.to_u64()] = (c.rank(), 1) } else if c.rank() == best { back[y.to_u64()] = (best, count + 1) }
+                list.push(c)
+            }
+        }
+        list.sort_by { (p: MemberCase, q: MemberCase) -> std.Ordering => if p.rank() == q.rank() { p.y.cmp(q.y) } else { q.rank().cmp(p.rank()) } }
+        cases.push(move list)
+    }
+    let out: Vec<MemberMatch> = []
+    for i in 0..xs.len() {
+        let others: Vec<u32> = []
+        for c in cases[i] { if others.len() < MAX_LISTED_CANDIDATES { others.push(c.y) } }
+        if cases[i].len() == 0 {
+            out.push(MemberMatch { old: xs[i].at, new: .None, moved: .None, level: .Unsure, reason: if method { "no method with this signature" } else { "no field of this type" }, others })
+            continue
+        }
+        let c = cases[i][0]
+        let (best, count) = back[c.y.to_u64()]
+        let lone = cases[i].len() == 1 && (sizes.lookup(xs[i].group) ?? 0) == 1
+        let first = best == c.rank() && count == 1 && (cases[i].len() == 1 || cases[i][1].rank() < c.rank())
+        let rival: u32 = if cases[i].len() > 1 { cases[i][1].votes } else { 0 }
+        let level: MapLevel = .Unsure
+        if first {
+            if c.label || (xs[i].named && lone) || (lone && c.color && (!method || c.same)) || (c.votes > 0 && rival == 0 && (c.color || c.votes > 1)) || (c.same && c.color && c.telling) {
+                level = .Certain
+            } else if lone || (c.votes > rival * 4) || (c.same && c.color) || (c.likeness >= 70 && c.likeness >= (if cases[i].len() > 1 { cases[i][1].likeness } else { 0 }) + 20) {
+                level = .Likely
+            }
+        }
+        out.push(MemberMatch {
+            old: xs[i].at, new: if level == .Unsure { .None } else { .Some(c.y) }, moved: .None, level,
+            reason: if first { c.reason(lone, xs[i].named, method) } else if method { "several methods look the same" } else { "several fields look the same" },
+            others: if level == .Unsure { others } else { [] },
+        })
+    }
+    out
+}
+
+priv const MAX_LISTED_CANDIDATES: u64 = 5
+
+/// What became of every member of the old class `x`, whose partner is `y`, or `NONE`. `sure` says whether the pair is
+/// certain.
+pub fn Pairing.members(p: Pairing, a: Apk, b: Apk, x: u32, y: u32, users: [u32], sure: bool, stop: Deadline) -> MemberMatches needs { std.sys.Clock } fails { TimedOut } {
+    let votes = p.member_votes(a, b, x, y, users, stop)?
+    let out = MemberMatches { fields: [], methods: [] }
+    if y == NONE {
+        for i in 0..p.old.class_methods(x).len() {
+            out.methods.push(MemberMatch { old: i.to_u32(), new: .None, moved: .None, level: .Unsure, reason: "its class is not mapped", others: [] })
+        }
+    } else {
+        let (nx, ny): (Option<ClassNames>, Option<ClassNames>) = if p.blind { (.None, .None) } else { (.Some(a.class_names(p.old.classes[x.to_u64()])), .Some(b.class_names(p.new.classes[y.to_u64()]))) }
+        out.fields = match_members(p.field_looks(a, x, false, nx), p.field_looks(b, y, true, ny), votes.fields, false, { _, _ => NOTHING_SAME })
+        out.methods = match_members(p.method_looks(a, x, false), p.method_looks(b, y, true), votes.methods, true, { i, k => p.same_part(a, b, (x, i), (y, k)) })
+        if !sure {
+            // A member is no surer than its class.
+            for i in 0..out.fields.len() { if out.fields[i].level == .Certain { out.fields[i].level = .Likely } }
+            for i in 0..out.methods.len() { if out.methods[i].level == .Certain { out.methods[i].level = .Likely } }
+        }
+        p.other_signatures(a, b, x, y, mut out.methods)
+    }
+    for i in 0..out.methods.len() {
+        if out.methods[i].new.is_none() { p.follow(a, b, x, votes.away, mut out.methods[i]) }
+        stop.check("following methods")?
+    }
+    out
+}
+
+/// The least code, in tokens, that tells a method by itself.
+priv const MIN_TELLING_CODE: u64 = 12
+
+/// Pairs methods whose signature changed: R8 adds and drops parameters, and turns methods static. Each must be the one
+/// whose code is most like the other's, well before the next.
+pub fn Pairing.other_signatures(p: Pairing, a: Apk, b: Apk, x: u32, y: u32, mut methods: Vec<MemberMatch>) needs { std.sys.Clock } {
+    let (xs, ys) = (p.old.class_methods(x), p.new.class_methods(y))
+    let free = Vec.filled<bool>(ys.len(), true)
+    for m in methods { if m.new is .Some(k) { free[k.to_u64()] = false } }
+    let open: Vec<u32> = []
+    let options: Vec<u32> = []
+    for m in methods { if m.new.is_none() && m.others.len() == 0 && xs[m.old.to_u64()].code != 0 { open.push(m.old) } }
+    for k in 0..ys.len() { if free[k] && ys[k].code != 0 { options.push(k.to_u32()) } }
+    if open.len() * options.len() > MAX_MEMBER_GROUP { return }
+    let scores = Vec.filled<u32>(open.len() * options.len(), 0)
+    for i in 0..open.len() {
+        for k in 0..options.len() {
+            let (vx, vy) = (a.dex(p.old.classes[x.to_u64()]), b.dex(p.new.classes[y.to_u64()]))
+            // A kept name does not become another one.
+            let (nx, ny) = (vx.string(vx.method(xs[open[i].to_u64()].id).name), vy.string(vy.method(ys[options[k].to_u64()].id).name))
+            if nx != ny && (is_kept_member(nx) || is_kept_member(ny)) { continue }
+            if p.code_size(a, x, open[i]) >= MIN_TELLING_CODE { scores[i * options.len() + k] = p.same_part(a, b, (x, open[i]), (y, options[k])).percent }
+        }
+    }
+    for i in 0..open.len() {
+        for k in 0..options.len() {
+            let score = scores[i * options.len() + k]
+            if score < 60 { continue }
+            let next: u32 = 0
+            for j in 0..options.len() { if j != k { next = std.num.max(next, scores[i * options.len() + j]) } }
+            for j in 0..open.len() { if j != i { next = std.num.max(next, scores[j * options.len() + k]) } }
+            if next + 20 > score { continue }
+            let at = open[i].to_u64()
+            methods[at].new = .Some(options[k])
+            methods[at].level = .Likely
+            methods[at].reason = "$score% same code, with another signature"
+        }
+    }
+}
+
+/// How many tokens the code of an old method has.
+pub fn Pairing.code_size(p: Pairing, a: Apk, class: u32, method: u32) -> u64 needs { std.sys.Clock } {
+    let body = MapBody.new()
+    if p.read(a, class, p.old.class_methods(class)[method.to_u64()], false, mut body) { body.tokens.len() } else { 0 }
+}
+
+/// Finds a method that is now in another class: where its callers call it, or else by its code.
+pub fn Pairing.follow(p: Pairing, a: Apk, b: Apk, x: u32, votes: [AwayVote], mut m: MemberMatch) needs { std.sys.Clock } {
+    let v = a.dex(p.old.classes[x.to_u64()])
+    // A constructor stays in its class.
+    if v.string(v.method(p.old.class_methods(x)[m.old.to_u64()].id).name).starts_with("<") { return }
+    let telling = p.code_size(a, x, m.old) >= MIN_TELLING_CODE
+    let all: u32 = 0
+    let best = AwayVote { x: 0, class: NONE, y: 0, count: 0 }
+    for v in votes {
+        if v.x != m.old { continue }
+        all = all + v.count
+        if v.count > best.count { best = v }
+    }
+    if best.class != NONE && best.count * 5 >= all * 4 {
+        let SamePart { percent: likeness, all: same, .. } = p.same_part(a, b, (x, m.old), (best.class, best.y))
+        if !p.types_agree((x, m.old), (best.class, best.y)) { return }
+        if (same && (telling || best.count > 1)) || (likeness >= 50 && telling) {
+            m.moved = .Some((best.class, best.y))
+            m.level = if same && telling { .Certain } else { .Likely }
+            m.reason = "moved to another class, ${if same { "same code" } else { "$likeness% same code" }}, used in the same place ${plural(best.count.to_u64(), "time")}"
+        }
+        return
+    }
+    if best.class != NONE || !telling { return }
+    let hash = p.old.class_methods(x)[m.old.to_u64()].hash
+    let twins: u64 = 0
+    for o in p.old.methods { if o.hash == hash { twins = twins + 1 } }
+    let found: Vec<u64> = []
+    for i in 0..p.new.methods.len() { if p.new.methods[i].hash == hash { found.push(i) } }
+    if twins != 1 || found.len() != 1 { return }
+    let (class, at) = p.new.owner_of(found[0].to_u32())
+    if !p.types_agree((x, m.old), (class, at)) { return }
+    m.moved = .Some((class, at))
+    m.level = .Likely
+    m.reason = "moved to another class, same code, found once in both"
+}
+
+/// Whether no class in the signature of an old method has another partner than the one in the same place of a new one.
+pub fn Pairing.types_agree(p: Pairing, old: (u32, u32), new: (u32, u32)) -> bool {
+    let (x, y) = (p.old.named_classes(old.0, old.1), p.new.named_classes(new.0, new.1))
+    if x.len() != y.len() { return false }
+    for i in 0..x.len() { if p.forth[x[i].to_u64()] != NONE && p.forth[x[i].to_u64()] != y[i] { return false } }
+    true
+}
+
+/// How much of the code of two methods is the same, in percent, whether all of it is, and whether there is enough of it
+/// to tell a method.
+@derive(Copy)
+priv struct SamePart { percent: u32, all: bool, telling: bool }
+
+priv const NOTHING_SAME: SamePart = SamePart { percent: 0, all: false, telling: false }
+
+/// Compares two methods, each a class and a position in it.
+pub fn Pairing.same_part(p: Pairing, a: Apk, b: Apk, old: (u32, u32), new: (u32, u32)) -> SamePart needs { std.sys.Clock } {
+    let (x, y) = (old.0, new.0)
+    let (mx, my) = (p.old.class_methods(x)[old.1.to_u64()], p.new.class_methods(y)[new.1.to_u64()])
+    let (bx, by) = (MapBody.new(), MapBody.new())
+    if !p.read(a, x, mx, false, mut bx) || !p.read(b, y, my, true, mut by) { return NOTHING_SAME }
+    let telling = bx.tokens.len() >= MIN_TELLING_CODE
+    if mx.hash == my.hash { return SamePart { percent: 100, all: true, telling } }
+    let all = bx.tokens.len() + by.tokens.len()
+    if all == 0 { return NOTHING_SAME }
+    SamePart { percent: (common_tokens(bx.tokens, by.tokens).len() * 200 / all).to_u32(), all: false, telling }
+}

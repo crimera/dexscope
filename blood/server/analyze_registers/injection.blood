@@ -1,0 +1,657 @@
+namespace server
+
+const FOUR_BIT_MAX: u32 = 15
+const EIGHT_BIT_MAX: u32 = 255
+const MAX_OVERRIDE_LENGTH: u64 = 64
+const COMPOSE_CHANGED_PER_MASK: u64 = 10
+const COMPOSE_DEFAULTS_PER_MASK: u64 = 31
+const DEFAULTS_PER_MASK: u64 = 32
+
+/// How to override a parameter at the start of a method: where the parameters are, which registers
+/// are safe to use, the masks that Kotlin adds for default arguments, and the code to insert.
+pub fn injection_report(ctx: Ctx, args: Args, class: str, signature: str) -> Answer needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+    let apk = args.required_string(["apk"])?
+    let target = register_int(args, "target_param_index")?
+    let value = args.optional_string(["override_value"])? ?? args.optional_string(["override"])? ?? "0x0"
+    let millis = register_int(args, "timeout_millis")? ?? 30000
+    check_injection(class, signature, target, millis, value)?
+    let q = Injection { apk, class: class.clone(), signature: signature.clone(), target, value }
+    ctx.repo.with_apk(q.apk) { a => try injection_answer(a, q) }?
+}
+
+priv struct Injection { apk: str, class: str, signature: str, target: Option<i32>, value: str }
+
+priv fn check_injection(class: str, signature: str, target: Option<i32>, millis: i32, value: str) -> () fails { Failure } {
+    let code = "INVALID_ARGUMENT"
+    if !is_valid_class_descriptor(class) {
+        fail failure(
+            code, "class_descriptor must be a valid class descriptor.", "Use a descriptor such as Lcom/example/Renderer;.",
+        )
+    }
+    if !is_full_method_signature(signature) {
+        fail failure(
+            code, "method_signature must use name(parameter-descriptors)return-descriptor format.",
+            "Use an exact signature such as render(Landroid/content/Context;)V.",
+        )
+    }
+    if (target ?? 0) < 0 {
+        fail failure(
+            code, "target_param_index must be non-negative.", "Provide a zero-based parameter index or omit target_param_index.",
+        )
+    }
+    if millis < 1 || millis > 120000 {
+        fail failure(
+            code, "timeout_millis must be between 1 and 120000.",
+            "Use a positive bounded timeout or omit timeout_millis for the default.",
+        )
+    }
+    let recovery = "Use a value such as 0x0, 0x1, or null."
+    if value == "" || utf16_len(value) > MAX_OVERRIDE_LENGTH {
+        fail failure(code, "override_value must be a non-empty string no longer than $MAX_OVERRIDE_LENGTH characters.", recovery)
+    }
+    if value != "null" && parse_integer_literal(value).is_none() {
+        fail failure(code, "override_value must be null or a signed decimal/hex integer literal.", recovery)
+    }
+}
+
+/// A signed decimal or `0x` literal that fits 64 bits.
+pub fn parse_integer_literal(text: str) -> Option<i64> {
+    let negative = text.starts_with("-")
+    let at: u64 = if negative || text.starts_with("+") { 1 } else { 0 }
+    let radix: u64 = 10
+    if text.len() > at + 2 && text.byte(at) == '0' && (text.byte(at + 1) == 'x' || text.byte(at + 1) == 'X') {
+        radix = 16
+        at = at + 2
+    }
+    if at == text.len() || text.len() > MAX_OVERRIDE_LENGTH { return .None }
+    let limit: u64 = if negative { 0x8000000000000000 } else { 0x7fffffffffffffff }
+    let total: u64 = 0
+    for i in at..text.len() {
+        let b = text.byte(i) | 0x20
+        let digit: u64 = if text.byte(i) >= '0' && text.byte(i) <= '9' { (text.byte(i) - '0').to_u64() }
+            else if b >= 'a' && b <= 'f' { (b - 'a').to_u64() + 10 } else { 99 }
+        if digit >= radix || total > (limit - digit) / radix { return .None }
+        total = total * radix + digit
+    }
+    .Some(if !negative { total.to_i64() } else if total == limit { std.i64.MIN } else { -(total.to_i64()) })
+}
+
+priv fn layout_ambiguous(q: Injection, detail: str) -> Failure {
+    failure(
+        "REGISTER_LAYOUT_AMBIGUOUS", "Could not verify registers for '${q.class}->${q.signature}': $detail",
+        "Use a readable APK with a valid DEX register layout, then retry analysis.",
+    )
+}
+
+priv fn compose_ambiguous(q: Injection, detail: str) -> Failure {
+    failure(
+        "COMPOSE_LAYOUT_AMBIGUOUS", "Could not verify Compose parameters for '${q.class}->${q.signature}': $detail",
+        "Use a method with a complete Composer, changed-mask, and default-mask layout.",
+    )
+}
+
+/// A parameter or the receiver, by its `p` number and its first register.
+priv struct Placed { alias: u32, register: u32, descriptor: str }
+
+priv fn injection_answer(a: Apk, q: Injection) -> Answer fails { Failure } {
+    let (class, signature) = (q.class.clone(), q.signature.clone())
+    let found = a.find(class)
+    if found.len() == 0 {
+        fail failure(
+            "CLASS_NOT_FOUND", "Class '$class' was not found in APK '${q.apk}'.",
+            "Use the exact class value returned by search_anchors.",
+        )
+    }
+    if found.len() > 1 {
+        fail failure(
+            "CLASS_AMBIGUOUS", "Class '$class' appears in multiple DEX entries in APK '${q.apk}'.",
+            "Use an APK with one definition for the requested class.",
+        )
+    }
+    let slots = slots_named(a, found[0], signature)?
+    if slots.len() == 0 {
+        fail failure(
+            "METHOD_NOT_FOUND", "Method '$signature' was not found in class '$class'.",
+            "Use the exact class and method values returned by search_anchors.",
+        )
+    }
+    if slots.len() > 1 {
+        fail failure(
+            "METHOD_AMBIGUOUS", "Multiple methods with signature '$signature' were found in class '$class'.",
+            "Use a well-formed APK with unique method signatures.",
+        )
+    }
+    if !slots[0].has_bytecode() {
+        fail failure(
+            "METHOD_NO_IMPLEMENTATION", "Method '$signature' in class '$class' has no inspectable bytecode implementation.",
+            "Choose a concrete, non-native method with a DEX code item.",
+        )
+    }
+    let v = a.dex(found[0])
+    let body = Body.read(v, slots[0].code)?
+    let facts = method_facts(v, slots[0], body.registers)
+    for p in facts.parameters {
+        if !is_valid_type_descriptor(p, false) { fail layout_ambiguous(q, "Invalid parameter descriptor '$p'.") }
+    }
+    let count = facts.parameter_registers()
+    if count > body.registers {
+        fail layout_ambiguous(q, "Parameter registers ($count) exceed the method register count (${body.registers}).")
+    }
+    let locals = body.registers - count
+    let alias: u32 = if facts.is_static { 0 } else { 1 }
+    let parameters: Vec<Placed> = []
+    for p in facts.parameters {
+        parameters.push(Placed { alias, register: locals + alias, descriptor: p.clone() })
+        alias = alias + type_words(p)
+    }
+    let defaults = find_defaults(q, v.string(v.method(slots[0].method).name), parameters)?
+    let safety = find_safe(q, v, body, locals)?
+    let recipe: Option<TargetReport> = .None
+    if q.target is .Some(index) { recipe = .Some(target_report(q, index.to_u64(), parameters, defaults, safety.safe)?) }
+
+    let method = Obj.new()
+    method.text("class", class)
+    method.text("signature", signature)
+    method.bool("is_static", facts.is_static)
+    method.int("total_registers", body.registers.to_i64())
+    method.int("parameter_registers", count.to_i64())
+    method.int("local_registers", locals.to_i64())
+    let available: Vec<u32> = []
+    for r in 0..locals { available.push(r) }
+    method.json("available_locals", numbers_json(available))
+    let text = "# method $class->$signature registers=${body.registers} params=$count locals=$locals"
+    if facts.is_static {
+        method.null("receiver")
+    } else {
+        method.json("receiver", placed_json(Placed { alias: 0, register: locals, descriptor: facts.class.clone() }, .None))
+        text.push("\n# receiver: p0 = v$locals (${facts.class})")
+    }
+    let items: Vec<str> = []
+    for i in 0..parameters.len() {
+        let p = parameters[i]
+        items.push(placed_json(p, .Some(i)))
+        if i >= MAX_LISTED_REGISTERS { continue }
+        let wide = if type_words(p.descriptor) == 2 { ", wide" } else { "" }
+        let four = if p.register <= FOUR_BIT_MAX { ", 4-bit" } else { ", >4-bit" }
+        let eight = if p.register <= EIGHT_BIT_MAX { ", 8-bit" } else { ", >8-bit" }
+        text.push("\n# param: p${p.alias} = v${p.register} (${p.descriptor}$wide$four$eight)")
+    }
+    if parameters.len() > MAX_LISTED_REGISTERS {
+        text.push("\n# params: ... (${parameters.len() - MAX_LISTED_REGISTERS} more omitted)")
+    }
+    method.json("parameters", array(items))
+
+    let diagnostics = Obj.new()
+    diagnostics.bool("has_registers_exceeding_4bit", body.registers > FOUR_BIT_MAX + 1)
+    diagnostics.bool("has_registers_exceeding_8bit", body.registers > EIGHT_BIT_MAX + 1)
+    diagnostics.int("max_register_used", body.registers.to_i64() - 1)
+    diagnostics.bool("scratch_register_available", safety.safe.len() > 0)
+    diagnostics.opt_int("recommended_scratch_register", if safety.safe.len() > 0 { .Some(safety.safe[0].to_i64()) } else { .None })
+    diagnostics.json("safe_scratch_registers", numbers_json(safety.safe))
+    diagnostics.json("aliased_parameter_registers", numbers_json(safety.aliased))
+    diagnostics.texts("safety_warnings", safety.warnings)
+    text.push("\n# safe_scratch: ${if safety.safe.len() == 0 { "none" } else { list_registers(safety.safe, MAX_LISTED_REGISTERS) }}")
+    for w in safety.warnings { text.push("\nWARNING: $w") }
+    if defaults.composer.is_some() { text.push("\nKOTLIN_COMPOSE") }
+
+    let o = Obj.new()
+    o.json("method", method.done())
+    o.json("diagnostics", diagnostics.done())
+    o.json("kotlin_defaults", defaults.json(parameters))
+    if recipe is .Some(r) {
+        o.json("target_param_analysis", r.json)
+        text.push(r.text)
+    } else {
+        o.null("target_param_analysis")
+    }
+    answer(o.done(), text)
+}
+
+priv fn placed_json(p: Placed, index: Option<u64>) -> str {
+    let o = Obj.new()
+    if index is .Some(i) { o.int("index", i.to_i64()) }
+    o.text("name", "p${p.alias}")
+    o.int("register", p.register.to_i64())
+    o.text("descriptor", p.descriptor)
+    o.bool("is_wide", type_words(p.descriptor) == 2)
+    o.bool("is_4bit", p.register <= FOUR_BIT_MAX)
+    o.bool("is_8bit", p.register <= EIGHT_BIT_MAX)
+    o.done()
+}
+
+/// `v1, v2`, with a count of those after the first `limit`.
+priv fn list_registers(registers: [u32], limit: u64) -> str {
+    let shown: Vec<str> = []
+    for i in 0..std.num.min(registers.len(), limit) { shown.push("v${registers[i]}") }
+    let out = std.text.join(shown, ", ")
+    if registers.len() > limit { out.push(", ... (${registers.len() - limit} more)") }
+    out
+}
+
+priv struct Safety { aliased: Vec<u32>, safe: Vec<u32>, warnings: Vec<str> }
+
+/// The part of a register span that must lie inside the frame.
+priv fn mark_span(q: Injection, mut set: Vec<bool>, from: u32, width: u32, what: str) -> () fails { Failure } {
+    let end = from.to_u64() + width.to_u64()
+    if end > set.len() {
+        fail layout_ambiguous(q, "$what references v$from..v${end - 1} outside register count ${set.len()}.")
+    }
+    for r in from.to_u64()..end { set[r] = true }
+}
+
+/// Which locals a method never needs across the point of injection. A local is unsafe when it
+/// copies a parameter, when an instruction uses it as an object, or when it is set before a branch
+/// and read after one.
+priv fn find_safe(q: Injection, v: view.Dex, b: Body, locals: u32) -> Safety fails { Failure } {
+    let count = b.registers.to_u64()
+    let copies = Vec.filled<bool>(count, false)
+    for r in locals.to_u64()..count { copies[r] = true }
+    let aliased = Vec.filled<bool>(count, false)
+    let objects = Vec.filled<bool>(count, false)
+    let set_so_far = Vec.filled<bool>(count, false)
+    let set_before = Vec.filled<bool>(count, false)
+    let read_after = Vec.filled<bool>(count, false)
+    let branched = false
+    for i in 0..b.len() {
+        let op = b.op(i)
+        let registers = b.registers_of(i)
+        let here = "${b.info(i).smali()} at instruction $i"
+        check_operands(q, v, b, i, registers, here)?
+
+        let width: u32 = if op_sets_wide_register(op) { 2 } else if op_sets_register(op) { 1 } else { 0 }
+        if width > 0 && registers.len() == 0 { fail layout_ambiguous(q, "$here sets a register but exposes none.") }
+        let to = if registers.len() > 0 { registers[0] } else { 0 }
+        if width > 0 && to.to_u64() + width.to_u64() > count {
+            fail layout_ambiguous(q, "$here references v$to..v${to + width - 1} outside register count $count.")
+        }
+        let reads: Vec<u32> = []
+        for r in registers { if width == 0 || r < to || r >= to + width { reads.push(r) } }
+        if (op_is_2addr(op) || op == 0x1f) && registers.len() > 0 { reads.push(to) }
+        if op_is_move_wide(op) {
+            let from = registers[1]
+            if from.to_u64() + 2 > count {
+                fail layout_ambiguous(q, "${b.info(i).smali()} source at instruction $i references v$from..v${from + 1} outside register count $count.")
+            }
+            reads.push(from)
+            reads.push(from + 1)
+        }
+        if object_operand(op) is .Some(k) { if k < registers.len() { objects[registers[k].to_u64()] = true } }
+        if op_is_move(op) {
+            if copies[registers[1].to_u64()] {
+                mark_span(q, mut aliased, to, width, here)?
+                mark_span(q, mut copies, to, width, here)?
+            }
+        }
+        if op_is_goto(op) || op_is_if(op) || op_is_switch(op) {
+            branched = true
+            for r in 0..count { if set_so_far[r] { set_before[r] = true } }
+        }
+        if branched { for r in reads { read_after[r.to_u64()] = true } }
+        for r in to..to + width { set_so_far[r.to_u64()] = true }
+    }
+
+    let out = Safety { aliased: [], safe: [], warnings: [] }
+    for r in 0..count { if aliased[r] { out.aliased.push(r.to_u32()) } }
+    let copied: Vec<u32> = []
+    let used: Vec<u32> = []
+    let live: Vec<u32> = []
+    for r in 0..locals {
+        let k = r.to_u64()
+        let alive = set_before[k] && read_after[k]
+        if aliased[k] { copied.push(r) }
+        if objects[k] { used.push(r) }
+        if alive { live.push(r) }
+        if !aliased[k] && !objects[k] && !alive { out.safe.push(r) }
+    }
+    if copied.len() > 0 {
+        out.warnings.push("[PARAMETER_ALIAS] Excluded local register(s) ${list_registers(copied, 32)} because they copy a receiver or parameter register.")
+    }
+    if used.len() > 0 {
+        out.warnings.push("[REFERENCE_RECEIVER] Excluded local register(s) ${list_registers(used, 32)} because they are used as reference receivers.")
+    }
+    if live.len() > 0 {
+        out.warnings.push("[BRANCH_LIVE] Excluded local register(s) ${list_registers(live, 32)} because they are defined before a branch and used after it.")
+    }
+    if out.safe.len() == 0 {
+        let why = if locals == 0 {
+            "No local register is available for scratch use; expand the method register count before injecting instructions."
+        } else {
+            "Every local scratch candidate carries parameter-alias, receiver, or branch-liveness risk; do not reuse one without register expansion."
+        }
+        out.warnings.push("[NO_SAFE_SCRATCH] $why")
+    }
+    out
+}
+
+/// Checks that an instruction is well formed and names only registers of the frame.
+priv fn check_operands(q: Injection, v: view.Dex, b: Body, i: u64, registers: [u32], here: str) -> () fails { Failure } {
+    if b.op(i) == 0x300 {
+        let width = read_u16(v.data, b.insns[i].position + 2)?
+        if width != 1 && width != 2 && width != 4 && width != 8 {
+            fail layout_ambiguous(q, "$here has invalid array element width $width.")
+        }
+    }
+    let outside = "outside register count ${b.registers}."
+    if b.insns[i].shape == .Range {
+        let n = registers.len()
+        if n > 0 && registers[n - 1] >= b.registers {
+            fail layout_ambiguous(q, "$here references v${registers[0]}..v${registers[n - 1]} $outside")
+        }
+        return
+    }
+    for r in registers { if r >= b.registers { fail layout_ambiguous(q, "$here references v$r $outside") } }
+}
+
+/// The operand an instruction uses as an object. For `aput` that is the index, as it always was.
+priv fn object_operand(op: u16) -> Option<u64> {
+    if op_in(op, 0x4b, 0x51) { return .Some(2) }
+    if op_in(op, 0x44, 0x4a) || op_in(op, 0x52, 0x5f) || op == 0xe3 || op == 0xe4 || op_in(op, 0xe7, 0xe9) || op_in(op, 0xf2, 0xf7)
+        || op == 0x20 { return .Some(1) }
+    if op_is_invoke(op) && !op_is_invoke_static(op) && op != 0xfc && op != 0xfd { return .Some(0) }
+    if op == 0x1d || op == 0x1e || op == 0x1f || op == 0x26 || op == 0x27 { return .Some(0) }
+    .None
+}
+
+/// The parameters the Kotlin compiler added after the first `source` ones. `masks` are those that
+/// say which arguments to default, each for `per_mask` parameters.
+priv struct Defaults { composer: Option<u64>, changed: Vec<u64>, masks: Vec<u64>, source: u64, per_mask: u64 }
+
+priv fn masks_for(parameters: u64, per_mask: u64) -> u64 { (parameters + per_mask - 1) / per_mask }
+
+/// The parameters mask `k` covers.
+priv fn Defaults.covers(d: Defaults, k: u64) -> (u64, u64) {
+    (k * d.per_mask, std.num.min(d.source, (k + 1) * d.per_mask) - 1)
+}
+
+priv fn Defaults.json(d: Defaults, parameters: [Placed]) -> str {
+    let o = Obj.new()
+    o.bool("is_compose_method", d.composer.is_some())
+    if d.composer is .Some(i) {
+        o.int("composer_parameter_index", i.to_i64())
+        o.int("composer_register", parameters[i].register.to_i64())
+    } else {
+        o.null("composer_parameter_index")
+        o.null("composer_register")
+    }
+    let changed: Vec<u32> = []
+    for i in d.changed { changed.push(i.to_u32()) }
+    o.json("changed_parameter_indices", numbers_json(changed))
+    let masks: Vec<str> = []
+    for k in 0..d.masks.len() {
+        let p = parameters[d.masks[k]]
+        let (first, last) = d.covers(k)
+        let m = Obj.new()
+        m.int("param_index", d.masks[k].to_i64())
+        m.text("param_name", "p${p.alias}")
+        m.int("register", p.register.to_i64())
+        m.int("mask_index", k.to_i64())
+        m.json("covers_param_range", "[$first,$last]")
+        masks.push(m.done())
+    }
+    o.json("default_mask_parameters", array(masks))
+    o.done()
+}
+
+priv fn find_defaults(q: Injection, method: str, parameters: [Placed]) -> Defaults fails { Failure } {
+    let composer: Option<u64> = .None
+    let marker: Option<u64> = .None
+    let markers: u64 = 0
+    for i in 0..parameters.len() {
+        if parameters[i].descriptor == "Landroidx/compose/runtime/Composer;" {
+            if composer.is_some() { fail compose_ambiguous(q, "The method contains more than one Composer parameter.") }
+            composer = .Some(i)
+        }
+        if parameters[i].descriptor == "Lkotlin/jvm/internal/DefaultConstructorMarker;" {
+            markers = markers + 1
+            if marker.is_none() { marker = .Some(i) }
+        }
+    }
+    if composer is .Some(i) { return compose_defaults(q, parameters, i)? }
+    if markers > 1 { fail layout_ambiguous(q, "The method contains more than one DefaultConstructorMarker parameter.") }
+    let count = parameters.len()
+    let out = Defaults { composer: .None, changed: [], masks: [], source: std.u64.MAX, per_mask: DEFAULTS_PER_MASK }
+    let named = method.ends_with("$$default")
+    if marker.is_none() {
+        if !named { return out }
+        if count > 0 && parameters[count - 1].descriptor == "Ljava/lang/Object;" { marker = .Some(count - 1) }
+    }
+    let end = marker ?? count
+    if marker.is_some() && end + 1 != count { fail layout_ambiguous(q, "The Kotlin default marker must be the final parameter.") }
+    let starts: Vec<u64> = []
+    for source in 0..end { if end - source == std.num.max(masks_for(source, DEFAULTS_PER_MASK), 1) { starts.push(source) } }
+    if starts.len() != 1 { fail layout_ambiguous(q, "Kotlin default method has no trailing integer default mask.") }
+    out.source = starts[0]
+    for i in starts[0]..end {
+        if parameters[i].descriptor != "I" { fail layout_ambiguous(q, "Kotlin default mask parameters must all have descriptor I.") }
+        out.masks.push(i)
+    }
+    check_masks(out)?
+    out
+}
+
+priv fn compose_defaults(q: Injection, parameters: [Placed], composer: u64) -> Defaults fails { Failure } {
+    let changed = std.num.max(masks_for(composer, COMPOSE_CHANGED_PER_MASK), 1)
+    let masks = masks_for(composer, COMPOSE_DEFAULTS_PER_MASK)
+    let first = composer + 1
+    for i in first..parameters.len() {
+        if parameters[i].descriptor != "I" {
+            fail compose_ambiguous(q, "Parameters following Composer must be integer changed/default masks.")
+        }
+    }
+    let trailing = parameters.len() - first
+    if trailing < changed {
+        fail compose_ambiguous(q, "Expected at least $changed changed-mask parameter(s) after Composer, found $trailing.")
+    }
+    if trailing != changed && trailing - changed != masks {
+        fail compose_ambiguous(q, "Expected either no default masks or $masks default mask(s), found ${trailing - changed}.")
+    }
+    let out = Defaults { composer: .Some(composer), changed: [], masks: [], source: composer, per_mask: COMPOSE_DEFAULTS_PER_MASK }
+    for i in first..first + changed { out.changed.push(i) }
+    for i in first + changed..parameters.len() { out.masks.push(i) }
+    check_masks(out)?
+    out
+}
+
+priv fn check_masks(d: Defaults) -> () fails { Failure } {
+    if d.masks.len() > 0 && (d.masks.len() - 1) * d.per_mask >= d.source {
+        fail internal_error("Default mask covers no source parameters")
+    }
+}
+
+pub fn format_signed_hex(value: i64) -> str {
+    if value == std.i64.MIN { return "-0x8000000000000000" }
+    if value < 0 { "-0x${flow_hex((-value).to_u64())}" } else { "0x${flow_hex(value.to_u64())}" }
+}
+
+/// The smallest instruction that loads `value` into a register.
+pub fn format_constant(register: u32, value: i64, wide: bool) -> str {
+    let small = value >= -32768 && value <= 32767
+    let name = if wide {
+        if register > EIGHT_BIT_MAX { "const-wide" }
+        else if small { "const-wide/16" }
+        else if value >= -2147483648 && value <= 2147483647 { "const-wide/32" }
+        else { "const-wide" }
+    } else if register <= FOUR_BIT_MAX && value >= -8 && value <= 7 { "const/4" }
+        else if register <= EIGHT_BIT_MAX && small { "const/16" }
+        else { "const" }
+    "$name v$register, ${format_signed_hex(value)}"
+}
+
+/// The value to load, which must suit the parameter's type.
+priv fn parse_override(text: str, descriptor: str, index: u64) -> i64 fails { Failure } {
+    let object = descriptor.starts_with("L") || descriptor.starts_with("[")
+    let detail = ""
+    let value: i64 = 0
+    if text == "null" {
+        if object { return 0 }
+        detail = "null is only valid for reference parameters."
+    } else {
+        value = parse_integer_literal(text) ?? 0
+        detail = if object {
+            if value == 0 { "" } else { "reference overrides must be null or zero." }
+        } else {
+            match descriptor {
+                "Z" => if value < 0 || value > 1 { "boolean override_value must be 0 or 1." } else { "" }
+                "B" => if value < -128 || value > 127 { "byte override_value is outside -128..127." } else { "" }
+                "S" => if value < -32768 || value > 32767 { "short override_value is outside the signed 16-bit range." } else { "" }
+                "C" => if value < 0 || value > 65535 { "char override_value is outside 0..65535." } else { "" }
+                "I" | "F" => if value < -2147483648 || value > 2147483647 { "override_value is outside the 32-bit range." } else { "" }
+                _ => ""
+            }
+        }
+    }
+    if detail != "" {
+        fail failure(
+            "INVALID_ARGUMENT", "Invalid override_value for target_param_index $index: $detail",
+            "Use a type-compatible value such as 0x0, 0x1, or null.",
+        )
+    }
+    value
+}
+
+/// The default mask of the target: its register, and what to `and` it with to clear the target's bit.
+@derive(Copy)
+priv struct MaskClear { register: u32, clear: i64, small: bool }
+
+priv struct TargetReport { json: str, text: str }
+
+priv fn target_report(q: Injection, index: u64, parameters: [Placed], d: Defaults, safe: [u32]) -> TargetReport fails { Failure } {
+    let count = parameters.len()
+    if index >= count {
+        let last = count.to_i64() - 1
+        let recovery = if count > 0 {
+            "Provide a target_param_index between 0 and $last, or omit it to analyze all parameters."
+        } else {
+            "Omit target_param_index because this method has no parameters."
+        }
+        fail failure(
+            "PARAM_INDEX_OUT_OF_BOUNDS",
+            "target_param_index $index is out of bounds for method '${q.signature}' which has $count parameters (indices 0..$last).",
+            recovery,
+        )
+    }
+    if index >= d.source {
+        fail failure(
+            "TARGET_PARAM_IS_SYNTHETIC",
+            "target_param_index $index points to a compiler-generated synthetic parameter in method '${q.signature}'.",
+            "Choose an application parameter before the Composer/default-mask parameters.",
+        )
+    }
+    let p = parameters[index]
+    let value = parse_override(q.value, p.descriptor, index)?
+    let o = Obj.new()
+    o.int("index", index.to_i64())
+    o.text("name", "p${p.alias}")
+    o.int("register", p.register.to_i64())
+    o.text("descriptor", p.descriptor)
+    o.bool("is_4bit", p.register <= FOUR_BIT_MAX)
+    let mask: Option<MaskClear> = .None
+    let k = index / d.per_mask
+    if k < d.masks.len() {
+        let bit = index % d.per_mask
+        let bits = 1u32 << bit.to_u32()
+        let clear = (~bits).to_i32().to_i64()
+        let m = MaskClear { register: parameters[d.masks[k]].register, clear, small: clear >= -32768 && clear <= 32767 }
+        let shown = std.bytes.Bytes.new()
+        shown.push_hex((~bits).to_u64(), 8, .Upper)
+        let j = Obj.new()
+        j.int("mask_param_index", d.masks[k].to_i64())
+        j.int("mask_register", m.register.to_i64())
+        j.int("bit_index", bit.to_i64())
+        j.text("bit_value_hex", "0x${flow_hex(bits.to_u64())}")
+        j.text("clear_mask_hex", "0x${std.bytes.Bytes.into_str_lossy(move shown)}")
+        j.int("clear_mask_signed", clear)
+        j.bool("fits_signed_16bit", m.small)
+        o.json("default_mask", j.done())
+        mask = .Some(m)
+    } else {
+        o.null("default_mask")
+    }
+    let text = "\n# target_param=$index register=v${p.register} descriptor=${p.descriptor}"
+    o.json("injection_recipe", recipe_json(p, value, mask, safe, mut text))
+    TargetReport { json: o.done(), text }
+}
+
+/// The instructions that set the target and clear its default bit, as far as safe registers allow.
+/// Their text goes to `text`.
+priv fn recipe_json(p: Placed, value: i64, mask: Option<MaskClear>, safe: [u32], mut text: str) -> str {
+    let m = mask ?? MaskClear { register: 0, clear: 0, small: true }
+    let wide = type_words(p.descriptor) == 2
+    let far_target = p.register > EIGHT_BIT_MAX
+    let far_mask = m.register > EIGHT_BIT_MAX
+    let mask_needs = mask.is_some() && (m.register > FOUR_BIT_MAX || !m.small)
+    let needed: u64 = if far_mask { 2 } else if far_target || mask_needs { 1 } else { 0 }
+
+    let scratch: Option<u32> = .None
+    let paired = far_target && wide
+    for i in 0..safe.len() {
+        if needed == 0 || scratch.is_some() { break }
+        if !paired || (i + 1 < safe.len() && safe[i + 1] == safe[i] + 1) { scratch = .Some(safe[i]) }
+    }
+    let feasible = if paired { scratch.is_some() && (!far_mask || safe.len() >= needed) } else { safe.len() >= needed }
+
+    let lines: Vec<str> = []
+    let first = scratch ?? 0
+    if feasible {
+        if far_target {
+            lines.push(format_constant(first, value, wide))
+            lines.push("${if wide { "move-wide/16" } else { "move/16" }} v${p.register}, v$first")
+        } else {
+            lines.push(format_constant(p.register, value, wide))
+        }
+        if mask.is_some() {
+            let literal = format_signed_hex(m.clear)
+            let load = if m.small { "const/16" } else { "const" }
+            if far_mask {
+                let second = first
+                for r in safe { if r != first && second == first { second = r } }
+                lines.push("move/from16 v$first, v${m.register}")
+                lines.push("$load v$second, $literal")
+                lines.push("and-int v$first, v$first, v$second")
+                lines.push("move/16 v${m.register}, v$first")
+            } else if mask_needs {
+                lines.push("$load v$first, $literal")
+                lines.push("and-int v${m.register}, v${m.register}, v$first")
+            } else {
+                lines.push("and-int/lit16 v${m.register}, v${m.register}, $literal")
+            }
+        }
+    } else {
+        lines.push("# no safe scratch register is available; expand the method register count before applying this recipe")
+    }
+
+    let holder = if scratch.is_some() { "v$first" } else { "a safe scratch register" }
+    let reason = if mask.is_none() {
+        if far_target {
+            "Target register v${p.register} exceeds the 8-bit limit; a scratch register and move/16 are required."
+        } else {
+            "Target register v${p.register} is directly encodable; no default mask clearing is required."
+        }
+    } else if far_mask {
+        "Default mask register v${m.register} exceeds the 8-bit limit; it must be moved through two low scratch registers before applying the mask clear."
+    } else if m.register > FOUR_BIT_MAX {
+        "Default mask register v${m.register} exceeds 4-bit limit; and-int/lit16 cannot encode v${m.register}, so and-int with $holder is required."
+    } else if mask_needs {
+        "The default-mask clear value does not fit signed 16-bit; a scratch register is required for a full-width and-int operation."
+    } else {
+        "Default mask register v${m.register} and clear value fit the direct and-int/lit16 encoding."
+    }
+
+    let o = Obj.new()
+    o.int("safe_injection_index", 0)
+    o.bool("requires_scratch_register", needed > 0)
+    o.opt_int("scratch_register", if scratch.is_some() { .Some(first.to_i64()) } else { .None })
+    o.bool("feasible_without_register_expansion", feasible)
+    let more = std.num.max(needed.to_i64() - safe.len().to_i64(), 1)
+    let warning = "At least $needed safe local scratch register(s) are required at method entry; expand the method register count before applying this recipe."
+    if !feasible {
+        o.int("recommended_register_expansion", more)
+        o.text("warning", warning)
+    }
+    o.text("reason", reason)
+    o.text("suggested_smali", std.text.join(lines, "\n"))
+    text.push("\n# additional_registers=${if feasible { 0 } else { more }}\n# injection_recipe:")
+    for line in lines { text.push("\n  $line") }
+    if !feasible { text.push("\nWARNING: $warning") }
+    o.done()
+}

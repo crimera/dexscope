@@ -1,0 +1,202 @@
+namespace server
+
+const DEFAULT_GREP_LIMIT: i32 = 100
+const MAX_GREP_LIMIT: i32 = 10000
+/// How many classes one task searches, and the most tasks at once.
+priv const GREP_CHUNK: u64 = 16
+priv const MAX_GREP_CHUNKS: u64 = 128
+/// How many classes and instructions, about 2 ms of work, are searched before other tasks help.
+priv const GREP_ALONE: u64 = 8192
+
+priv struct GrepRequest {
+    /// The start of a descriptor, without its `L`.
+    prefix: str,
+    class_filter: Option<str>,
+    method_name: Option<str>,
+    pattern: CompatRegex,
+    limit: u64,
+}
+
+/// `grep_insns`: searches the instruction text of all methods under a package.
+pub fn grep_insns(ctx: Ctx, args: Args) -> Answer needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+    let apk = args.required_string(["apk"])?
+    let raw_prefix = args.required_string(["package_prefix", "package"])?
+    let class_filter = args.optional_string(["class_filter"])?
+    let method_name = args.optional_string(["method_name"])?
+    let pattern = args.required_string(["pattern"])?
+    let limit = args.int("limit", DEFAULT_GREP_LIMIT)?
+    let allow_broad = args.bool("allow_broad", false)?
+
+    let prefix = grep_prefix(raw_prefix)
+    if prefix == "" { fail bad_grep("--package must provide a non-empty class or package prefix.") }
+    if !allow_broad && is_broad_prefix(prefix) {
+        fail failure(
+            "BROAD_PACKAGE_PREFIX", "Package/class prefix '$raw_prefix' is too broad for grep-insns.",
+            "Use a more specific prefix (for example Lcom/example/) or pass --allow-broad explicitly.",
+        )
+    }
+    if limit < 1 || limit > MAX_GREP_LIMIT { fail bad_grep("--limit must be between 1 and $MAX_GREP_LIMIT.") }
+    let request = GrepRequest {
+        prefix, class_filter, method_name, limit: limit.to_u64(),
+        pattern: compile_pattern(pattern, "Correct the regular expression and retry.")?,
+    }
+    ctx.repo.with_apk(apk) { a => try grep_answer(a, request) }?
+}
+
+priv fn bad_grep(message: str) -> Failure { failure("INVALID_ARGUMENT", message, "Correct the grep-insns arguments and retry.") }
+
+/// Without a leading `L`, a trailing `;`, and slashes around it.
+priv fn grep_prefix(raw: str) -> str {
+    let text = kotlin_trimmed(raw)
+    let from: u64 = if text.starts_with("L") { 1 } else { 0 }
+    let to = if text.len() > from && text.ends_with(";") { text.len() - 1 } else { text.len() }
+    while from < to && text.byte(from) == '/' { from = from + 1 }
+    while to > from && text.byte(to - 1) == '/' { to = to - 1 }
+    text[from..to].clone().replace(".", "/")
+}
+
+/// Whether a prefix has under three characters or a single path segment.
+priv fn is_broad_prefix(prefix: str) -> bool {
+    let segments: u64 = 0
+    for part in prefix.split("/") { if part != "" { segments = segments + 1 } }
+    segments < 2 || utf16_len(prefix) < 3
+}
+
+priv fn grep_answer(a: Apk, r: GrepRequest) -> Answer needs { std.tasks.Tasks } fails { Failure } {
+    let items: Vec<str> = []
+    let text = ""
+    let truncated = grep_classes(a, r, mut items, mut text)?
+    let o = Obj.new()
+    o.text("package", r.prefix)
+    o.json("matches", array(items))
+    o.int("limit", r.limit.to_i64())
+    o.bool("truncated", truncated)
+    answer(o.done(), if items.len() == 0 { "NO_MATCH" } else { text })
+}
+
+/// The matches in some classes. `more` says that there are others after them, and `failure` is what
+/// ended the search. `work` counts the classes and instructions it read.
+priv struct Grepped { items: Vec<str>, lines: Vec<str>, more: bool, failure: Option<Failure>, work: u64 }
+
+/// Chunks that are searched at the same time, from class `from` up to `end`, and how many matches each
+/// has so far. Only `room` more matches are wanted.
+priv struct GrepWave { from: u64, end: u64, room: u64, found: Vec<std.sync.Atomic<u64>> }
+
+/// Whether the chunks before `chunk` have more matches than are wanted, so that it does not matter.
+priv fn GrepWave.is_full_before(w: GrepWave, chunk: u64) -> bool {
+    let n: u64 = 0
+    for i in 0..chunk { n = n + w.found[i].load(.Relaxed) }
+    n > w.room
+}
+
+/// Adds the matches up to the limit. Answers whether there are more.
+priv fn grep_classes(
+    a: Apk, r: GrepRequest, mut items: Vec<str>, mut text: str,
+) -> bool needs { std.tasks.Tasks } fails { Failure } {
+    let wanted = dex.mutf8("L${r.prefix}")
+    let filter: Option<str> = if r.class_filter is .Some(f) { .Some(std.text.lower(f)) } else { .None }
+    let at = a.lower_bound(wanted)
+    let end = prefix_end(a, wanted, at)
+    // One chunk at a time at first, then twice as many each time, so a search that ends early wastes little.
+    let chunks: u64 = 1
+    let work: u64 = 0
+    while at < end {
+        let starts: Vec<u64> = []
+        while at < end && starts.len() < chunks {
+            starts.push(at)
+            at = at + GREP_CHUNK
+        }
+        let wave = GrepWave { from: starts[0], end, room: r.limit - items.len(), found: [] }
+        for _ in starts { wave.found.push(std.sync.Atomic.new(0u64)) }
+        let parts = std.tasks.par_map_dynamic(starts, 1) { from => grep_chunk(a, r, filter, wave, from) }
+        for part in move parts {
+            let Grepped { items: found, lines, more, failure, work: read } = move part
+            if items.len() + found.len() > r.limit { more = true }
+            for i in 0..std.num.min(found.len(), r.limit - items.len()) {
+                items.push(found[i].clone())
+                if text != "" { text.push("\n") }
+                text.push(lines[i])
+            }
+            if more { return true }
+            if failure is .Some(f) { fail f }
+            work = work + read
+        }
+        if work >= GREP_ALONE { chunks = std.num.min(chunks * 2, MAX_GREP_CHUNKS) }
+    }
+    false
+}
+
+/// The first position from `at` on whose descriptor does not start with `prefix`.
+priv fn prefix_end(a: Apk, prefix: [u8], at: u64) -> u64 {
+    let lo = at
+    let hi = a.sorted.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if std.bytes.starts_with(a.descriptor_bytes(a.sorted[mid]), prefix) { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Searches the chunk of `w` that starts at class `from`.
+priv fn grep_chunk(a: Apk, r: GrepRequest, filter: Option<str>, w: GrepWave, from: u64) -> Grepped {
+    let chunk = (from - w.from) / GREP_CHUNK
+    let out = Grepped { items: [], lines: [], more: false, failure: .None, work: 0 }
+    for at in from..std.num.min(from + GREP_CHUNK, w.end) {
+        let go_on = grep_class(a, r, filter, a.sorted[at], w, chunk, mut out) catch {
+            f => {
+                out.failure = .Some(f)
+                false
+            }
+        }
+        if !go_on { break }
+    }
+    out
+}
+
+/// Adds the matches in one class. Answers whether to go on with the next class.
+priv fn grep_class(
+    a: Apk, r: GrepRequest, filter: Option<str>, c: ClassRef, w: GrepWave, chunk: u64, mut out: Grepped,
+) -> bool fails { Failure } {
+    out.work = out.work + 1
+    let class = a.descriptor(c)
+    if filter is .Some(f) { if !std.text.lower(class).contains(f) { return true } }
+    let v = a.dex(c)
+    let methods: Vec<(MethodSlot, str)> = []
+    for m in class_methods(v, c.index)? {
+        if m.code == 0 { continue }
+        if r.method_name is .Some(name) { if v.string(v.method(m.method).name) != name { continue } }
+        methods.push((m, v.signature(m.method)))
+    }
+    methods.sort_by { (x: (MethodSlot, str), y: (MethodSlot, str)) -> std.Ordering => cmp_utf16(x.1, y.1) }
+    let line = ""
+    for k in 0..methods.len() {
+        if w.is_full_before(chunk) { return false }
+        let d = Disassembly.new(v, class, methods[k].0, false)?
+        out.work = out.work + d.len()
+        // Every instruction must render, even after the last match in the method.
+        let found: Vec<(u64, str)> = []
+        for i in 0..d.len() {
+            d.text_into(v, i, false, mut line)?
+            if r.pattern.is_match(line) { found.push((i, line.clone())) }
+        }
+        for (i, shown) in found {
+            w.found[chunk].fetch_add(1, .Relaxed)
+            if out.items.len() == w.room {
+                out.more = true
+                return false
+            }
+            let o = Obj.new()
+            o.text("class", class)
+            o.text("method", methods[k].1)
+            o.int("offset", d.offsets[i].to_i64())
+            o.text("instruction", shown)
+            out.items.push(o.done())
+            let text = "$class->${methods[k].1} @ 0x"
+            std.text.push_hex_u64(mut text, d.offsets[i].to_u64(), 4)
+            text.push(" ")
+            text.push(shown)
+            out.lines.push(text)
+        }
+    }
+    true
+}

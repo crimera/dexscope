@@ -1,0 +1,12 @@
+Package {
+    name: "dexscope"
+    version: "0.1.0"
+    entry: "dexscope.main"
+    ffi: .Some { value: Ffi {} }
+    deps: [
+        Dep { name: "churn", source: .Path { path: "../churn" } }
+        Dep { name: "dex", source: .Path { path: "../dex" } }
+        Dep { name: "server", source: .Path { path: "../server" } }
+        Dep { name: "zip", source: .Blood, caps: [] }
+    ]
+}

@@ -1,0 +1,234 @@
+// Copyright (C) 2026 Reseam contributors, AGPL-3.0-or-later.
+namespace dex
+
+/// A pool's new order: `to` maps old indices to new ones, `order` lists one old index per new entry.
+priv struct Ranked { to: Vec<u32>, order: Vec<u32> }
+
+/// Sorts the used entries by `cmp`, giving equal ones one index and unused ones none.
+priv fn rank(used: [bool], cmp: (u32, u32) -> std.Ordering) -> Ranked {
+    let sorted: Vec<u32> = Vec.with_capacity<u32>(used.len())
+    for i in 0..used.len() { if used[i] { sorted.push(i.to_u32()) } }
+    sorted.sort_by { (a: u32, b: u32) -> std.Ordering => cmp(a, b) }
+    let to = Vec.filled<u32>(used.len(), NO_INDEX)
+    let order: Vec<u32> = Vec.with_capacity<u32>(sorted.len())
+    for i in 0..sorted.len() {
+        let old = sorted[i]
+        if i == 0 || cmp(sorted[i - 1], old) != .Equal { order.push(old) }
+        to[old.to_u64()] = (order.len() - 1).to_u32()
+    }
+    Ranked { to: move to, order: move order }
+}
+
+/// Orders MUTF-8 strings by UTF-16 code unit. Byte order agrees, except that U+0000 is written C0 80.
+pub fn cmp_mutf8(a: [u8], b: [u8]) -> std.Ordering {
+    let at = std.bytes.common_prefix_len(a, b)
+    if at == a.len() || at == b.len() { return a.len().cmp(b.len()) }
+    let x = if a[at] == 0xc0 { 0u8 } else { a[at] }
+    let y = if b[at] == 0xc0 { 0u8 } else { b[at] }
+    x.cmp(y)
+}
+
+priv fn cmp_lists(a: [u32], b: [u32], table: [u32]) -> std.Ordering {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        let c = table[a[i].to_u64()].cmp(table[b[i].to_u64()])
+        if c != .Equal { return c }
+    }
+    a.len().cmp(b.len())
+}
+
+priv struct Plan {
+    remap: Remap,
+    strings: Vec<u32>,
+    types: Vec<u32>,
+    protos: Vec<u32>,
+    fields: Vec<u32>,
+    methods: Vec<u32>,
+}
+
+/// Fails unless every index in the pools points at an entry, so ranking them cannot go out of range.
+pub fn check_pools(dex: Dex) -> () fails { Bad } {
+    let strings = dex.strings.len()
+    let types = dex.types.len()
+    for s in dex.types { within(s, strings)? }
+    for p in dex.protos {
+        within(p.shorty, strings)?
+        within(p.ret, types)?
+        for t in p.params { within(t, types)? }
+    }
+    for f in dex.fields {
+        within(f.class, types)?
+        within(f.ty, types)?
+        within(f.name, strings)?
+    }
+    for m in dex.methods {
+        within(m.class, types)?
+        within(m.proto, dex.protos.len())?
+        within(m.name, strings)?
+    }
+}
+
+priv fn within(index: u32, len: u64) -> () fails { Bad } {
+    if index.to_u64() >= len { fail Bad { at: index.to_u64(), what: "pool index out of range" } }
+}
+
+priv fn plan(dex: Dex) -> Plan fails { Bad } {
+    check_pools(dex)?
+    let used = used_entries(dex)?
+    let s = rank(used.strings) { (a: u32, b: u32) -> std.Ordering =>
+        cmp_mutf8(dex.strings[a.to_u64()], dex.strings[b.to_u64()])
+    }
+    let t = rank(used.types) { (a: u32, b: u32) -> std.Ordering =>
+        s.to[dex.types[a.to_u64()].to_u64()].cmp(s.to[dex.types[b.to_u64()].to_u64()])
+    }
+    let p = rank(used.protos) { (a: u32, b: u32) -> std.Ordering =>
+        let x = dex.protos[a.to_u64()]
+        let y = dex.protos[b.to_u64()]
+        let c = t.to[x.ret.to_u64()].cmp(t.to[y.ret.to_u64()])
+        if c != .Equal { c } else { cmp_lists(x.params, y.params, t.to) }
+    }
+    let f = rank(used.fields) { (a: u32, b: u32) -> std.Ordering =>
+        let x = dex.fields[a.to_u64()]
+        let y = dex.fields[b.to_u64()]
+        let c = t.to[x.class.to_u64()].cmp(t.to[y.class.to_u64()])
+        if c != .Equal { return c }
+        let n = s.to[x.name.to_u64()].cmp(s.to[y.name.to_u64()])
+        if n != .Equal { n } else { t.to[x.ty.to_u64()].cmp(t.to[y.ty.to_u64()]) }
+    }
+    let m = rank(used.methods) { (a: u32, b: u32) -> std.Ordering =>
+        let x = dex.methods[a.to_u64()]
+        let y = dex.methods[b.to_u64()]
+        let c = t.to[x.class.to_u64()].cmp(t.to[y.class.to_u64()])
+        if c != .Equal { return c }
+        let n = s.to[x.name.to_u64()].cmp(s.to[y.name.to_u64()])
+        if n != .Equal { n } else { p.to[x.proto.to_u64()].cmp(p.to[y.proto.to_u64()]) }
+    }
+    if t.order.len() > 0x10000 || p.order.len() > 0x10000 || f.order.len() > 0x10000 || m.order.len() > 0x10000 {
+        fail Bad { at: 0, what: "more than 65536 types, protos, fields, or methods" }
+    }
+    let Ranked { to: st, order: so } = move s
+    let Ranked { to: tt, order: to } = move t
+    let Ranked { to: pt, order: po } = move p
+    let Ranked { to: ft, order: fo } = move f
+    let Ranked { to: mt, order: mo } = move m
+    Plan {
+        remap: Remap { strings: move st, types: move tt, protos: move pt, fields: move ft, methods: move mt, marking: false, used: Used.none() },
+        strings: move so, types: move to, protos: move po, fields: move fo, methods: move mo,
+    }
+}
+
+/// The pool entries that the classes, handles, and call sites reach.
+priv fn used_entries(dex: Dex) -> Used fails { Bad } {
+    let r = Remap.identity()
+    r.marking = true
+    r.used = Used {
+        strings: Vec.filled<bool>(dex.strings.len(), false),
+        types: Vec.filled<bool>(dex.types.len(), false),
+        protos: Vec.filled<bool>(dex.protos.len(), false),
+        fields: Vec.filled<bool>(dex.fields.len(), false),
+        methods: Vec.filled<bool>(dex.methods.len(), false),
+    }
+    for c in dex.classes {
+        r.ty(c.ty)?
+        if c.super != NO_INDEX { r.ty(c.super)? }
+        for t in c.interfaces { r.ty(t)? }
+        if c.source != NO_INDEX { r.string(c.source)? }
+        use_annotations(c.annotations, mut r)?
+        use_fields(c.static_fields, mut r)?
+        use_fields(c.instance_fields, mut r)?
+        use_methods(c.direct_methods, mut r)?
+        use_methods(c.virtual_methods, mut r)?
+    }
+    for site in dex.call_sites {
+        let at: u64 = 0
+        walk_array(site, mut at, mut r, 0)?
+    }
+    for h in dex.handles { if h.kind < 4 { r.field(h.member)? } else { r.method(h.member)? } }
+    for i in 0..dex.fields.len() {
+        if !r.used.fields[i] { continue }
+        r.ty(dex.fields[i].class)?
+        r.ty(dex.fields[i].ty)?
+        r.string(dex.fields[i].name)?
+    }
+    for i in 0..dex.methods.len() {
+        if !r.used.methods[i] { continue }
+        r.ty(dex.methods[i].class)?
+        r.proto(dex.methods[i].proto)?
+        r.string(dex.methods[i].name)?
+    }
+    for i in 0..dex.protos.len() {
+        if !r.used.protos[i] { continue }
+        r.string(dex.protos[i].shorty)?
+        r.ty(dex.protos[i].ret)?
+        for t in dex.protos[i].params { r.ty(t)? }
+    }
+    for i in 0..dex.types.len() { if r.used.types[i] { r.string(dex.types[i])? } }
+    let Remap { used, .. } = move r
+    used
+}
+
+priv fn use_annotations(xs: [Annotation], mut r: Remap) -> () fails { Bad } {
+    for a in xs {
+        let at: u64 = 0
+        walk_annotation(a.body, mut at, mut r, 0)?
+    }
+}
+
+priv fn use_fields(xs: [Field], mut r: Remap) -> () fails { Bad } {
+    for f in xs {
+        r.field(f.id)?
+        use_annotations(f.annotations, mut r)?
+        if f.value.len() > 0 {
+            let at: u64 = 0
+            walk_value(f.value, mut at, mut r, 0)?
+        }
+    }
+}
+
+priv fn use_methods(xs: [Method], mut r: Remap) -> () fails { Bad } {
+    for m in xs {
+        r.method(m.id)?
+        use_method_annotations(m, mut r)?
+        if m.code is .Some(code) {
+            walk_insns(code.insns, mut r)?
+            for h in code.handlers { for c in h.catches { r.ty(c.ty)? } }
+            if code.debug.len() > 0 {
+                let at: u64 = 0
+                walk_debug(code.debug, mut at, mut r)?
+            }
+        }
+    }
+}
+
+/// The methods that annotations, static values, call sites, and method handles name.
+pub fn methods_named_outside_code(dex: Dex) -> Vec<bool> fails { Bad } {
+    let r = Remap.identity()
+    r.marking = true
+    r.used = Used {
+        strings: Vec.filled<bool>(dex.strings.len(), false),
+        types: Vec.filled<bool>(dex.types.len(), false),
+        protos: Vec.filled<bool>(dex.protos.len(), false),
+        fields: Vec.filled<bool>(dex.fields.len(), false),
+        methods: Vec.filled<bool>(dex.methods.len(), false),
+    }
+    for c in dex.classes {
+        use_annotations(c.annotations, mut r)?
+        use_fields(c.static_fields, mut r)?
+        use_fields(c.instance_fields, mut r)?
+        for m in c.direct_methods { use_method_annotations(m, mut r)? }
+        for m in c.virtual_methods { use_method_annotations(m, mut r)? }
+    }
+    for site in dex.call_sites {
+        let at: u64 = 0
+        walk_array(site, mut at, mut r, 0)?
+    }
+    for h in dex.handles { if h.kind >= 4 { r.method(h.member)? } }
+    let Remap { used, .. } = move r
+    let Used { methods, .. } = move used
+    methods
+}
+
+priv fn use_method_annotations(m: Method, mut r: Remap) -> () fails { Bad } {
+    use_annotations(m.annotations, mut r)?
+    for p in m.param_annotations { use_annotations(p, mut r)? }
+}

@@ -1,0 +1,744 @@
+namespace server
+
+priv const DEFAULT_REF_LIMIT: i32 = 25
+priv const MAX_REF_LIMIT: i64 = 500
+priv const MAX_OPCODE_FILTERS: u64 = 32
+priv const MAX_OPCODE_FILTER_LENGTH: u64 = 64
+priv const MAX_PACKAGE_FILTER_LENGTH: u64 = 512
+priv const MAX_TARGET_LENGTH: u64 = 4096
+priv const MAX_DIAGNOSTIC_NOTES: u64 = 8
+
+/// What a target names, or what a request asks for.
+@derive(Copy, Eq)
+pub enum RefKind { Auto, Method, Field, Type, All }
+
+priv fn RefKind.wire(k: RefKind) -> str {
+    match k {
+        .Auto => "auto"
+        .Method => "method"
+        .Field => "field"
+        .Type => "type"
+        .All => "all"
+    }
+}
+
+/// The pool a target of this kind is in.
+priv fn RefKind.pool(k: RefKind) -> u8 {
+    match k {
+        .Method => REF_METHOD
+        .Field => REF_FIELD
+        _ => REF_TYPE
+    }
+}
+
+priv struct RefRequest {
+    apk: str,
+    target: str,
+    outgoing: bool,
+    kind: RefKind,
+    opcodes: Vec<str>,
+    package: Option<str>,
+    offset: i64,
+    limit: i64,
+}
+
+/// A parsed target. `signature` is `(params)return` for a method and the type for a field; a method
+/// target without one stands for every overload.
+pub struct RefTarget {
+    pub kind: RefKind,
+    pub class: str,
+    pub name: str,
+    pub signature: Option<str>,
+    pub text: str,
+    pub defined: bool,
+}
+
+pub fn find_references(ctx: Ctx, args: Args) -> Answer needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+    if args.optional_string(["kind"])? is .Some(kind) {
+        if std.text.eq_ignore_ascii_case(kind, "string") {
+            if args.int("depth", 1)? > 1 { fail invalid_argument("--depth is not available with --kind string.") }
+            return string_references(ctx, args)?
+        }
+    }
+    let request = parse_references(args)?
+    let depth = parse_ref_depth(args, request)?
+    // The tree has its own default limit.
+    if depth >= 2 { request.limit = (args.optional_int("limit")? ?? DEFAULT_TREE_LIMIT).to_i64() }
+    validate_references(mut request)?
+    let table = args.bool("table", false)?
+    // An incoming target is checked before the APK is opened.
+    let early = !request.outgoing && request.kind != .All
+    let target: Option<RefTarget> = if early { .Some(parse_target(request.target, request.kind)?) } else { .None }
+    ctx.repo.with_apk(request.apk) { a => try {
+        let resolved = if target is .Some(t) { t.clone() } else { parse_target(request.target, request.kind)? }
+        let (class, method) = resolve_target(a, mut resolved, request.outgoing, request.apk)?
+        if depth >= 2 {
+            if resolved.kind == .Type || resolved.signature.is_none() {
+                fail invalid_argument("--depth needs a full method descriptor (Lcls;->name(params)ret) or a field descriptor target.")
+            }
+            return try callers_tree(a, resolved, depth, request.limit.to_u64())
+        }
+        let accepted = accepted_opcodes(request.opcodes)?
+        let window = if request.outgoing {
+            outgoing_page(a, resolved, class, method, request, accepted)?
+        } else {
+            incoming_page(a, resolved, request, accepted)?
+        }
+        respond_references(request, resolved, window, table)
+    } }?
+}
+
+/// The levels of callers to follow: 1 lists references, more asks for a tree.
+priv fn parse_ref_depth(args: Args, r: RefRequest) -> i32 fails { Failure } {
+    let depth = args.int("depth", 1)?
+    if depth < 1 || depth > MAX_TREE_DEPTH { fail invalid_argument("depth must be between 1 and $MAX_TREE_DEPTH.") }
+    if depth >= 2 {
+        if r.outgoing {
+            fail failure(
+                "INVALID_ARGUMENT", "--depth greater than 1 is only available with --direction in (callers).", "Drop --depth, or use --direction in.",
+            )
+        }
+        if r.kind == .Type || r.kind == .All { fail invalid_argument("--depth needs a method or field target (--kind method|field).") }
+    }
+    depth
+}
+
+/// Uses of a string, answered by the anchor search. `offset` is its cursor.
+priv fn string_references(ctx: Ctx, args: Args) -> Answer needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+    let direction = args.optional_string(["direction"])? ?? "incoming"
+    if std.text.lower(direction) != "incoming" {
+        fail failure(
+            "INVALID_ARGUMENT", "String xrefs support incoming lookup only.",
+            "Use search_anchors with kind string, or xref with a method, field, type, or all target.",
+        )
+    }
+    let apk = args.required_string(["apk"])?
+    let target = args.required_string(["target"])?
+    let package = args.optional_string(["package_filter"])?
+    let limit = args.int("limit", DEFAULT_ANCHOR_LIMIT)?
+    let offset = args.int("offset", 0)?
+    let page = search_page(ctx, apk, .String, target, package, limit, offset)?
+    render_anchors(page, args.bool("table", false)?)
+}
+
+priv fn parse_references(args: Args) -> RefRequest fails { Failure } {
+    let apk = args.required_string(["apk"])?
+    let target = args.required_string(["target"])?
+    let directions = ["incoming", "outgoing"]
+    let outgoing = parse_ref_choice(args.optional_string(["direction"])?, directions, "Direction")? == 1
+    let kinds: [RefKind; 5] = [.Auto, .Method, .Field, .Type, .All]
+    let kind = kinds[parse_ref_choice(args.optional_string(["kind"])?, ["auto", "method", "field", "type", "all"], "Kind")?]
+    let opcodes = args.string_list("opcode_filter")?
+    let package = args.optional_string(["package_filter"])?
+    let offset = args.int("offset", 0)?.to_i64()
+    let limit = args.int("limit", DEFAULT_REF_LIMIT)?.to_i64()
+    RefRequest { apk, target, outgoing, kind, opcodes: move opcodes, package, offset, limit }
+}
+
+/// The position of a named choice, in any case and with `-` for `_`. The first is the default.
+priv fn parse_ref_choice(value: Option<str>, names: [str], what: str) -> u64 fails { Failure } {
+    let .Some(v) = value else { return 0 }
+    let wanted = std.text.lower(v).replace("-", "_")
+    for i in 0..names.len() { if names[i] == wanted { return i } }
+    let listed = names[0].clone()
+    for name in names[1..] { listed.push(", $name") }
+    fail failure("INVALID_ARGUMENT", "Invalid $what value '$v'.", "Use one of: $listed.")
+}
+
+priv fn validate_references(mut r: RefRequest) -> () fails { Failure } {
+    if r.offset < 0 {
+        fail failure("INVALID_ARGUMENT", "offset must be non-negative.", "Use a zero-based non-negative pagination offset.")
+    }
+    if r.limit < 1 {
+        fail failure(
+            "INVALID_ARGUMENT", "limit must be between 1 and $MAX_REF_LIMIT.", "Use a bounded page size between 1 and $MAX_REF_LIMIT.",
+        )
+    }
+    if r.package is .Some(p) {
+        let bad = p == "" || utf16_len(p) > MAX_PACKAGE_FILTER_LENGTH
+        for c in p.chars() { if is_ref_whitespace(c) { bad = true } }
+        if bad {
+            fail failure(
+                "INVALID_ARGUMENT", "package_filter must be a non-empty internal package prefix without whitespace.",
+                "Use a prefix such as com/x/composer/ or omit package_filter.",
+            )
+        }
+    }
+    if r.opcodes.len() > MAX_OPCODE_FILTERS {
+        fail failure(
+            "INVALID_ARGUMENT", "opcode_filter may contain at most $MAX_OPCODE_FILTERS values.",
+            "Use a smaller bounded set of opcode names or families.",
+        )
+    }
+    r.limit = std.num.min(r.limit, MAX_REF_LIMIT)
+}
+
+/// `Character.isWhitespace`, which leaves out the no-break spaces.
+priv fn is_ref_whitespace(c: std.text.Char) -> bool {
+    if c >= 0x1c && c <= 0x1f { return true }
+    std.text.is_whitespace(c) && c != 0xa0 && c != 0x85 && c != 0x2007 && c != 0x202f
+}
+
+priv fn invalid_ref_target(target: str, detail: str) -> Failure {
+    failure(
+        "INVALID_DESCRIPTOR", "Malformed target descriptor '$target': $detail",
+        "Use a canonical method (Lpkg/Class;->name(params)return), field (Lpkg/Class;->name:type), or type descriptor.",
+    )
+}
+
+priv fn parse_target(target: str, wanted: RefKind) -> RefTarget fails { Failure } {
+    if target == "" || utf16_len(target) > MAX_TARGET_LENGTH {
+        fail invalid_ref_target(target, "Target descriptor must be non-empty and no longer than $MAX_TARGET_LENGTH characters.")
+    }
+    let parsed = parse_target_text(target)?
+    if wanted != .Auto && wanted != .All && wanted != parsed.kind {
+        fail invalid_ref_target(target, "Target descriptor is ${parsed.kind.wire()}, but kind '${wanted.wire()}' was requested.")
+    }
+    parsed
+}
+
+priv fn parse_target_text(target: str) -> RefTarget fails { Failure } {
+    let whole = RefTarget { kind: .Type, class: target.clone(), name: "", signature: .None, text: target.clone(), defined: false }
+    if target.starts_with("[") {
+        if !is_ref_type(target, false) { fail invalid_ref_target(target, "Malformed array type descriptor.") }
+        return whole
+    }
+    if is_ref_class(target) { return whole }
+    let arrow = target.find("->") catch { NotFound {} => 0 }
+    if arrow == 0 || target[arrow + 2..].contains("->") { fail invalid_ref_target(target, "Missing or repeated '->' member delimiter.") }
+    let class = target[0..arrow].clone()
+    if !is_ref_class(class) { fail invalid_ref_target(target, "The defining class is not a valid class descriptor.") }
+    let member = target[arrow + 2..].clone()
+    if member.contains("(") { return parse_method_target(target, class, member)? }
+    if member.contains(":") {
+        let parts = member.split(":")
+        if parts.len() != 2 || !is_ref_member(parts[0]) {
+            fail invalid_ref_target(target, "Malformed field descriptor; expected name:field-type.")
+        }
+        if !is_ref_type(parts[1], false) { fail invalid_ref_target(target, "Field type is not a valid Dalvik type descriptor.") }
+        return RefTarget { kind: .Field, class, name: parts[0].clone(), signature: .Some(parts[1].clone()), text: target.clone(), defined: false }
+    }
+    if !is_ref_member(member) { fail invalid_ref_target(target, "Method prefix must be a valid member name.") }
+    RefTarget { kind: .Method, class, name: member, signature: .None, text: target.clone(), defined: false }
+}
+
+priv fn parse_method_target(target: str, class: str, member: str) -> RefTarget fails { Failure } {
+    let malformed = invalid_ref_target(target, "Malformed method descriptor; expected name(parameter-descriptors)return-descriptor.")
+    let open = member.find("(") catch { NotFound {} => 0 }
+    let close = member.find_from(")", open) catch { NotFound {} => fail move malformed }
+    let name = member[0..open].clone()
+    if member.count(")") != 1 || member.count("(") != 1 || close + 1 == member.len() || !is_ref_member(name) { fail move malformed }
+    let at = open + 1
+    while at < close {
+        let .Some(next) = ref_type_end(member, at, false) else {
+            fail invalid_ref_target(target, "Method parameter descriptors are not valid Dalvik types.")
+        }
+        at = next
+    }
+    if !is_ref_type(member[close + 1..], true) { fail invalid_ref_target(target, "Method return descriptor is not a valid Dalvik type.") }
+    RefTarget { kind: .Method, class: class.clone(), name, signature: .Some(member[open..].clone()), text: target.clone(), defined: false }
+}
+
+/// Java's letters and digits, close enough for names in descriptors.
+priv fn is_ref_name_char(c: std.text.Char) -> bool {
+    if c < 0x80 { return std.text.is_ascii_alnum(c.to_u8()) || c == '_' || c == '$' }
+    std.text.is_alphanumeric(c)
+}
+
+priv fn is_ref_member(name: str) -> bool {
+    for c in name.chars() { if !is_ref_name_char(c) && c != '<' && c != '>' && c != '-' { return false } }
+    name != ""
+}
+
+priv fn is_ref_class(s: str) -> bool { s.starts_with("L") && s.ends_with(";") && s.len() > 2 && is_ref_class_body(s[1..s.len() - 1]) }
+
+priv fn is_ref_class_body(body: str) -> bool {
+    for part in body.split("/") {
+        if part == "" { return false }
+        for c in part.chars() { if !is_ref_name_char(c) { return false } }
+    }
+    true
+}
+
+priv fn is_ref_type(s: str, allow_void: bool) -> bool {
+    if ref_type_end(s, 0, allow_void) is .Some(end) { end == s.len() } else { false }
+}
+
+/// The byte after the type descriptor that starts at `from`, if one does.
+priv fn ref_type_end(s: str, from: u64, allow_void: bool) -> Option<u64> {
+    let b: [u8] = s
+    let at = from
+    while at < b.len() && b[at] == '[' { at = at + 1 }
+    if at >= b.len() { return .None }
+    match b[at] {
+        'V' => if allow_void && at == from { .Some(at + 1) } else { .None }
+        'Z' | 'B' | 'S' | 'C' | 'I' | 'J' | 'F' | 'D' => .Some(at + 1)
+        'L' => {
+            let end = std.bytes.find_byte(b, at, b.len(), ';')
+            if end == b.len() || !is_ref_class_body(s[at + 1..end]) { .None } else { .Some(end + 1) }
+        }
+        _ => .None
+    }
+}
+
+/// Finds the class of a target and, for a method with a signature, its method index there. Marks the
+/// target as defined when the APK has it.
+priv fn resolve_target(a: Apk, mut t: RefTarget, outgoing: bool, apk: str) -> (Option<ClassRef>, u32) fails { Failure } {
+    let classes = a.find(t.class)
+    if t.kind == .Type {
+        if outgoing && classes.len() > 1 {
+            fail failure(
+                "TARGET_AMBIGUOUS", "Type '${t.class}' appears in multiple DEX class definitions.",
+                "Use an APK with one definition for the requested outgoing class target.",
+            )
+        }
+        t.defined = classes.len() > 0
+        return (if classes.len() == 1 { .Some(classes[0]) } else { .None }, dex.NO_INDEX)
+    }
+    if classes.len() == 0 { return (.None, dex.NO_INDEX) }
+    if classes.len() > 1 {
+        fail failure(
+            "TARGET_AMBIGUOUS", "Class '${t.class}' appears in multiple DEX class definitions.",
+            "Use an APK with one definition for the requested target.",
+        )
+    }
+    let c = classes[0]
+    t.defined = true
+    let .Some(signature) = t.signature.clone() else { return (.Some(c), dex.NO_INDEX) }
+    let v = a.dex(c)
+    let matches: Vec<u32> = []
+    let members = v.members(a.class(c)) catch { dex.Bad { what, .. } => fail ref_scan_failed(apk, what) }
+    if t.kind == .Method {
+        for list in [members.direct_methods.view_of(), members.virtual_methods.view_of()] {
+            for m in list {
+                let id = v.method(m.id)
+                if v.string(id.name) == t.name && v.proto_text(id.proto) == signature { matches.push(m.id) }
+            }
+        }
+    } else {
+        for list in [members.static_fields.view_of(), members.instance_fields.view_of()] {
+            for f in list {
+                let id = v.field(f.id)
+                if v.string(id.name) == t.name && v.type_text(id.ty) == signature { matches.push(f.id) }
+            }
+        }
+    }
+    if matches.len() == 0 { fail ref_target_not_found(t, apk) }
+    if matches.len() > 1 {
+        fail failure(
+            "TARGET_AMBIGUOUS", "Multiple ${t.kind.wire()} definitions matched '${t.text}' in APK '$apk'.",
+            "Use an APK with unique class/member definitions.",
+        )
+    }
+    (.Some(c), matches[0])
+}
+
+priv fn ref_target_not_found(t: RefTarget, apk: str) -> Failure {
+    let what = match t.kind {
+        .Method => "Method"
+        .Field => "Field"
+        _ => "Type"
+    }
+    failure(
+        "TARGET_NOT_FOUND", "$what '${t.text}' was not found in APK '$apk'.",
+        "Verify the exact target signature with search_anchors or inspect_method.",
+    )
+}
+
+priv fn ref_scan_failed(apk: str, detail: str) -> Failure {
+    failure(
+        "REFERENCE_SCAN_FAILED", "Could not scan bytecode in APK '$apk': ${safe_message(detail)}",
+        "Replace or re-obtain the APK, then retry the reference query.",
+    )
+}
+
+/// The range of method or field indices with a class and, if given, a name. Both pools are sorted by
+/// class, then name.
+priv fn ref_members_of(v: view.Dex, kind: RefKind, class: u32, name: Option<u32>) -> (u32, u32) {
+    let count = if kind == .Method { v.method_count } else { v.field_count }
+    let from = first_ref_member(v, kind, count, class, name ?? 0)
+    // One past the last name of the class is where the next class starts.
+    let to = if name is .Some(n) { first_ref_member(v, kind, count, class, n + 1) } else { first_ref_member(v, kind, count, class + 1, 0) }
+    (from, to)
+}
+
+priv fn first_ref_member(v: view.Dex, kind: RefKind, count: u32, class: u32, name: u32) -> u32 {
+    let lo: u32 = 0
+    let hi = count
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let (c, n) = if kind == .Method { (v.method(mid).class, v.method(mid).name) } else { (v.field(mid).class, v.field(mid).name) }
+        if c < class || (c == class && n < name) { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// The index of `class->name(params)ret` in a DEX file, whoever defines it.
+pub fn find_method_id(v: view.Dex, class: str, name: str, signature: str) -> Option<u32> {
+    exact_ref_id(v, .Method, class, name, signature)
+}
+
+priv fn exact_ref_id(v: view.Dex, kind: RefKind, class: str, name: str, signature: str) -> Option<u32> {
+    let .Some(c) = v.find_type(dex.mutf8(class)) else { return .None }
+    let .Some(n) = v.find_string(dex.mutf8(name)) else { return .None }
+    let (from, to) = ref_members_of(v, kind, c, .Some(n))
+    for i in from..to {
+        let text = if kind == .Method { v.proto_text(v.method(i).proto) } else { v.type_text(v.field(i).ty) }
+        if text == signature { return .Some(i) }
+    }
+    .None
+}
+
+/// The pool index a target has in one DEX file, for a target that names one thing.
+pub fn target_id(v: view.Dex, t: RefTarget) -> Option<u32> {
+    if t.kind == .Type { return v.find_type(dex.mutf8(t.text)) }
+    exact_ref_id(v, t.kind, t.class, t.name, t.signature ?? "")
+}
+
+/// One symbol to look up in one DEX file.
+priv struct RefLookup { symbol: str, kind: RefKind, entry: u64, id: u32 }
+
+/// What an incoming query looks up, in output order: by kind, symbol, and entry.
+priv fn incoming_lookups(a: Apk, t: RefTarget, all: bool) -> Vec<RefLookup> {
+    let out: Vec<RefLookup> = []
+    let members = all && t.kind == .Type
+    if t.kind == .Type || t.signature.is_some() {
+        for entry in 0..a.entries.len() {
+            if target_id(a.entries[entry].dex, t) is .Some(id) { out.push(RefLookup { symbol: t.text.clone(), kind: t.kind, entry, id }) }
+        }
+        if !members { return out }
+    }
+    let kinds: Vec<RefKind> = if members { [.Method, .Field] } else { [.Method] }
+    for kind in kinds {
+        let found: Vec<RefLookup> = []
+        for entry in 0..a.entries.len() {
+            let v: view view.Dex = a.entries[entry].dex
+            let .Some(class) = v.find_type(dex.mutf8(t.class)) else { continue }
+            let name: Option<u32> = .None
+            if !members {
+                name = v.find_string(dex.mutf8(t.name))
+                if name.is_none() { continue }
+            }
+            let (from, to) = ref_members_of(v, kind, class, name)
+            for id in from..to {
+                found.push(RefLookup { symbol: if kind == .Method { v.method_text(id) } else { v.field_text(id) }, kind, entry, id })
+            }
+        }
+        found.sort_by { (x: RefLookup, y: RefLookup) -> std.Ordering => x.symbol.cmp(y.symbol) }
+        for r in move found { out.push(move r) }
+    }
+    out
+}
+
+/// The requested page of references, and how many there are in all.
+priv struct RefWindow { from: i64, limit: i64, total: i64, lines: Vec<str>, notes: Vec<str> }
+
+/// Counts a reference. Returns whether it is on the page.
+priv fn RefWindow.shows(mut w: RefWindow) -> bool {
+    w.total = w.total + 1
+    w.total > w.from && w.lines.len().to_i64() < w.limit
+}
+
+/// Below this many bodies a scan stays on one core, since sharing it out would cost more than it saves.
+priv const MIN_PARALLEL_BODIES: u64 = 512
+priv const BODIES_PER_TASK: u64 = 512
+
+/// Some of the methods that use an entry of a pool, by position among its users.
+@derive(Copy)
+pub struct UserRun { pub entry: u64, pub pool: u8, pub id: u32, from: u64, to: u64 }
+
+/// Appends the runs that cover the users of a pool entry. There is one even when nothing uses it.
+pub fn push_user_runs(a: Apk, refs: ApkRefs, entry: u64, pool: u8, id: u32, mut out: Vec<UserRun>) {
+    let count = refs.dexes[entry].users(a.entries[entry].dex, pool, id).len()
+    let from: u64 = 0
+    while true {
+        let to = std.num.min(from + BODIES_PER_TASK, count)
+        out.push(UserRun { entry, pool, id, from, to })
+        if to == count { return }
+        from = to
+    }
+}
+
+pub fn UserRun.methods(r: UserRun, a: Apk, refs: ApkRefs) -> Vec<Found> {
+    let v: view view.Dex = a.entries[r.entry].dex
+    refs.dexes[r.entry].methods(v, refs.dexes[r.entry].users(v, r.pool, r.id)[r.from..r.to])
+}
+
+pub fn worth_sharing(runs: [UserRun]) -> bool {
+    let bodies: u64 = 0
+    for r in runs { bodies = bodies + r.to - r.from }
+    bodies >= MIN_PARALLEL_BODIES
+}
+
+/// Counts `n` references at once when none of them is on the page.
+priv fn RefWindow.skips(mut w: RefWindow, n: i64) -> bool {
+    if w.total + n > w.from && w.lines.len().to_i64() < w.limit { return false }
+    w.total = w.total + n
+    true
+}
+
+priv fn incoming_page(a: Apk, t: RefTarget, r: RefRequest, accepted: [bool]) -> RefWindow
+needs { std.tasks.Tasks } fails { Failure } {
+    let lookups = incoming_lookups(a, t, r.kind == .All)
+    let package: Option<Vec<u8>> = if r.package is .Some(p) { .Some(dex.mutf8(p)) } else { .None }
+    a.with_refs { refs => try {
+        let runs: Vec<UserRun> = []
+        for lookup in lookups {
+            // The first file that cannot be used ends the search, once the ones before it are listed.
+            if refs.dexes[lookup.entry].problem.is_some() {
+                runs.push(UserRun { entry: lookup.entry, pool: lookup.kind.pool(), id: lookup.id, from: 0, to: 0 })
+                break
+            }
+            push_user_runs(a, refs, lookup.entry, lookup.kind.pool(), lookup.id, mut runs)
+        }
+        let shared = worth_sharing(runs)
+        let counted: Vec<Vec<RefBody>> = []
+        if shared { counted = std.tasks.par_map_dynamic(runs, 1) { run => run_bodies(a, refs, run, package, .Some(accepted)) } }
+        let w = RefWindow { from: r.offset, limit: r.limit, total: 0, lines: [], notes: [] }
+        for i in 0..runs.len() {
+            let run = runs[i]
+            if refs.dexes[run.entry].problem is .Some(what) { fail ref_scan_failed(r.apk, what) }
+            let v: view view.Dex = a.entries[run.entry].dex
+            for b in if shared { std.mem.take(mut counted[i]) } else { run_bodies(a, refs, run, package, .None) } {
+                // Only the bodies on the page are read again.
+                if b.count is .Some(n) { if w.skips(n) { continue } }
+                body_references(v, b.class, b.method, accepted, run.pool, run.id, .None, mut w) catch {
+                    dex.Bad { what, .. } => fail ref_scan_failed(r.apk, what)
+                }
+            }
+        }
+        w
+    } }?
+}
+
+/// A body that uses the target, the type of its class, and how many references it has, if that is known.
+@derive(Copy)
+priv struct RefBody { class: u32, method: view.Member, count: Option<i64> }
+
+/// The bodies of a run in a package. They are counted when `accepted` is given, except for one that
+/// cannot be read, so that listing it fails.
+priv fn run_bodies(a: Apk, refs: ApkRefs, run: UserRun, package: Option<Vec<u8>>, accepted: Option<[bool]>) -> Vec<RefBody> {
+    let v: view view.Dex = a.entries[run.entry].dex
+    let out: Vec<RefBody> = []
+    for f in run.methods(a, refs) {
+        let class = v.class(f.class).ty
+        if package is .Some(p) { if !ref_in_package(v.type_bytes(class), p) { continue } }
+        let count: Option<i64> = .None
+        if accepted is .Some(ops) {
+            let w = RefWindow { from: 0, limit: 0, total: 0, lines: [], notes: [] }
+            if (try body_references(v, class, f.method, ops, run.pool, run.id, .None, mut w)).is_ok() { count = .Some(w.total) }
+        }
+        out.push(RefBody { class, method: f.method, count })
+    }
+    out
+}
+
+/// Lists the references in one body: those to `id` in a pool, or with `NO_INDEX` those to anything in
+/// `package`.
+priv fn body_references(
+    v: view.Dex, class: u32, m: view.Member, accepted: [bool], pool: u8, id: u32, package: Option<str>, mut w: RefWindow,
+) -> () fails { dex.Bad } {
+    let d = v.data.view_of()
+    let code = v.code(m.code)?
+    let left = code.units.to_u64()
+    let at = code.insns
+    let index: u64 = 0
+    let prefix: Vec<u8> = if package is .Some(p) { dex.mutf8(p) } else { [] }
+    // Names and lines are only worked out when the page shows one of the references.
+    let heading = ""
+    let lines: Vec<(u64, i64)> = []
+    while left > 0 {
+        let units = units_at(d, at, left)
+        if units == 0 { fail dex.Bad { at, what: "truncated instruction" } }
+        let op = d[at]
+        let kind = op_ref(op)
+        if kind >= REF_TYPE && accepted[op.to_u64()] {
+            let target = ref_at(d, at, kind).to_u32()
+            let wanted = if id != dex.NO_INDEX { kind == pool && target == id } else { ref_in_package(v.type_bytes(ref_owner(v, kind, target)), prefix) }
+            if wanted && w.shows() {
+                if heading == "" {
+                    heading = "${v.type_text(class)}->${v.signature(m.id)}"
+                    lines = debug_line_table(v, code.debug)?
+                }
+                let offset = (at - code.insns) / 2
+                let line = if source_line(lines, offset) is .Some(n) { " line $n" } else { "" }
+                let symbol = match kind {
+                    REF_METHOD => v.method_text(target)
+                    REF_FIELD => v.field_text(target)
+                    _ => v.type_text(target)
+                }
+                let info = dexlib2_opcode_name(op.to_u16()) ?? ""
+                w.lines.push("$heading [$info @ offset $offset (#$index)$line] -> $symbol")
+            }
+        }
+        at = at + units * 2
+        left = left - units
+        index = index + 1
+    }
+}
+
+/// The class whose package an outgoing reference is filtered by.
+priv fn ref_owner(v: view.Dex, kind: u8, id: u32) -> u32 {
+    match kind {
+        REF_METHOD => v.method(id).class
+        REF_FIELD => v.field(id).class
+        _ => id
+    }
+}
+
+priv fn outgoing_page(a: Apk, t: RefTarget, class: Option<ClassRef>, method: u32, r: RefRequest, accepted: [bool]) -> RefWindow
+fails { Failure } {
+    if t.kind == .Field {
+        fail failure(
+            "INVALID_ARGUMENT",
+            "Outgoing references require a concrete method or class target; fields do not contain executable bytecode.",
+            "Use direction incoming for field readers/writers, or target the method that accesses the field.",
+        )
+    }
+    let w = RefWindow { from: r.offset, limit: r.limit, total: 0, lines: [], notes: [] }
+    let .Some(c) = class else {
+        w.notes.push("Target is not defined in the APK, so no outgoing bytecode can be scanned.")
+        return w
+    }
+    let v = a.dex(c)
+    let methods: Vec<view.Member> = []
+    methods_into(v, c.index, mut methods) catch { dex.Bad { what, .. } => fail ref_scan_failed(r.apk, what) }
+    let selected = false
+    for m in methods {
+        if t.kind == .Method {
+            if t.signature.is_some() {
+                if m.id != method { continue }
+            } else if v.string(v.method(m.id).name) != t.name {
+                continue
+            }
+        }
+        selected = true
+        if m.code == 0 { continue }
+        body_references(v, a.class(c).ty, m, accepted, 0, dex.NO_INDEX, .Some(r.package.clone() ?? ""), mut w) catch {
+            dex.Bad { what, .. } => fail ref_scan_failed(r.apk, what)
+        }
+    }
+    if !selected && t.kind == .Method { fail ref_target_not_found(t, r.apk) }
+    w
+}
+
+/// Whether a class, or an array of it, is in a package. The filter may start with `L`.
+priv fn ref_in_package(descriptor: [u8], filter: [u8]) -> bool {
+    let name = if descriptor.len() > 0 && descriptor[0] == '[' { descriptor[1..] } else { descriptor }
+    if name.len() > 0 && name[0] == 'L' { name = name[1..] }
+    std.bytes.starts_with(name, if filter.len() > 0 && filter[0] == 'L' { filter[1..] } else { filter })
+}
+
+/// The address and line of each line entry in a debug program.
+pub fn debug_line_table(v: view.Dex, off: u32) -> Vec<(u64, i64)> fails { dex.Bad } {
+    let out: Vec<(u64, i64)> = []
+    let debug = v.debug(off)?
+    let address: u64 = 0
+    let line = debug.line.to_i64()
+    for op in debug.ops {
+        match op {
+            .AdvancePc { units } => address = address + units.to_u64()
+            .AdvanceLine { lines } => line = line + lines
+            .Line { units, lines } => {
+                address = address + units.to_u64()
+                line = line + lines
+                out.push((address, line))
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The line at a code offset: that of the last entry at or before it.
+pub fn source_line(table: [(u64, i64)], offset: u64) -> Option<i64> {
+    let lo: u64 = 0
+    let hi = table.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if table[mid].0 <= offset { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { .None } else { .Some(table[lo - 1].1) }
+}
+
+/// The opcode bytes the filters take. Every filter is an opcode name or a family.
+priv fn accepted_opcodes(filters: [str]) -> Vec<bool> fails { Failure } {
+    let out = Vec.filled<bool>(256, filters.len() == 0)
+    let values: Vec<str> = []
+    for i in 0..filters.len() {
+        if filters[i] == "" || utf16_len(filters[i]) > MAX_OPCODE_FILTER_LENGTH {
+            fail failure(
+                "UNKNOWN_OPCODE_FILTER", "opcode_filter[$i] must be a non-empty opcode or opcode family.",
+                "Use a Dalvik opcode such as INVOKE_STATIC, IGET_OBJECT, or a documented family such as INVOKE.",
+            )
+        }
+        values.push(std.text.upper(filters[i]).replace("-", "_").replace("/", "_"))
+    }
+    for value in values {
+        let families = ref_opcode_family(value)
+        if families.len() == 0 && (trim_space(value) != value || !is_dexlib2_opcode_name(value)) {
+            fail failure(
+                "UNKNOWN_OPCODE_FILTER", "Unknown opcode filter '$value'.",
+                "Use a valid dexlib2 opcode name or one of INVOKE, IGET, IPUT, SGET, SPUT, FIELD_READ, FIELD_WRITE.",
+            )
+        }
+        for op in 0..256u64 {
+            let name = dexlib2_opcode_name(op.to_u16()) ?? ""
+            if name == value { out[op] = true }
+            for family in families { if name == family || name.starts_with("${family}_") { out[op] = true } }
+        }
+    }
+    out
+}
+
+priv fn ref_opcode_family(value: str) -> Vec<str> {
+    match value {
+        "INVOKE" | "IGET" | "IPUT" | "SGET" | "SPUT" => [value.clone()]
+        "FIELD_READ" => ["IGET", "SGET"]
+        "FIELD_WRITE" => ["IPUT", "SPUT"]
+        _ => []
+    }
+}
+
+priv fn respond_references(r: RefRequest, t: RefTarget, w: RefWindow, table: bool) -> Answer {
+    let resolved = Obj.new()
+    resolved.text("kind", t.kind.wire())
+    resolved.text("defining_class", t.class)
+    resolved.text("descriptor", t.text)
+    resolved.bool("is_defined_in_apk", t.defined)
+    if t.kind != .Type { resolved.text("name", t.name) }
+    let end = w.from + w.lines.len().to_i64()
+    let pagination = Obj.new()
+    pagination.int("total_count", w.total)
+    pagination.int("offset", w.from)
+    pagination.int("limit", w.limit)
+    pagination.bool("has_more", end < w.total)
+    pagination.opt_int("next_offset", if end < w.total { .Some(end) } else { .None })
+    let o = Obj.new()
+    o.text("apk", r.apk)
+    o.text("target", r.target)
+    o.json("resolved_target", resolved.done())
+    o.text("direction", if r.outgoing { "outgoing" } else { "incoming" })
+    o.text("kind", r.kind.wire())
+    o.text("format", "compact")
+    o.texts("references", w.lines)
+    o.json("pagination", pagination.done())
+    o.json("diagnostics", reference_diagnostics(t, r.outgoing, w))
+    answer(o.done(), no_matches(std.text.join(w.lines, "\n"), table))
+}
+
+priv fn reference_diagnostics(t: RefTarget, outgoing: bool, w: RefWindow) -> str {
+    let notes = w.notes.clone()
+    if !t.defined {
+        notes.push("Target '${t.text}' is not defined in the APK; incoming references may still originate from APK code.")
+    }
+    if w.total == 0 {
+        notes.push("Target '${t.text}' has 0 ${if outgoing { "outgoing" } else { "incoming" }} references after the requested filters.")
+    }
+    if notes.len() == 0 { return "null" }
+    if notes.len() > MAX_DIAGNOSTIC_NOTES { notes.truncate(MAX_DIAGNOSTIC_NOTES) }
+    let o = Obj.new()
+    o.texts("notes", notes)
+    o.text("target_status", if t.defined { "FOUND_IN_APK" } else { "FRAMEWORK_OR_EXTERNAL" })
+    o.done()
+}

@@ -1,0 +1,177 @@
+namespace server
+
+/// The arguments of one request, with the checks and messages every command shares. A lookup by
+/// several names uses the first one present.
+pub struct Args { priv keys: Vec<str>, priv values: Vec<std.json.Value> }
+
+pub fn Args.of(root: std.json.Value) -> Args {
+    let out = Args { keys: [], values: [] }
+    if root is .Object { keys, values } {
+        for i in 0..keys.len() {
+            out.keys.push(keys[i].clone())
+            out.values.push(values[i].clone())
+        }
+    }
+    out
+}
+
+priv fn position(a: Args, name: str) -> Option<u64> {
+    for i in 0..a.keys.len() { if a.keys[i] == name { return .Some(i) } }
+    .None
+}
+
+pub fn Args.has(a: Args, name: str) -> bool { position(a, name).is_some() }
+
+pub fn Args.get(a: Args, name: str) -> Option<std.json.Value> {
+    if position(a, name) is .Some(i) { .Some(a.values[i].clone()) } else { .None }
+}
+
+pub fn Args.set(mut a: Args, name: str, value: std.json.Value) {
+    if position(a, name) is .Some(i) {
+        a.values[i] = value.clone()
+    } else {
+        a.keys.push(name.clone())
+        a.values.push(value.clone())
+    }
+}
+
+pub fn Args.without(a: Args, name: str) -> Args {
+    let out = Args { keys: [], values: [] }
+    for i in 0..a.keys.len() {
+        if a.keys[i] != name {
+            out.keys.push(a.keys[i].clone())
+            out.values.push(a.values[i].clone())
+        }
+    }
+    out
+}
+
+pub fn Args.for_apk(a: Args, apk: str) -> Args {
+    let out = a.without("apks")
+    out.set("apk", .Str { value: apk.clone() })
+    out
+}
+
+priv fn first(a: Args, names: [str]) -> Option<u64> {
+    for name in names { if position(a, name) is .Some(i) { return .Some(i) } }
+    .None
+}
+
+pub fn Args.required_string(a: Args, names: [str]) -> str fails { Failure } {
+    let .Some(i) = first(a, names) else { fail invalid_argument("${names[0]} must be provided.") }
+    if a.values[i] is .Str { value } { if value.trim() != "" { return value.clone() } }
+    fail invalid_argument("${a.keys[i]} must be a non-empty string.")
+}
+
+pub fn Args.optional_string(a: Args, names: [str]) -> Option<str> fails { Failure } {
+    let .Some(i) = first(a, names) else { return .None }
+    if a.values[i] is .Null { return .None }
+    let .Str { value } = a.values[i] else { fail invalid_argument("${a.keys[i]} must be a string when provided.") }
+    if value.trim() == "" { fail invalid_argument("${a.keys[i]} must be non-empty when provided.") }
+    .Some(value.clone())
+}
+
+pub fn Args.optional_string_or_number(a: Args, names: [str]) -> Option<str> fails { Failure } {
+    if first(a, names) is .Some(i) {
+        if a.values[i] is .Number { value } { return .Some(value.text.clone()) }
+        if !(a.values[i] is .Str { .. }) && !(a.values[i] is .Null) {
+            fail invalid_argument("${a.keys[i]} must be a string or number when provided.")
+        }
+    }
+    a.optional_string(names)?
+}
+
+/// Accepts integers, whole decimals such as `3.0`, and numeric strings.
+pub fn Args.optional_int(a: Args, name: str) -> Option<i32> fails { Failure } {
+    let .Some(i) = position(a, name) else { return .None }
+    let parsed: Option<i64> = match a.values[i] {
+        .Null => return .None
+        .Number { .. } => {
+            let whole = a.values[i].as_i64()
+            if whole.is_none() {
+                if a.values[i].as_f64() is .Some(f) {
+                    if f == std.f64.trunc(f) && std.f64.abs(f) < 9.2e18 { whole = .Some(f.to_i64()) }
+                }
+            }
+            whole
+        }
+        .Str { value } => parse_i64(value)
+        _ => .None
+    }
+    in_range(name, parsed)?
+}
+
+pub fn Args.int(a: Args, name: str, otherwise: i32) -> i32 fails { Failure } { a.optional_int(name)? ?? otherwise }
+
+/// Like `optional_int`, but only integral JSON numbers count, as some commands always required.
+pub fn Args.optional_strict_int(a: Args, name: str) -> Option<i32> fails { Failure } {
+    let .Some(i) = position(a, name) else { return .None }
+    if a.values[i] is .Null { return .None }
+    in_range(name, a.values[i].as_i64())?
+}
+
+pub fn Args.strict_int(a: Args, name: str, otherwise: i32) -> i32 fails { Failure } { a.optional_strict_int(name)? ?? otherwise }
+
+priv fn in_range(name: str, value: Option<i64>) -> Option<i32> fails { Failure } {
+    let .Some(n) = value else { fail invalid_argument("$name must be an integer.") }
+    if n < -2147483648 || n > 2147483647 { fail invalid_argument("$name is outside the supported integer range.") }
+    .Some(n.to_i32())
+}
+
+pub fn Args.bool(a: Args, name: str, otherwise: bool) -> bool fails { Failure } {
+    let .Some(i) = position(a, name) else { return otherwise }
+    match a.values[i] {
+        .Null => otherwise
+        .Bool { value } => value
+        _ => fail invalid_argument("$name must be a boolean.")
+    }
+}
+
+/// The items of an array, or none when it is absent.
+pub fn Args.list(a: Args, name: str, allow_null: bool) -> Vec<std.json.Value> fails { Failure } {
+    let out: Vec<std.json.Value> = []
+    let .Some(i) = position(a, name) else { return out }
+    if a.values[i] is .Null { return out }
+    let .List { items } = a.values[i] else { fail invalid_argument("$name must be an array.") }
+    for k in 0..items.len() {
+        if items[k] is .Null { if !allow_null { fail invalid_argument("$name must not contain null values.") } }
+        out.push(items[k].clone())
+    }
+    out
+}
+
+pub fn Args.string_list(a: Args, name: str) -> Vec<str> fails { Failure } {
+    let out: Vec<str> = []
+    let items = a.list(name, true)?
+    for i in 0..items.len() {
+        let text = items[i].as_str() ?? ""
+        if text.trim() == "" { fail invalid_argument("$name[$i] must be a non-empty string.") }
+        out.push(text)
+    }
+    out
+}
+
+pub fn Args.optional_string_list(a: Args, name: str) -> Option<Vec<str>> fails { Failure } {
+    if position(a, name) is .Some(i) { if !(a.values[i] is .Null) { return .Some(a.string_list(name)?) } }
+    .None
+}
+
+/// A decimal `i64` with an optional sign, or none.
+pub fn parse_i64(text: str) -> Option<i64> {
+    let at: u64 = 0
+    let negative = text.starts_with("-")
+    if negative || text.starts_with("+") { at = 1 }
+    if at == text.len() { return .None }
+    let limit: u64 = if negative { 0x8000000000000000 } else { 0x7fffffffffffffff }
+    let total: u64 = 0
+    while at < text.len() {
+        let b = text.byte(at)
+        if b < '0' || b > '9' { return .None }
+        let digit = (b - '0').to_u64()
+        if total > (limit - digit) / 10 { return .None }
+        total = total * 10 + digit
+        at = at + 1
+    }
+    if !negative { return .Some(total.to_i64()) }
+    if total == limit { .Some(std.i64.MIN) } else { .Some(-(total.to_i64())) }
+}

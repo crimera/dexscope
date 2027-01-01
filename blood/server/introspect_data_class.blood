@@ -1,0 +1,183 @@
+namespace server
+
+// The labels a data class formatter such as `toString` writes. The JVM never matched them to fields,
+// so every label is reported as unmapped and `fields` stays empty.
+
+priv const MAX_REQUEST_LABELS: u64 = 256
+priv const MAX_FORMATTER_INSNS: u64 = 10000
+priv const MAX_FOUND_LABELS: u64 = 256
+priv const MAX_LITERAL_UNITS: u64 = 4096
+
+priv struct DataLabel { label: str, literal: str }
+
+pub fn introspect_data_class(ctx: Ctx, args: Args) -> Answer needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+    let (class, method) = split_method_arguments(args, .Some("toString()Ljava/lang/String;"), ["method_signature", "method"])?
+    let apk = args.required_string(["apk"])?
+    let labels = args.optional_string_list("labels")? ?? []
+    check_introspection(apk, class, method, labels)?
+    ctx.repo.with_apk(apk) { a => try introspect_answer(a, apk, class, method, labels) }?
+}
+
+priv fn introspect_answer(a: Apk, apk: str, class: str, method: str, wanted: Vec<str>) -> Answer fails { Failure } {
+    let found = resolve_class(a, class, apk)?
+    let v = a.dex(found)
+    let entry = resolve_method(v, found.index, class, method)?
+    if entry.code == 0 || entry.flags & 0x500 != 0 {
+        fail failure(
+            "METHOD_NO_IMPLEMENTATION", "Method '$method' in class '$class' has no inspectable bytecode implementation.",
+            "Choose a concrete, non-native method with a DEX code item.",
+        )
+    }
+    let signature = v.signature(entry.method)
+    let subject = "$class->$signature"
+    let code = Disassembly.new(v, class, entry, false) catch {
+        Failure { message, .. } => fail introspection_failed("'$subject'", "Could not read the instruction stream: $message")
+    }
+    if code.len() > MAX_FORMATTER_INSNS {
+        fail introspection_failed("'$subject' at instruction $MAX_FORMATTER_INSNS", "Instruction stream exceeds the bounded limit of $MAX_FORMATTER_INSNS.")
+    }
+    let body = v.code(entry.code) catch { dex.Bad { what, .. } => fail introspection_failed("'$subject'", what) }
+    let all = data_labels(v, v.insns(body), subject)?
+    let missing: Vec<str> = []
+    for w in wanted {
+        let known = false
+        for l in all { if l.label == w || l.literal == w { known = true } }
+        if !known && !missing.contains(w) { missing.push(w.clone()) }
+    }
+    if !missing.is_empty() {
+        fail failure(
+            "LABEL_NOT_FOUND", "Requested label(s) '${std.text.join(missing, "', '")}' were not found in '$subject'.",
+            "Use labels returned by the formatter's const-string literals or omit labels.",
+        )
+    }
+    if all.is_empty() {
+        fail failure(
+            "NO_FIELDS_FOUND", "No recognizable data-class labels were found in '$subject'.",
+            "Choose a data-class formatter or serializer method containing label string literals.",
+        )
+    }
+    let selected: u64 = 0
+    let shown: Vec<str> = []
+    for l in all {
+        if wanted.len() > 0 && !wanted.contains(l.label) && !wanted.contains(l.literal) { continue }
+        selected = selected + 1
+        if !shown.contains(l.label) { shown.push(l.label.clone()) }
+    }
+    if selected > MAX_FOUND_LABELS {
+        fail failure(
+            "INTROSPECTION_FAILED", "The selected labels for '$subject' exceed the bounded limit of $MAX_FOUND_LABELS.",
+            "Use a narrower formatter method or request a smaller model surface.",
+        )
+    }
+    let o = Obj.new()
+    o.text("class", class)
+    o.text("method", signature)
+    o.json("fields", "[]")
+    o.texts("unmapped_labels", shown)
+    answer(o.done(), "# $subject\nunmapped: ${std.text.join(shown, ", ")}")
+}
+
+/// The labels of the string literals the code loads, in order.
+priv fn data_labels(v: view.Dex, insns: [u16], subject: str) -> Vec<DataLabel> fails { Failure } {
+    let out: Vec<DataLabel> = []
+    let at: u64 = 0
+    let position: u64 = 0
+    while at < insns.len() {
+        let op = insns[at] & 0xff
+        if op == 0x1a || op == 0x1b {
+            let index = insns[at + 1].to_u32() | if op == 0x1b { insns[at + 2].to_u32() << 16 } else { 0 }
+            let where = "'$subject' at instruction $position"
+            if index >= v.string_count { fail introspection_failed(where, "String reference $index is outside the string pool.") }
+            let literal = v.string_bytes(index)
+            if data_label(literal) is .Some(label) {
+                let text = view.text(literal)
+                if utf16_len(text) > MAX_LITERAL_UNITS {
+                    fail introspection_failed(where, "Recognizable label literal exceeds the bounded output length of $MAX_LITERAL_UNITS.")
+                }
+                out.push(DataLabel { label: label.clone(), literal: text })
+            }
+        }
+        at = at + dexlib2_units(insns, at)
+        position = position + 1
+    }
+    out
+}
+
+priv fn introspection_failed(subject: str, detail: str) -> Failure {
+    failure(
+        "INTROSPECTION_FAILED", "Could not introspect $subject: $detail",
+        "Replace or re-obtain the APK, then retry introspection.",
+    )
+}
+
+priv fn check_introspection(apk: str, class: str, method: str, labels: [str]) fails { Failure } {
+    if utf16_len(apk) > 512 {
+        fail failure(
+            "INVALID_ARGUMENT", "apk path exceeds the supported length.", "Use an explicit APK path within the supported length limit.",
+        )
+    }
+    if !is_valid_class_descriptor(class) {
+        fail failure(
+            "INVALID_ARGUMENT", "class_descriptor must be a valid class descriptor.", "Use a descriptor such as Lcom/example/Model;.",
+        )
+    }
+    if utf16_len(class) > 1024 {
+        fail failure(
+            "INVALID_ARGUMENT", "class_descriptor exceeds the supported descriptor length.",
+            "Use the exact class descriptor returned by search_anchors.",
+        )
+    }
+    // Unlike for inspect_method, a bare name is not enough.
+    if utf16_len(method) > 2048 || !method.contains("(") || !is_valid_method_signature(method) {
+        fail failure(
+            "INVALID_ARGUMENT", "method_signature must use name(parameter-descriptors)return-descriptor format.",
+            "Use toString()Ljava/lang/String; or the exact formatter signature returned by search_anchors.",
+        )
+    }
+    for label in labels {
+        if label == "" || utf16_len(label) > 256 {
+            fail failure(
+                "INVALID_ARGUMENT", "labels must contain non-empty strings no longer than 256 characters.",
+                "Provide semantic labels or omit labels to discover all fields.",
+            )
+        }
+    }
+    if labels.len() > MAX_REQUEST_LABELS {
+        fail failure(
+            "INVALID_ARGUMENT", "labels may contain at most $MAX_REQUEST_LABELS values.", "Request a smaller bounded subset of labels.",
+        )
+    }
+}
+
+/// What Java and Kotlin together call white space.
+priv fn is_java_space(unit: u32) -> bool {
+    (unit >= 0x09 && unit <= 0x0d) || (unit >= 0x1c && unit <= 0x20) || unit == 0xa0 || unit == 0x1680 || (unit >= 0x2000 && unit <= 0x200a) ||
+        unit == 0x2028 || unit == 0x2029 || unit == 0x202f || unit == 0x205f || unit == 0x3000
+}
+
+priv fn is_label(name: [u8]) -> bool {
+    for b in name { if !(std.text.is_ascii_alnum(b) || b == '_' || b == '$') { return false } }
+    name.len() > 0
+}
+
+/// The label in a literal shaped like `Name(label=`, `, label=`, or `label=`.
+priv fn data_label(literal: [u8]) -> Option<str> {
+    let end = literal.len()
+    let open = std.bytes.find_byte(literal, 0, end, '(')
+    let equals = std.bytes.find_byte(literal, 0, end, '=')
+    if equals == end { return .None }
+    if open < equals && is_label(literal[0..open]) && is_label(literal[open + 1..equals]) {
+        return .Some(view.text(literal[open + 1..equals]))
+    }
+    if literal[0] == ',' {
+        let start: u64 = 1
+        while start < end {
+            let next = start
+            if !is_java_space(dex.utf16_unit(literal, mut next)) { break }
+            start = next
+        }
+        let until = std.bytes.find_byte(literal, start, end, '=')
+        if until < end && is_label(literal[start..until]) { return .Some(view.text(literal[start..until])) }
+    }
+    if is_label(literal[0..equals]) { .Some(view.text(literal[0..equals])) } else { .None }
+}

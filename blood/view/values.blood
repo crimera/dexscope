@@ -1,0 +1,204 @@
+// Copyright (C) 2026 Reseam contributors, AGPL-3.0-or-later.
+namespace view
+
+/// An `encoded_value`. Indices point into the file's pools.
+pub enum Value {
+    Byte { value: i64 },
+    Short { value: i64 },
+    /// A UTF-16 code unit.
+    Char { value: u32 },
+    Int { value: i64 },
+    Long { value: i64 },
+    Float { value: f32 },
+    Double { value: f64 },
+    MethodType { proto: u32 },
+    MethodHandle { index: u32 },
+    String { index: u32 },
+    Type { index: u32 },
+    Field { index: u32 },
+    Method { index: u32 },
+    Enum { field: u32 },
+    Array { items: Vec<Value> },
+    Annotation { annotation: Annotation },
+    Null,
+    Boolean { value: bool },
+}
+
+pub struct Element { pub name: u32, pub value: Value }
+
+/// `visibility` is 0 build, 1 runtime, 2 system, and 255 for an annotation inside another value.
+pub struct Annotation { pub visibility: u8, pub ty: u32, pub elements: Vec<Element> }
+
+/// The annotations of one member, by its field or method index.
+pub struct Annotated { pub id: u32, pub annotations: Vec<Annotation> }
+
+pub struct ParamAnnotations { pub id: u32, pub params: Vec<Vec<Annotation>> }
+
+pub struct Directory {
+    pub class: Vec<Annotation>,
+    pub fields: Vec<Annotated>,
+    pub methods: Vec<Annotated>,
+    pub params: Vec<ParamAnnotations>,
+}
+
+/// The array at `off`, or none for zero. Static initial values are one of these.
+pub fn Dex.values(v: Dex, off: u32) -> Vec<Value> fails { dex.Bad } {
+    if off == 0 { return [] }
+    let at = off.to_u64()
+    read_array(v.data, mut at, 0)?
+}
+
+priv fn read_array(d: [u8], mut at: u64, depth: u64) -> Vec<Value> fails { dex.Bad } {
+    let out: Vec<Value> = []
+    for _ in 0..dex.get_uleb(d, mut at)? { out.push(read_value(d, mut at, depth)?) }
+    out
+}
+
+priv fn read_value(d: [u8], mut at: u64, depth: u64) -> Value fails { dex.Bad } {
+    if depth > 64 { fail dex.Bad { at, what: "values nested too deeply" } }
+    let head = dex.get_u8(d, mut at)?
+    let kind = head & 0x1f
+    let size = (head >> 5).to_u64() + 1
+    if kind == 0x1c { return .Array { items: read_array(d, mut at, depth + 1)? } }
+    if kind == 0x1d { return .Annotation { annotation: read_annotation(d, mut at, 255, depth + 1)? } }
+    if kind == 0x1e { return .Null }
+    if kind == 0x1f { return .Boolean { value: head > 0x1f } }
+    dex.need(d, at, size)?
+    let raw: u64 = 0
+    for i in 0..size { raw = raw | (d[at + i].to_u64() << (i * 8)) }
+    at = at + size
+    let bits = size * 8
+    // Integers are sign-extended; floats keep their high bytes.
+    let signed = if bits < 64 && (raw >> (bits - 1)) == 1 { (raw | (std.u64.MAX << bits)).to_i64() } else { raw.to_i64() }
+    let index = (raw & 0xffffffff).to_u32()
+    match kind {
+        0x00 => .Byte { value: signed }
+        0x02 => .Short { value: signed }
+        0x03 => .Char { value: index }
+        0x04 => .Int { value: signed }
+        0x06 => .Long { value: signed }
+        0x10 => .Float { value: std.f32.from_bits((raw << (32 - std.num.min(bits, 32))).to_u32()) }
+        0x11 => .Double { value: std.f64.from_bits(raw << (64 - bits)) }
+        0x15 => .MethodType { proto: index }
+        0x16 => .MethodHandle { index }
+        0x17 => .String { index }
+        0x18 => .Type { index }
+        0x19 => .Field { index }
+        0x1a => .Method { index }
+        0x1b => .Enum { field: index }
+        _ => fail dex.Bad { at, what: "unknown encoded value type $kind" }
+    }
+}
+
+priv fn read_annotation(d: [u8], mut at: u64, visibility: u8, depth: u64) -> Annotation fails { dex.Bad } {
+    let ty = dex.get_uleb(d, mut at)?
+    let elements: Vec<Element> = []
+    for _ in 0..dex.get_uleb(d, mut at)? {
+        let name = dex.get_uleb(d, mut at)?
+        elements.push(Element { name, value: read_value(d, mut at, depth)? })
+    }
+    Annotation { visibility, ty, elements: move elements }
+}
+
+priv fn read_set(d: [u8], off: u32) -> Vec<Annotation> fails { dex.Bad } {
+    let out: Vec<Annotation> = []
+    if off == 0 { return out }
+    let at = off.to_u64()
+    for _ in 0..dex.get_u32(d, mut at)? {
+        let item = dex.get_u32(d, mut at)?.to_u64()
+        let visibility = dex.get_u8(d, mut item)?
+        out.push(read_annotation(d, mut item, visibility, 0)?)
+    }
+    out
+}
+
+/// Only the annotations on the class itself.
+pub fn Dex.class_annotations(v: Dex, c: Class) -> Vec<Annotation> fails { dex.Bad } {
+    if c.annotations == 0 { return [] }
+    let at = c.annotations.to_u64()
+    read_set(v.data, dex.get_u32(v.data, mut at)?)?
+}
+
+pub fn Dex.annotations(v: Dex, c: Class) -> Directory fails { dex.Bad } {
+    let out = Directory { class: [], fields: [], methods: [], params: [] }
+    if c.annotations == 0 { return out }
+    let d = v.data.view_of()
+    let at = c.annotations.to_u64()
+    out.class = read_set(d, dex.get_u32(d, mut at)?)?
+    let fields = dex.get_u32(d, mut at)?
+    let methods = dex.get_u32(d, mut at)?
+    let params = dex.get_u32(d, mut at)?
+    for _ in 0..fields {
+        let id = dex.get_u32(d, mut at)?
+        out.fields.push(Annotated { id, annotations: read_set(d, dex.get_u32(d, mut at)?)? })
+    }
+    for _ in 0..methods {
+        let id = dex.get_u32(d, mut at)?
+        out.methods.push(Annotated { id, annotations: read_set(d, dex.get_u32(d, mut at)?)? })
+    }
+    for _ in 0..params {
+        let id = dex.get_u32(d, mut at)?
+        let list = dex.get_u32(d, mut at)?.to_u64()
+        let sets: Vec<Vec<Annotation>> = []
+        for _ in 0..dex.get_u32(d, mut list)? { sets.push(read_set(d, dex.get_u32(d, mut list)?)?) }
+        out.params.push(ParamAnnotations { id, params: move sets })
+    }
+    out
+}
+
+/// One step of a method's debug program. Name and type indices are `dex.NO_INDEX` when absent.
+@derive(Copy, Eq)
+pub enum DebugOp {
+    AdvancePc { units: u32 },
+    AdvanceLine { lines: i64 },
+    StartLocal { register: u32, name: u32, ty: u32, signature: u32 },
+    EndLocal { register: u32 },
+    RestartLocal { register: u32 },
+    PrologueEnd,
+    EpilogueBegin,
+    SetFile { name: u32 },
+    /// A special opcode: advances both, then emits a line entry.
+    Line { units: u32, lines: i64 },
+}
+
+/// `params` has the parameter names, `dex.NO_INDEX` where unknown.
+pub struct Debug { pub line: u32, pub params: Vec<u32>, pub ops: Vec<DebugOp> }
+
+pub fn Dex.debug(v: Dex, off: u32) -> Debug fails { dex.Bad } {
+    let out = Debug { line: 0, params: [], ops: [] }
+    if off == 0 { return out }
+    let d = v.data.view_of()
+    let at = off.to_u64()
+    out.line = dex.get_uleb(d, mut at)?
+    for _ in 0..dex.get_uleb(d, mut at)? { out.params.push(optional(d, mut at)?) }
+    while true {
+        let op = dex.get_u8(d, mut at)?
+        match op {
+            0 => return out
+            1 => out.ops.push(.AdvancePc { units: dex.get_uleb(d, mut at)? })
+            2 => out.ops.push(.AdvanceLine { lines: dex.get_sleb(d, mut at)? })
+            3 | 4 => {
+                let register = dex.get_uleb(d, mut at)?
+                let name = optional(d, mut at)?
+                let ty = optional(d, mut at)?
+                out.ops.push(.StartLocal { register, name, ty, signature: if op == 4 { optional(d, mut at)? } else { dex.NO_INDEX } })
+            }
+            5 => out.ops.push(.EndLocal { register: dex.get_uleb(d, mut at)? })
+            6 => out.ops.push(.RestartLocal { register: dex.get_uleb(d, mut at)? })
+            7 => out.ops.push(.PrologueEnd)
+            8 => out.ops.push(.EpilogueBegin)
+            9 => out.ops.push(.SetFile { name: optional(d, mut at)? })
+            _ => {
+                let special = op.to_u32() - 10
+                out.ops.push(.Line { units: special / 15, lines: (special % 15).to_i64() - 4 })
+            }
+        }
+    }
+    out
+}
+
+/// An index stored plus one, where zero means none.
+priv fn optional(d: [u8], mut at: u64) -> u32 fails { dex.Bad } {
+    let raw = dex.get_uleb(d, mut at)?
+    if raw == 0 { dex.NO_INDEX } else { raw - 1 }
+}

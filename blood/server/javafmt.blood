@@ -1,0 +1,207 @@
+namespace server
+
+// Numbers as Java's `Float.toString` and `Double.toString` write them, and baksmali's guess whether an
+// integer literal is really a float or double.
+
+/// The significant digits of a finite non-zero magnitude, `d.ddd * 10^exp`, without trailing zeros.
+priv struct Digits { digits: str, exp: i64 }
+
+/// Reads `12.5`, `0.001`, or `1.25e-7`, all without a sign.
+priv fn javafmt_digits(text: str) -> Digits {
+    let b: [u8] = text
+    let digits = std.bytes.Bytes.new()
+    let exp: i64 = -1
+    let point = false
+    let i: u64 = 0
+    while i < b.len() && b[i] != 'e' {
+        if b[i] == '.' {
+            point = true
+        } else if b[i] == '0' && digits.is_empty() {
+            if point { exp = exp - 1 }
+        } else {
+            digits.push_byte(b[i])
+            if !point { exp = exp + 1 }
+        }
+        i = i + 1
+    }
+    if i < b.len() { exp = exp + (parse_i64(text[i + 1..]) ?? 0) }
+    let end = digits.len()
+    while end > 1 && digits.view_of()[end - 1] == '0' { end = end - 1 }
+    Digits { digits: std.text.from_utf8_lossy(digits.view_of()[0..end]), exp }
+}
+
+priv fn javafmt_shortest(magnitude: f64) -> Digits {
+    let text = ""
+    std.text.push_f64_shortest(mut text, magnitude)
+    javafmt_digits(text)
+}
+
+/// How many decimal places the exact value of `magnitude` has.
+priv fn javafmt_places(magnitude: f64) -> i64 {
+    let bits = magnitude.to_bits()
+    let raw = (bits >> 52) & 0x7ff
+    let fraction = bits & 0xfffffffffffff
+    let m = if raw == 0 { fraction } else { fraction | 0x10000000000000 }
+    let e = if raw == 0 { -1074i64 } else { raw.to_i64() - 1075 }
+    std.num.max(-(e + m.trailing_zeros().to_i64()), 0)
+}
+
+/// `magnitude` correctly rounded to `count` digits, up or to even on a tie.
+priv fn javafmt_rounded(magnitude: f64, count: u64, to_even: bool) -> str {
+    let text = ""
+    std.text.push_f64_sci(mut text, magnitude, (count - 1).to_u8())
+    if !to_even || count > 18 { return text }
+    let longer = ""
+    std.text.push_f64_sci(mut longer, magnitude, count.to_u8())
+    let split = longer.find("e") catch { NotFound {} => return text }
+    let exp = parse_i64(longer[split + 1..]) ?? 0
+    // `push_f64_sci` rounds ties up. It is a tie when one more digit is the exact value and not zero.
+    let places = javafmt_places(magnitude)
+    if places == 0 || places != count.to_i64() - exp { return text }
+    let kept = split - 1
+    if (longer.byte(kept - 1) - '0') % 2 == 1 { return text }
+    "${longer[0..kept]}${longer[split..]}"
+}
+
+/// Java prints the shortest digits that read back, but prefers the closest two-digit decimal over a
+/// single digit, and of several shortest ones the closest. A tie goes to the even one.
+priv fn javafmt_java(move shortest: Digits, magnitude: f64, to_even: bool, reads_back: str -> bool) -> Digits {
+    let rounded = javafmt_rounded(magnitude, std.num.max(shortest.digits.len(), 2), to_even)
+    if reads_back(rounded) { javafmt_digits(rounded) } else { shortest }
+}
+
+/// Plain notation for `10^-3 <= v < 10^7`, otherwise `d.dddE<exp>`.
+priv fn javafmt_layout(negative: bool, d: Digits) -> str {
+    let out = if negative { "-" } else { "" }
+    if d.exp < -3 || d.exp >= 7 {
+        out.push(d.digits[0..1])
+        out.push(".")
+        out.push(if d.digits.len() > 1 { d.digits[1..] } else { "0" })
+        out.push("E${d.exp}")
+        return out
+    }
+    if d.exp < 0 {
+        out.push("0.")
+        for _ in 1..-d.exp { out.push("0") }
+        out.push(d.digits)
+        return out
+    }
+    let whole = d.exp.to_u64() + 1
+    if d.digits.len() > whole {
+        out.push(d.digits[0..whole])
+        out.push(".")
+        out.push(d.digits[whole..])
+    } else {
+        out.push(d.digits)
+        for _ in d.digits.len()..whole { out.push("0") }
+        out.push(".0")
+    }
+    out
+}
+
+priv fn javafmt_special(value: f64) -> Option<str> {
+    if std.f64.is_nan(value) { return .Some("NaN") }
+    if std.f64.is_infinite(value) { return .Some(if value < 0.0 { "-Infinity" } else { "Infinity" }) }
+    if value == 0.0 { return .Some(if (value.to_bits() >> 63) == 1 { "-0.0" } else { "0.0" }) }
+    .None
+}
+
+/// `Double.toString`.
+pub fn double_to_string(value: f64) -> str { javafmt_double(value, true) }
+
+/// `Float.toString`.
+pub fn float_to_string(value: f32) -> str { javafmt_float(value, true) }
+
+/// `Double.toString`, but upwards on a tie between two shortest decimals, as `inspect_class` shows values.
+pub fn double_value_text(value: f64) -> str { javafmt_double(value, false) }
+
+/// `Float.toString`, but upwards on a tie between two shortest decimals.
+pub fn float_value_text(value: f32) -> str { javafmt_float(value, false) }
+
+priv fn javafmt_double(value: f64, to_even: bool) -> str {
+    if javafmt_special(value) is .Some(text) { return text.clone() }
+    let magnitude = std.f64.abs(value)
+    let digits = javafmt_java(javafmt_shortest(magnitude), magnitude, to_even) { text =>
+        (std.num.parse_f64(text) catch { std.Malformed { .. } => 0.0 }) == magnitude
+    }
+    javafmt_layout(value < 0.0, digits)
+}
+
+priv fn javafmt_float(value: f32, to_even: bool) -> str {
+    let wide = value.to_f64()
+    if javafmt_special(wide) is .Some(text) { return text.clone() }
+    let magnitude = std.f32.abs(value)
+    let digits = javafmt_java(javafmt_digits("$magnitude"), magnitude.to_f64(), to_even) { text =>
+        (std.num.parse_f32(text) catch { std.Malformed { .. } => 0.0 }) == magnitude
+    }
+    javafmt_layout(wide < 0.0, digits)
+}
+
+/// `d.dddE<exp>` as `DecimalFormat("0.####################E0")` writes it.
+priv fn javafmt_scientific(negative: bool, digits: str, exp: i64) -> str {
+    let out = if negative { "-" } else { "" }
+    out.push(digits[0..1])
+    if digits.len() > 1 {
+        out.push(".")
+        out.push(digits[1..])
+    }
+    out.push("E$exp")
+    out
+}
+
+priv fn javafmt_decimal_double(value: f64) -> str {
+    let negative = (value.to_bits() >> 63) == 1
+    if std.f64.is_infinite(value) { return if negative { "-\u{221e}" } else { "\u{221e}" } }
+    if value == 0.0 { return if negative { "-0E0" } else { "0E0" } }
+    let d = javafmt_shortest(std.f64.abs(value))
+    javafmt_scientific(negative, d.digits, d.exp)
+}
+
+/// How many characters the same format gives a long.
+priv fn javafmt_decimal_long_len(value: i64) -> u64 {
+    if value == 0 { return 3 }
+    let text = "$value"
+    let digits = if value < 0 { text[1..] } else { text[0..] }
+    let end = digits.len()
+    while digits.byte(end - 1) == '0' { end = end - 1 }
+    javafmt_scientific(value < 0, digits[0..end], digits.len().to_i64() - 1).len()
+}
+
+/// Whether the value is shorter as a float, once the noise at the end of its mantissa is cut.
+priv fn javafmt_shorter(value: i64, as_float: str) -> bool {
+    let length = javafmt_decimal_long_len(value)
+    // An infinity has no exponent, and one or two characters.
+    let exponent = as_float.find("E") catch { NotFound {} => return true }
+    if as_float.len() < length { return true }
+    let point = as_float.find(".") catch { NotFound {} => return false }
+    for noise in ["000", "999"] {
+        let at = as_float.find(noise) catch { NotFound {} => continue }
+        if at > point && at < exponent { return as_float.len() - (exponent - at) < length }
+    }
+    false
+}
+
+/// baksmali's `isLikelyFloat`.
+pub fn is_likely_float(value: i32) -> bool {
+    let bits = (value.to_i64() & 0xffffffff).to_u32()
+    if bits == 0x7fc00000 || bits == 0x7f7fffff || bits == 0x40490fdb || bits == 0x402df854 { return true }
+    if bits == 0x7fffffff || bits == 0x80000000 { return false }
+    // Resource ids: package 0x7f or 1, a low type, a low entry.
+    let package = bits >> 24
+    if (package == 0x7f || package == 1) && ((bits >> 16) & 0xff) < 0x1f && (bits & 0xffff) < 0xfff { return false }
+    let float = std.f32.from_bits(bits)
+    if std.f32.is_nan(float) { return false }
+    javafmt_shorter(value.to_i64(), javafmt_decimal_double(float.to_f64()))
+}
+
+/// baksmali's `isLikelyDouble`.
+pub fn is_likely_double(value: i64) -> bool {
+    let bits = value.to_u64()
+    if bits == 0x7ff8000000000000 || bits == 0x7fefffffffffffff || bits == 0x400921fb54442d18 || bits == 0x4005bf0a8b145769 {
+        return true
+    }
+    if value == std.i64.MAX || value == std.i64.MIN { return false }
+    let double = std.f64.from_bits(bits)
+    if std.f64.is_nan(double) { return false }
+    javafmt_shorter(value, javafmt_decimal_double(double))
+}

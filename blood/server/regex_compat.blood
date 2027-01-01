@@ -1,0 +1,511 @@
+// Copyright (C) 2026 Reseam contributors, AGPL-3.0-or-later.
+namespace server
+
+/// A pattern for the commands that take a regular expression. The linear engine runs it when it
+/// can. Only lookaround, backreferences, and the like need the backtracking one.
+pub enum CompatRegex {
+    Fast { matcher: regex.Matcher },
+    Fancy { matcher: regex.PcreMatcher },
+}
+
+/// A pattern no engine accepts, as `Invalid regex '<pattern>': <reason>`.
+pub struct BadPattern { pub message: str }
+
+pub fn CompatRegex.new(pattern: str, case_insensitive: bool) -> CompatRegex fails { BadPattern } {
+    let folded = if case_insensitive { "(?i)$pattern" } else { pattern.clone() }
+    let fast = try regex.Matcher.compile(folded, budget: .Runtime)
+    if move fast is .Ok(matcher) { return .Fast { matcher } }
+    // The bare pattern is checked, so that a position in the message is not shifted by the prefix.
+    let why = pattern_error(pattern)
+    if why.is_none() && case_insensitive { why = pattern_error(folded) }
+    if why is .Some(reason) { fail BadPattern { message: "Invalid regex '$pattern': $reason" } }
+    let matcher = regex.compile_pcre_with(pattern, case_insensitive: case_insensitive) catch {
+        regex.Refused { .. } => fail BadPattern {
+            message: "Invalid regex '$pattern': Error compiling regex: Regex error: error parsing pattern 0",
+        }
+    }
+    .Fancy { matcher }
+}
+
+pub fn compile_or_invalid(pattern: str, case_insensitive: bool, recovery: str) -> CompatRegex fails { Failure } {
+    CompatRegex.new(pattern, case_insensitive) catch { BadPattern { message } => fail failure("INVALID_REGEX", message, recovery) }
+}
+
+/// Whether `text` has a match anywhere. Giving up on too much backtracking counts as none.
+pub fn CompatRegex.is_match(r: CompatRegex, text: str) -> bool {
+    match r {
+        .Fast { matcher } => regex.is_match(matcher, text)
+        .Fancy { matcher } => matcher.is_match(text)
+    }
+}
+
+// The rest finds what is wrong with a pattern, with the wording and positions of Rust's fancy-regex
+// 0.14, which the daemon's messages have always had. It follows that parser step by step, but keeps
+// only what its checks need to know about an expression.
+
+@derive(Copy, Eq)
+priv enum PartKind { Empty, Assertion, Look, Backref { group: u64 }, Alternatives, Other }
+
+/// `min` and `fixed` tell how much text it matches, for lookbehind. `both_empty` and `each_fixed` are
+/// about alternatives: whether both of two are empty, and whether each has a fixed size.
+@derive(Copy)
+priv struct Part { kind: PartKind, min: u64 = 0, fixed: bool = true, both_empty: bool = false, each_fixed: bool = true }
+
+priv struct PatternCheck {
+    ignore_space: bool = false,
+    names: Vec<str> = [],
+    name_groups: Vec<u64> = [],
+    numbered: bool = false,
+    groups: u64 = 0,
+    bad_backref: bool = false,
+    bad_lookbehind: bool = false,
+}
+
+priv const UNCLOSED: str = "Opening parenthesis without closing parenthesis"
+priv const REPEAT_MAX: u64 = 0xffffffff
+priv const MAX_NESTING: u64 = 64
+
+priv fn bad_pattern(at: u64, why: str) -> BadPattern { BadPattern { message: "Parsing error at position $at: $why" } }
+
+/// Why fancy-regex refuses `re`, or none when its syntax is right.
+priv fn pattern_error(re: str) -> Option<str> {
+    let c = PatternCheck {}
+    let checked = try check_alternatives(mut c, re, 0, 0)
+    match checked {
+        .Err(e) => return .Some(e.message.clone())
+        .Ok(done) => if done.0 < re.len() { return .Some(bad_pattern(done.0, "General parsing error: end of string not reached").message) }
+    }
+    if c.bad_backref { return .Some("Error compiling regex: Invalid back reference") }
+    if c.bad_lookbehind { return .Some("Error compiling regex: Look-behind assertion without constant size") }
+    .None
+}
+
+priv fn check_alternatives(mut c: PatternCheck, re: str, from: u64, depth: u64) -> (u64, Part) fails { BadPattern } {
+    let (next, part) = check_branch(mut c, re, from, depth)?
+    let at = re_space(c, re, next)?
+    if re_has(re, at, "|") {
+        let whole = Part { kind: .Alternatives, min: part.min, fixed: part.fixed, both_empty: part.kind == .Empty, each_fixed: part.fixed }
+        let count: u64 = 1
+        while re_has(re, at, "|") {
+            let (after, other) = check_branch(mut c, re, at + 1, depth)?
+            whole.fixed = whole.fixed && other.fixed && whole.min == other.min
+            whole.each_fixed = whole.each_fixed && other.fixed
+            whole.min = std.num.min(whole.min, other.min)
+            count = count + 1
+            // A conditional with two empty branches is its condition alone.
+            whole.both_empty = whole.both_empty && other.kind == .Empty && count == 2
+            at = re_space(c, re, after)?
+        }
+        return (at, whole)
+    }
+    if c.numbered && c.names.len() > 0 {
+        fail BadPattern {
+            message: "Error compiling regex: Numbered backref/call not allowed because named group was used, use a named backref instead",
+        }
+    }
+    (at, part)
+}
+
+priv fn check_branch(mut c: PatternCheck, re: str, from: u64, depth: u64) -> (u64, Part) fails { BadPattern } {
+    let at = from
+    let whole = Part { kind: .Empty }
+    let count: u64 = 0
+    while at < re.len() {
+        let (next, part) = check_piece(mut c, re, at, depth)?
+        if next == at { break }
+        at = next
+        if part.kind == .Empty { continue }
+        count = count + 1
+        whole = if count == 1 {
+            part
+        } else {
+            Part { kind: .Other, min: re_add_width(whole.min, part.min), fixed: whole.fixed && part.fixed }
+        }
+    }
+    (at, whole)
+}
+
+priv fn re_add_width(a: u64, b: u64) -> u64 { std.num.min(a + b, REPEAT_MAX) }
+
+priv fn check_piece(mut c: PatternCheck, re: str, from: u64, depth: u64) -> (u64, Part) fails { BadPattern } {
+    let (next, part) = check_atom(mut c, re, from, depth)?
+    let at = re_space(c, re, next)?
+    if at == re.len() { return (at, part) }
+    let lo: u64 = 0
+    let hi = REPEAT_MAX
+    match re.byte(at) {
+        '?' => hi = 1
+        '*' => {}
+        '+' => lo = 1
+        '{' => {
+            // A malformed count is literal text.
+            let .Some(r) = re_repeat(c, re, at) else { return (at, part) }
+            at = r.0 - 1
+            lo = r.1
+            hi = r.2
+        }
+        _ => return (at, part)
+    }
+    if part.kind is .Empty | .Assertion | .Look { fail bad_pattern(at, "Target of repeat operator is invalid") }
+    at = re_space(c, re, at + 1)?
+    if re_has(re, at, "?") { at = at + 1 }
+    if re_has(re, at, "+") { at = at + 1 }
+    let min = if part.min > 0 && lo > REPEAT_MAX / part.min { REPEAT_MAX } else { part.min * lo }
+    (at, Part { kind: .Other, min, fixed: part.fixed && lo == hi })
+}
+
+/// `{lo,hi}` at `from`: the end and the bounds.
+priv fn re_repeat(c: PatternCheck, re: str, from: u64) -> Option<(u64, u64, u64)> {
+    let at = re_space_or_end(c, re, from + 1)
+    if at >= re.len() { return .None }
+    let lo: u64 = 0
+    if re.byte(at) != ',' {
+        let .Some(n) = re_decimal(re, at) else { return .None }
+        at = n.0
+        lo = n.1
+    }
+    at = re_space_or_end(c, re, at)
+    if at >= re.len() { return .None }
+    let hi = lo
+    if re.byte(at) == ',' {
+        at = re_space_or_end(c, re, at + 1)
+        hi = REPEAT_MAX
+        if re_decimal(re, at) is .Some(n) {
+            at = n.0
+            hi = n.1
+        }
+    } else if re.byte(at) != '}' {
+        return .None
+    }
+    at = re_space_or_end(c, re, at)
+    if !re_has(re, at, "}") { return .None }
+    .Some((at + 1, lo, hi))
+}
+
+priv fn re_space_or_end(c: PatternCheck, re: str, at: u64) -> u64 { re_space(c, re, at) catch { BadPattern { .. } => re.len() } }
+
+priv fn check_atom(mut c: PatternCheck, re: str, from: u64, depth: u64) -> (u64, Part) fails { BadPattern } {
+    let at = re_space(c, re, from)?
+    if at == re.len() { return (at, Part { kind: .Empty }) }
+    match re.byte(at) {
+        '.' => (at + 1, Part { kind: .Other, min: 1 })
+        '^' | '$' => (at + 1, Part { kind: .Assertion })
+        '(' => check_group(mut c, re, at, depth)?
+        '\\' => check_escape(mut c, re, at, false)?
+        '+' | '*' | '?' | '|' | ')' => (at, Part { kind: .Empty })
+        '[' => (check_char_set(mut c, re, at)?, Part { kind: .Other, min: 1 })
+        _ => (re_next(re, at), Part { kind: .Other, min: 1 })
+    }
+}
+
+priv fn re_backref(mut c: PatternCheck, group: u64) -> Part {
+    if group > c.groups { c.bad_backref = true }
+    Part { kind: .Backref { group }, fixed: false }
+}
+
+/// `text` is the reference with its delimiters.
+priv fn check_named(mut c: PatternCheck, re: str, at: u64, open: str, close: str, relative: bool) -> (u64, Part) fails { BadPattern } {
+    let .Some(id) = re_name(re, at, open, close, relative) else { fail bad_pattern(at, "Could not parse group name") }
+    let name = id.0
+    let group: Option<u64> = .None
+    for i in 0..c.names.len() { if c.names[i] == name { group = .Some(c.name_groups[i]) } }
+    if group.is_none() {
+        if parse_i64(name) is .Some(n) {
+            if n >= 0 {
+                group = .Some(n.to_u64())
+            } else if n > std.i64.MIN + 1 {
+                let back = (-(n + 1)).to_u64()
+                if back <= c.groups { group = .Some(c.groups - back) }
+            }
+        }
+    }
+    let .Some(g) = group else { fail bad_pattern(at, "Invalid group name in back reference: $name") }
+    (at + id.1, re_backref(mut c, g))
+}
+
+priv fn check_numbered(mut c: PatternCheck, re: str, at: u64) -> (u64, Part) fails { BadPattern } {
+    if re_decimal(re, at) is .Some(n) {
+        if n.1 < re.len() / 2 {
+            c.numbered = true
+            return (n.0, re_backref(mut c, n.1))
+        }
+    }
+    fail bad_pattern(at, "Invalid back reference")
+}
+
+/// `at` is the backslash.
+priv fn check_escape(mut c: PatternCheck, re: str, at: u64, in_set: bool) -> (u64, Part) fails { BadPattern } {
+    if at + 1 >= re.len() { fail bad_pattern(at, "Backslash without following character") }
+    let b = re.byte(at + 1)
+    let end = re_next(re, at + 1)
+    let one = Part { kind: .Other, min: 1 }
+    if b >= '0' && b <= '9' { return check_numbered(mut c, re, at + 1)? }
+    if !in_set {
+        match b {
+            'k' => {
+                if re_has(re, end, "'") { return check_named(mut c, re, end, "'", "'", true)? }
+                return check_named(mut c, re, end, "<", ">", true)?
+            }
+            'b' | 'B' => {
+                if re_has(re, end, "{") { fail bad_pattern(at, "Invalid escape: ${re[at..end]}") }
+                return (end, Part { kind: .Assertion })
+            }
+            'A' | 'z' | '<' | '>' => return (end, Part { kind: .Assertion })
+            'K' | 'G' => return (end, Part { kind: .Other })
+            _ => {}
+        }
+    }
+    match b {
+        'd' | 'D' | 's' | 'S' | 'w' | 'W' | 'h' | 'H' => return (end, one)
+        'x' => return (check_hex(re, end, 2)?, one)
+        'u' => return (check_hex(re, end, 4)?, one)
+        'U' => return (check_hex(re, end, 8)?, one)
+        'a' | 'b' | 'f' | 'n' | 'r' | 't' | 'v' | 'e' => return (end, one)
+        _ => {}
+    }
+    if (b == 'p' || b == 'P') && end != re.len() {
+        let to = re_next(re, end)
+        if re.byte(end) == '{' {
+            while true {
+                if to == re.len() { fail bad_pattern(at, "Unicode escape not closed") }
+                let closed = re.byte(to) == '}'
+                to = re_next(re, to)
+                if closed { break }
+            }
+        }
+        return (to, one)
+    }
+    let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+    let literal = b == 'k' || b == 'A' || b == 'z' || b == 'B' || b == 'K' || b == 'G'
+    if letter && !literal { fail bad_pattern(at, "Invalid escape: ${re[at..end]}") }
+    (end, one)
+}
+
+priv fn check_hex(re: str, at: u64, digits: u64) -> u64 fails { BadPattern } {
+    if at >= re.len() { fail bad_pattern(at, "Invalid hex escape") }
+    let from = at
+    let to = at
+    while to < re.len() && to < at + digits && std.text.is_ascii_hexdigit(re.byte(to)) { to = to + 1 }
+    let end = to
+    if to < at + digits {
+        if re.byte(at) != '{' { fail bad_pattern(at, "Invalid hex escape") }
+        from = at + 1
+        to = from
+        while true {
+            if to == re.len() { fail bad_pattern(at, "Invalid hex escape") }
+            let b = re.byte(to)
+            if to > from && b == '}' { break }
+            if !std.text.is_ascii_hexdigit(b) || to >= from + 8 { fail bad_pattern(at, "Invalid hex escape") }
+            to = to + 1
+        }
+        end = to + 1
+    }
+    let code: u64 = 0
+    for i in from..to { code = code * 16 + re_hex_digit(re.byte(i)) }
+    if code > 0x10ffff || (code >= 0xd800 && code < 0xe000) {
+        fail bad_pattern(at, "Invalid codepoint for hex or unicode escape")
+    }
+    end
+}
+
+priv fn re_hex_digit(b: u8) -> u64 { if b <= '9' { (b - '0').to_u64() } else { ((b | 32) - 'a').to_u64() + 10 } }
+
+priv fn check_char_set(mut c: PatternCheck, re: str, open: u64) -> u64 fails { BadPattern } {
+    let at = open + 1
+    if re_has(re, at, "^") { at = at + 1 }
+    if re_has(re, at, "]") { at = at + 1 }
+    let nest: u64 = 1
+    while true {
+        if at >= re.len() { fail bad_pattern(re.len(), "Invalid character class") }
+        match re.byte(at) {
+            '\\' => {
+                let (end, part) = check_escape(mut c, re, at, true)?
+                if part.kind != .Other { fail bad_pattern(at, "Invalid character class") }
+                at = end
+            }
+            '[' => {
+                nest = nest + 1
+                at = at + 1
+            }
+            ']' => {
+                nest = nest - 1
+                at = at + 1
+                if nest == 0 { return at }
+            }
+            _ => at = re_next(re, at)
+        }
+    }
+    at
+}
+
+priv fn check_group(mut c: PatternCheck, re: str, open: u64, outer: u64) -> (u64, Part) fails { BadPattern } {
+    let depth = outer + 1
+    if depth >= MAX_NESTING { fail bad_pattern(open, "Pattern too deeply nested") }
+    let at = re_space(c, re, open + 1)?
+    if re_has(re, at, "?<=") || re_has(re, at, "?<!") {
+        let (end, inner) = check_alternatives(mut c, re, at + 3, depth)?
+        let close = re_close_paren(c, re, end)?
+        // Alternatives of different sizes are looked for one by one.
+        if !inner.fixed && !(inner.kind == .Alternatives && inner.each_fixed) { c.bad_lookbehind = true }
+        return (close, Part { kind: .Look })
+    }
+    if re_has(re, at, "?=") || re_has(re, at, "?!") {
+        let (end, _) = check_alternatives(mut c, re, at + 2, depth)?
+        return (re_close_paren(c, re, end)?, Part { kind: .Look })
+    }
+    let body = at
+    if re_has(re, at, "?<") || re_has(re, at, "?P<") {
+        c.groups = c.groups + 1
+        let from = if re_has(re, at, "?<") { at + 1 } else { at + 2 }
+        let .Some(id) = re_name(re, from, "<", ">", false) else { fail bad_pattern(at, "Could not parse group name") }
+        c.names.push(id.0.clone())
+        c.name_groups.push(c.groups)
+        body = from + id.1
+    } else if re_has(re, at, "?P=") {
+        return check_named(mut c, re, at + 3, "", ")", false)?
+    } else if re_has(re, at, "?>") {
+        body = at + 2
+    } else if re_has(re, at, "?(") {
+        return check_conditional(mut c, re, at + 2, depth)?
+    } else if re_has(re, at, "?") {
+        return check_flags(mut c, re, at, depth)?
+    } else {
+        c.groups = c.groups + 1
+    }
+    let (end, inner) = check_alternatives(mut c, re, body, depth)?
+    (re_close_paren(c, re, end)?, Part { kind: .Other, min: inner.min, fixed: inner.fixed })
+}
+
+priv fn re_close_paren(c: PatternCheck, re: str, from: u64) -> u64 fails { BadPattern } {
+    let at = re_space(c, re, from)?
+    re_close_here(re, at)?
+}
+
+priv fn re_close_here(re: str, at: u64) -> u64 fails { BadPattern } {
+    if at == re.len() { fail bad_pattern(at, UNCLOSED) }
+    if re.byte(at) != ')' { fail bad_pattern(at, "General parsing error: expected close paren") }
+    at + 1
+}
+
+/// `question` is the `?` of `(?`.
+priv fn check_flags(mut c: PatternCheck, re: str, question: u64, depth: u64) -> (u64, Part) fails { BadPattern } {
+    let start = question + 1
+    let at = start
+    let negative = false
+    let before = c.ignore_space
+    while true {
+        at = re_space(c, re, at)?
+        if at == re.len() { fail bad_pattern(at, UNCLOSED) }
+        let unknown = "Unknown group flag: (?${re[start..re_next(re, at)]}"
+        match re.byte(at) {
+            'i' | 'm' | 's' | 'U' => {}
+            'x' => c.ignore_space = !negative
+            'u' => if negative { fail bad_pattern(at, "Disabling Unicode not supported") }
+            '-' => {
+                if negative { fail bad_pattern(start, unknown) }
+                negative = true
+            }
+            ')' => {
+                if at == start || (negative && at == start + 1) { fail bad_pattern(start, unknown) }
+                return (at + 1, Part { kind: .Empty })
+            }
+            ':' => {
+                if negative && at == start + 1 { fail bad_pattern(start, unknown) }
+                let (end, inner) = check_alternatives(mut c, re, at + 1, depth)?
+                let close = re_close_here(re, end)?
+                c.ignore_space = before
+                return (close, inner)
+            }
+            _ => fail bad_pattern(start, unknown)
+        }
+        at = at + 1
+    }
+    (at, Part { kind: .Empty })
+}
+
+/// `at` follows the second parenthesis of `(?(`.
+priv fn check_conditional(mut c: PatternCheck, re: str, at: u64, depth: u64) -> (u64, Part) fails { BadPattern } {
+    if at >= re.len() { fail bad_pattern(at, UNCLOSED) }
+    let b = re.byte(at)
+    let (after, condition) = if b >= '0' && b <= '9' {
+        check_numbered(mut c, re, at)?
+    } else if b == '\'' {
+        check_named(mut c, re, at, "'", "'", true)?
+    } else if b == '<' {
+        check_named(mut c, re, at, "<", ">", true)?
+    } else {
+        check_alternatives(mut c, re, at, depth)?
+    }
+    let next = re_close_paren(c, re, after)?
+    let (end, inner) = check_alternatives(mut c, re, next, depth)?
+    let by_group = condition.kind is .Backref { .. }
+    if end == next && !by_group {
+        fail bad_pattern(end, "General parsing error: expected conditional to be a backreference or at least an expression for when the condition is true")
+    }
+    let close = re_close_paren(c, re, end)?
+    let tested = if by_group { Part { kind: .Other } } else { condition }
+    if inner.kind == .Empty || inner.both_empty { return (close, tested) }
+    // Its size is fixed only when both ways match equally much, which is not tracked here.
+    (close, Part { kind: .Other, min: tested.min, fixed: false })
+}
+
+/// Skips comments, and white space under the `x` flag.
+priv fn re_space(c: PatternCheck, re: str, from: u64) -> u64 fails { BadPattern } {
+    let at = from
+    while at < re.len() {
+        let b = re.byte(at)
+        if c.ignore_space && b == '#' {
+            while at < re.len() && re.byte(at) != '\n' { at = at + 1 }
+            if at == re.len() { return at }
+            at = at + 1
+        } else if c.ignore_space && (b == ' ' || b == '\r' || b == '\n' || b == '\t') {
+            at = at + 1
+        } else if re_has(re, at, "(?#") {
+            at = at + 3
+            while true {
+                if at >= re.len() { fail bad_pattern(at, UNCLOSED) }
+                if re.byte(at) == ')' { break }
+                at = at + (if re.byte(at) == '\\' { 2 } else { 1 })
+            }
+            at = at + 1
+        } else {
+            return at
+        }
+    }
+    at
+}
+
+priv fn re_has(re: str, at: u64, what: str) -> bool { at <= re.len() && std.text.matches_at(re, at, what) }
+
+priv fn re_next(re: str, at: u64) -> u64 { std.num.min(at + std.text.decode_char(re, at).len, re.len()) }
+
+/// The digits at `at`: their end and value.
+priv fn re_decimal(re: str, at: u64) -> Option<(u64, u64)> {
+    let end = at
+    let value: u64 = 0
+    while end < re.len() && re.byte(end) >= '0' && re.byte(end) <= '9' {
+        if value > 100000000000000000 { return .None }
+        value = value * 10 + (re.byte(end) - '0').to_u64()
+        end = end + 1
+    }
+    if end == at { .None } else { .Some((end, value)) }
+}
+
+/// The name between `open` and `close` at `at`, and the length of all of it.
+priv fn re_name(re: str, at: u64, open: str, close: str, relative: bool) -> Option<(str, u64)> {
+    if !re_has(re, at, open) { return .None }
+    let from = at + open.len()
+    let end = from
+    if relative && re_has(re, from, "-") {
+        end = end + 1
+        while end < re.len() && re.byte(end) >= '0' && re.byte(end) <= '9' { end = end + 1 }
+    } else {
+        while end < re.len() {
+            let d = std.text.decode_char(re, end)
+            if !std.text.is_alphanumeric(d.c) && d.c != '_' { break }
+            end = end + d.len
+        }
+    }
+    if end == from || end == re.len() || !re_has(re, end, close) { return .None }
+    .Some((re[from..end].clone(), end + close.len() - at))
+}

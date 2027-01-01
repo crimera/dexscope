@@ -24,9 +24,6 @@ Legacy bare hexadecimal values containing `a`–`f` remain accepted for
 offsets. For example, `--around-offset 133` and `--around-offset 0x85` select
 the same offset.
 
-`jadx --limit` accepts 10 through 10,000 lines. Continue paged source output
-with `--line-start` or center it with `--around-line` / `--around-method`.
-
 In human output, empty class, anchor, and xref searches report `0 matches`;
 their JSON result lists remain empty. `--table` keeps its table format.
 

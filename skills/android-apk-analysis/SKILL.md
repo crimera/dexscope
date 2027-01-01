@@ -5,16 +5,16 @@ description: Android APK and Dalvik bytecode analysis, class inspection, cross-r
 
 # Android APK Analysis Skill
 
-The `dexscope` suite uses a high-performance **hybrid client–server architecture**:
-- **Native Client (`dexscope`)**: A lightweight native Rust binary installed at `~/.local/bin/dexscope`. It provides instant **sub-5ms** command-line invocation, parses and normalizes arguments, communicates with the local daemon via UNIX domain sockets (`/tmp/dexscope-${USER}.sock`), and streams output directly to stdout/stderr with zero JVM boot penalty.
-- **Persistent Daemon (`dexscope-server`)**: A background Java process installed at `~/.local/bin/dexscope-server`. It keeps parsed DEX ASTs (`dexlib2`), binary Android resources (`ARSCLib`), decompilers (`jadx-core`), in-memory string/descriptor index caches, and persistent on-disk SQLite V3 scopes alive across commands.
-- **Auto-Spawn**: If the daemon is not running when any command is invoked, `dexscope` automatically auto-spawns `dexscope-server server` in the background with default JVM options (`-Xmx4g -XX:+UseG1GC`).
+`dexscope` is one native binary, usually at `~/.local/bin/dexscope`. It needs no Java and runs on Apple Silicon Macs.
 
-Requests use a hybrid lazy/scoped path:
-- **Cold path**: Loads the APK and answers through operation-specific in-memory indexes (strings, method/field descriptors, class hierarchy) in **sub-second** time (< 800ms) without waiting for persistent disk indexing.
-- **Warm path**: Uses compatible completed SQLite V3 scopes directly without loading DEX.
-- **Scope validation**: Validates compatibility in **~30ms** via persistent validation metadata caching (`apk_validation`), skipping full table re-verification.
-- Scope builds are bounded background work; full indexing is explicit/prewarm only.
+- **Client**: every command sends one request to a local daemon over a UNIX socket (`/tmp/dexscope-$USER.sock`,
+  or `DEXSCOPE_SOCKET`) and prints the reply.
+- **Daemon**: the same binary, run as `dexscope server`. The first command that needs it starts it, and it stops
+  after 30 idle minutes. It keeps opened APKs and the indexes built from them in memory. There is no index
+  on disk. It shows as two processes: one that talks to clients and one that does the work.
+- **`churn` and `hook-diff`** run in the client process, without the daemon.
+
+To install it, build it from source: see "Install" in the repository's `README.md`.
 
 Single-APK commands also accept repeated `--apk PATH` (or `--apks PATH`) to
 process up to 10 APK versions in one sequential request. This is preferred to
@@ -31,43 +31,17 @@ dexscope inspect-method --apk /data/a.apk --apk /data/b.apk \
 Batch compact output is separated and labeled with `# apk:`; `--json` returns
 one result object per APK. Requests run sequentially to limit peak memory.
 
-SQLite scopes default to `~/.cache/dexscope/index/v3/`. Set
-`DEXSCOPE_INDEX_HOME` to use another per-user cache directory. Scopes are
-independent for class metadata, each anchor kind, and each reference kind;
-missing scopes never block the cold path. `daemon trim` clears live
-DEX/resource state but keeps completed scopes so warm queries can be reused.
-The daemon processes multi-APK requests one APK at a time to bound memory.
+## Memory and speed
 
-## Index routing
+The daemon keeps the last **2** APKs open, so an old-vs-new comparison does not reload them. An APK that changed on
+disk is opened again. A multi-APK request runs one APK at a time.
 
-- Cold requests use the requested in-memory lazy operation and may enqueue a
-  bounded scope build after answering.
-- Warm requests use only compatible completed scopes and do not load DEX.
-- Ordinary queries schedule only their required scopes. Full indexing requires
-  an explicit prewarm/index request.
-
-## Daemon Memory & Diff-Workflow Tuning
-
-The daemon keeps the last **2** parsed APKs in RAM: the usual old-vs-new
-pairwise diff never reloads. Multi-APK batch requests still run sequentially
-to bound peak memory; the RAM cache pays off *across* requests (alternating
-A/B queries, repeated batches), not within one batch.
-
-- `DEXSCOPE_MAX_CACHED_APKS=1..4` (default 2): raise to 3-4 for sweeps across
-  3+ versions. Each cached Twitter-size APK costs a few hundred MB of heap.
-- `DEXSCOPE_MAX_HEAP=6g` (default 4g, `^[1-9][0-9]*[kmg]?$`): raise together
-  with the APK count on large apps.
-- Per-daemon instead of env: `dexscope server --max-cached-apks N`. Env
-  changes need `dexscope daemon restart` to take effect.
-- Latency expectations:
-  - First cold touch per APK: **< 1s** (fast DEX parsing + in-memory index construction; cold class/anchor queries < 800ms).
-  - Scope compatibility validation: **~30ms** (single cached check against persistent metadata).
-  - Warm queries (`inspect-class`, `anchors`, `xref`, `search-classes`, `diff`, `registers`): **10–35ms**.
-  - Binary `manifest` queries: **< 10ms** (instant memory parsing via ARSCLib, 0 disk writes, no apktool).
-  - Index status queries (`index stats`, `index list`): **< 50ms**.
-  - On-demand `jadx` single-class decompilation: **200–400ms** (fast DexPool single-class slice, no whole-APK decompilation).
-  - Multi-APK pairwise diffing: **~35ms** warm.
-  - Run `dexscope index prewarm --apk X --scope references_method --scope anchors_string` ahead of an interactive diff session (scopes: `class_headers`, `class_members`, `anchors_string`, `references_method`, `references_field`, `references_type`, `references_all`). `daemon trim` drops RAM without touching completed scopes.
+- `DEXSCOPE_MAX_CACHED_APKS=1..4` (default 2): raise it to 3-4 for sweeps across 3+ versions. It takes effect after
+  `dexscope daemon restart`. `dexscope server --max-cached-apks N` does the same for a daemon you start yourself.
+- On a 10-core Apple Silicon Mac, the first command on YouTube 20.51.39 (171 MB) took 0.03 s and on X 12.46.1
+  (150,000 classes) 0.05 s. Most later ones take 4-25 ms, and `verify-diff` of two X builds 0.2 s. Two open X
+  versions take about 320 MB; `dexscope daemon trim` gives that back.
+- There is nothing to prepare before a session.
 
 ## Token-preservation rules
 
@@ -89,7 +63,7 @@ You can inspect **any** readable APK file on the filesystem:
 ```bash
 dexscope search-classes /tmp/patched-sample.apk --prefix Lcom/example/ | head -n 10
 dexscope inspect-class ./build/app.apk "Lcom/example/app/MainActivity;"
-dexscope jadx /tmp/patched-sample.apk "Lcom/example/Loader;" | head -n 30
+dexscope smali /tmp/patched-sample.apk "Lcom/example/Loader;" | head -n 30
 ```
 
 ## CLI Cheat Sheet
@@ -99,6 +73,9 @@ dexscope jadx /tmp/patched-sample.apk "Lcom/example/Loader;" | head -n 30
 # Search classes by package prefix or query
 dexscope search-classes /data/sample_1.2.3.apk --prefix Lcom/example/ | head -n 20
 dexscope search-classes /data/sample_1.2.3.apk --query SampleView | head -n 20
+
+# Find an obfuscated class by its original name (`~Name` in rows, `~?` if less sure). Only some classes have one.
+dexscope search-classes /data/sample_1.2.3.apk --name PrerollContent
 
 # Filter classes by superclass or implemented interface (supports smali, dot notation, or simple name)
 dexscope search-classes /data/sample_1.2.3.apk --super Activity | head -n 20
@@ -118,9 +95,9 @@ dexscope dump-class /data/sample_1.2.3.apk 'Lcom/example/models/Item;' --color a
 or piped output remains valid, uncolored smali. JSON output is always uncolored;
 `--color always` cannot be combined with `--json`.
 
-### 2. Instant AndroidManifest Inspection (ARSCLib)
+### 2. AndroidManifest Inspection
 ```bash
-# Instant binary AndroidManifest.xml inspection in RAM (<20ms, 0 disk writes, no apktool needed)
+# Reads the binary AndroidManifest.xml directly; no apktool needed
 dexscope manifest /data/sample_1.2.3.apk --activities | head -n 20
 dexscope manifest /data/sample_1.2.3.apk --services | head -n 20
 dexscope manifest /data/sample_1.2.3.apk --schemes | head -n 20
@@ -179,7 +156,28 @@ dexscope dry-run --class Lcom/example/ --param Landroid/content/Context; \
   /data/a.apk /data/b.apk | head -n 30
 ```
 
-### 5. Method Diffing across Releases
+### 5. Porting to another release: map, then diff
+**A descriptor that exists in both versions is usually another class in the new one.** R8 reuses old names: between
+X 12.46.1 and 12.54.3, 65,000 classes changed name, and nearly all of their old names now mean something else. Never
+carry an obfuscated descriptor over by hand. Ask `map`:
+
+```bash
+# What is this class, field or method called in the new version?
+dexscope map /data/old.apk /data/new.apk 'Lcom/example/j3;' 'Lcom/example/b7;->a'
+dexscope map /data/old.apk /data/new.apk 'Lcom/example/j3;' --members | head -n 40
+
+# All classes of a package, tab-separated: old, new, original name, confidence, reason
+dexscope map /data/old.apk /data/new.apk --all --package com/example/ > map.tsv
+```
+
+- `certain`: use it. `likely`: compare both with `inspect-method` first. `not sure`: there is no answer, only candidates;
+  do not pick the first one without checking it. Exits 1 if something you asked for was not mapped.
+- `(j3 in the new version is another class)` is the trap above, caught.
+- R8 moves static methods to unrelated classes. If a class is `not sure`, ask for the method itself
+  (`'Lcom/example/a;->c'`): it is followed through its callers.
+- Patches should still find their targets by strings and shape (`dry-run`), not by the names `map` returns.
+- See `docs/cli/MAP.md` for what each reason means.
+
 ```bash
 # Compare bytecode and instructions across versions
 dexscope diff /data/a.apk /data/b.apk \
@@ -212,8 +210,8 @@ dexscope churn /data/app.apk -o /tmp/churned.apk --mode names --scope Lcom/examp
 dexscope hook-diff /tmp/app-patched.apk /tmp/churned-patched.apk --map /tmp/map.json
 ```
 
-Modes: `names`, `members`, `repack`, `append-i`, `prepend-param`, `swap`, `hoist`, `decoy`, `nop`; combine with commas.
-Presets: `strict` = `names,append-i,hoist,decoy`; `stress` = `strict,swap,prepend-param`.
+Modes: `names`, `members`, `repack`, `append-i`, `prepend-param`, `swap`, `hoist`, `decoy`, `nop`, `outline`; combine with commas.
+Presets: `strict` = `names,append-i,hoist,decoy,outline`; `stress` = `strict,swap,prepend-param`.
 `--scope` narrows `--touched-from` when both are given.
 `append-i` puts the `I` before the last mask of a composable that has `$changed` and `$default`.
 `prepend-param` adds a leading `Z` to static helpers and lambda constructors, which breaks matchers that
@@ -229,11 +227,10 @@ Reading `hook-diff` output:
 Patches that failed loudly also lose their hooks. To see only silent failures, leave them out of the
 baseline too, or pass `--exclude-hook PREFIX`. See `docs/cli/CHURN.md`.
 
-### 7. Jadx Decompilation & Resources
-```bash
-# On-demand Java source slice
-dexscope jadx /data/sample_1.2.3.apk 'Lcom/example/Loader;' | head -n 30
+### 7. Resources & Java
+Dexscope does not decompile. For Java, use the `jadx` skill (`skills/jadx/SKILL.md`), which decompiles single classes.
 
+```bash
 # Batch resolve Android resource IDs (hex, decimal, or name) in a single command & socket round-trip
 dexscope res /data/sample_1.2.3.apk 0x7f040001 0x7f040002 0x7f140451 0x7f14044d
 
@@ -241,38 +238,30 @@ dexscope res /data/sample_1.2.3.apk 0x7f040001 0x7f040002 0x7f140451 0x7f14044d
 dexscope data-class /data/sample_1.2.3.apk 'Lcom/example/Item;'
 ```
 
-### 8. Index Management & Prewarming
+### 8. Index Commands
+There is no index on disk, so these only report on or fill the daemon's memory. You rarely need them.
 ```bash
-# View scope status & sizes (<50ms)
-dexscope index stats --apk /data/sample.apk
+dexscope index list                          # APKs open in the daemon
+dexscope index stats --apk /data/sample.apk  # whether it is open, with DEX and class counts
+dexscope index prewarm --apk /data/sample.apk  # open it now; --scope is accepted and ignored
+```
+`index gc` and `index verify` have nothing to do and say so.
 
-# List all indexed APKs (<50ms)
-dexscope index list
-
-# Build scopes ahead of time for instant warm queries across all tools
-dexscope index prewarm --apk /data/sample.apk --scope class_headers --scope anchors_string
-
-# Clean up orphaned index shards and reclaimed space
-dexscope index gc
+### 9. Daemon Control and Troubleshooting
+```bash
+dexscope daemon status   # RUNNING or STOPPED; never starts a daemon
+dexscope daemon restart  # Needed after an upgrade or a change of environment variables
+dexscope daemon stop
+dexscope daemon trim     # Forgets the open APKs
+dexscope daemon logs     # Last 200 lines of ~/.dexscope/daemon.log (--tail N)
 ```
 
-### 9. Embedded Server Control
-```bash
-dexscope daemon status   # Displays running state and socket path
-dexscope daemon restart  # Restarts daemon with fresh JVM state
-dexscope daemon stop     # Stops daemon process
-dexscope daemon trim     # Drops parsed APK/resource caches and requests GC
-dexscope daemon logs     # Views latest daemon log entries
-```
-
-The server daemon can also be run in foreground or persistent mode:
-
-```bash
-dexscope server --persistent
-# or directly via the server binary:
-dexscope-server server --persistent
-```
-
+- The client waits 120 s for a reply (`DEXSCOPE_REQUEST_TIMEOUT`, in seconds) and 25 s for a new daemon to start
+  (`DEXSCOPE_STARTUP_TIMEOUT`).
+- A command that crashes answers `INTERNAL_ERROR` with the place of the fault, and exits 1. Other commands still get
+  their answers, and there is no need to restart the daemon. Repeating the same command crashes again.
+- To run the daemon yourself, use `dexscope server`. `--persistent` turns the idle limit off,
+  `--idle-timeout MINUTES` changes it, and `--socket PATH` sets the socket.
 
 ### 10. Values, Colours, Enums & Data Flow
 ```bash
@@ -333,7 +322,10 @@ dexscope dry-run /data/sample.apk --return Z --string download --called-by 'Lofm
   (`<socket>.handles.tsv`) and stops growing at 200k entries (delete the file to reset). Unknown handle: exit 2.
 - **`next:`** ends compact output with the obvious follow-up (`inspect-method @N | xref @N --depth 3`,
   `xref @N --kind field`, `inspect-class @N`). The APK is omitted: it's the one you just used.
-- Turn both off with `--no-hints` or `DEXSCOPE_HINTS=0`. `--json`, smali/dump-class, jadx, `manifest --xml`
+- **`~Name`** is the original name of a renamed class or field, as far as the code still has it: after the descriptor
+  on lines about a class and after `name:type` in `inspect-class`, with other classes listed in a `names:` line.
+  `~?` is less certain. It is a hint only: always use the descriptor as an argument. A missing name means nothing.
+- Turn all of these off with `--no-hints` or `DEXSCOPE_HINTS=0`. `--json`, smali/dump-class, `manifest --xml`
   and `inspect-method --out` are never annotated. Quoted descriptors stay untagged so suggestions paste cleanly.
 - **`find`**: case-insensitive substring over `@string` values in all configs. It reports `loads @string/x`,
   `loads @id/x` for views/menu items that use the string, and `inflates layout/x`. It skips plurals/arrays and
@@ -343,7 +335,7 @@ dexscope dry-run /data/sample.apk --return Z --string download --called-by 'Lofm
   lifecycle | receiver | provider | callback` or `no callers`. A method with no direct callers expands through the
   overridden supertype method (`via Lsuper;->m()V`); DI providers/interfaces can make this wide, so keep `--limit`
   small. `(cycle)` and `(see above)` stop repeats. Calls through a subclass reference to an inherited method are
-  not followed. The first call per APK builds a caller index (~1s on YouTube); later calls take ~15ms.
+  not followed.
 - **`dry-run` disambiguation** (2-8 matches, on by default with hints, or `--explain`): `they differ by: …`, then
   `to pick X: --string … or --called-by '…'`. Prefer `--string` and framework `--call` suggestions: obfuscated
   `--called-by`/`--class` values change between versions, so re-check across every APK. `--called-by METHOD`

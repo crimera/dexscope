@@ -1,0 +1,337 @@
+// Copyright (C) 2026 Reseam contributors, AGPL-3.0-or-later.
+namespace dex
+
+priv struct Section { size: u32, off: u64 }
+
+priv fn section(d: [u8], mut at: u64) -> Section fails { Bad } {
+    let size = get_u32(d, mut at)?
+    let off = get_u32(d, mut at)?.to_u64()
+    Section { size, off }
+}
+
+/// Parses a DEX file of version 035 to 040.
+pub fn read(d: [u8]) -> Dex fails { Bad } {
+    let dex = read_pools(d)?
+    for i in 0..class_count(d)? { dex.classes.push(read_class(d, i)?) }
+    dex
+}
+
+/// Parses everything except the classes, for callers that take those one at a time.
+pub fn read_pools(d: [u8]) -> Dex fails { Bad } {
+    let nowhere = Remap.identity()
+    need(d, 0, 0x70)?
+    if d[0] != 'd' || d[1] != 'e' || d[2] != 'x' || d[3] != '\n' || d[7] != 0 {
+        fail Bad { at: 0, what: "not a DEX file" }
+    }
+    let version: u32 = 0
+    for i in 4..7u64 {
+        if d[i] < '0' || d[i] > '9' { fail Bad { at: i, what: "bad DEX version" } }
+        version = version * 10 + (d[i] - '0').to_u32()
+    }
+    if version < 35 || version > 40 { fail Bad { at: 4, what: "unsupported DEX version $version" } }
+    let at: u64 = 0x28
+    if get_u32(d, mut at)? != 0x12345678 { fail Bad { at: 0x28, what: "unsupported byte order" } }
+    at = 0x34
+    let map_off = get_u32(d, mut at)?.to_u64()
+    let string_ids = section(d, mut at)?
+    let type_ids = section(d, mut at)?
+    let proto_ids = section(d, mut at)?
+    let field_ids = section(d, mut at)?
+    let method_ids = section(d, mut at)?
+
+    let dex = Dex {
+        version, strings: [], types: [], protos: [], fields: [], methods: [],
+        handles: [], call_sites: [], classes: [],
+    }
+    at = string_ids.off
+    for _ in 0..string_ids.size {
+        let p = get_u32(d, mut at)?.to_u64()
+        let _ = get_uleb(d, mut p)?
+        let end = std.bytes.find_byte(d, p, d.len(), 0)
+        if end == d.len() { fail Bad { at: p, what: "unterminated string" } }
+        dex.strings.push(d[p..end].to_vec())
+    }
+    at = type_ids.off
+    for _ in 0..type_ids.size { dex.types.push(get_u32(d, mut at)?) }
+    at = proto_ids.off
+    for _ in 0..proto_ids.size {
+        let shorty = get_u32(d, mut at)?
+        let ret = get_u32(d, mut at)?
+        let params = type_list(d, get_u32(d, mut at)?.to_u64())?
+        dex.protos.push(Proto { shorty, ret, params: move params })
+    }
+    at = field_ids.off
+    for _ in 0..field_ids.size {
+        let class = get_u16(d, mut at)?.to_u32()
+        let ty = get_u16(d, mut at)?.to_u32()
+        dex.fields.push(FieldId { class, ty, name: get_u32(d, mut at)? })
+    }
+    at = method_ids.off
+    for _ in 0..method_ids.size {
+        let class = get_u16(d, mut at)?.to_u32()
+        let proto = get_u16(d, mut at)?.to_u32()
+        dex.methods.push(MethodId { class, proto, name: get_u32(d, mut at)? })
+    }
+
+    at = map_off
+    let items = get_u32(d, mut at)?
+    for _ in 0..items {
+        let kind = get_u16(d, mut at)?
+        let _ = get_u16(d, mut at)?
+        let size = get_u32(d, mut at)?
+        let p = get_u32(d, mut at)?.to_u64()
+        if kind == 0x0007 {
+            for _ in 0..size {
+                let q = get_u32(d, mut p)?.to_u64()
+                let body: Vec<u8> = []
+                copy_array(d, mut q, mut nowhere, 0, mut body)?
+                dex.call_sites.push(move body)
+            }
+        } else if kind == 0x0008 {
+            for _ in 0..size {
+                let handle = get_u16(d, mut p)?
+                let _ = get_u16(d, mut p)?
+                let member = get_u16(d, mut p)?.to_u32()
+                let _ = get_u16(d, mut p)?
+                dex.handles.push(Handle { kind: handle, member })
+            }
+        } else if kind == 0xf000 {
+            fail Bad { at: p, what: "hidden API data is not supported" }
+        }
+    }
+    dex
+}
+
+pub fn class_count(d: [u8]) -> u32 fails { Bad } {
+    let at: u64 = 0x60
+    get_u32(d, mut at)?
+}
+
+/// Parses class `i` of a file that `read_pools` accepts.
+pub fn read_class(d: [u8], i: u32) -> Class fails { Bad } { class_def(d, i, true)? }
+
+/// Like `read_class` and as strict, but leaves out the annotations, static values, and debug info.
+pub fn read_class_lean(d: [u8], i: u32) -> Class fails { Bad } { class_def(d, i, false)? }
+
+priv fn type_list(d: [u8], off: u64) -> Vec<u32> fails { Bad } {
+    let types: Vec<u32> = []
+    if off == 0 { return types }
+    let at = off
+    let size = get_u32(d, mut at)?
+    for _ in 0..size { types.push(get_u16(d, mut at)?.to_u32()) }
+    types
+}
+
+/// Unless `whole`, annotations, static values, and debug info are checked but not kept.
+priv fn class_def(d: [u8], i: u32, whole: bool) -> Class fails { Bad } {
+    let nowhere = Remap.identity()
+    let at: u64 = 0x64
+    at = get_u32(d, mut at)?.to_u64() + i.to_u64() * 32
+    let ty = get_u32(d, mut at)?
+    let flags = get_u32(d, mut at)?
+    let super = get_u32(d, mut at)?
+    let interfaces = type_list(d, get_u32(d, mut at)?.to_u64())?
+    let source = get_u32(d, mut at)?
+    let directory = get_u32(d, mut at)?.to_u64()
+    let data = get_u32(d, mut at)?.to_u64()
+    let values = get_u32(d, mut at)?.to_u64()
+    let class = Class {
+        ty, flags, super, interfaces: move interfaces, source, annotations: [],
+        static_fields: [], instance_fields: [], direct_methods: [], virtual_methods: [],
+    }
+    if data != 0 {
+        let p = data
+        let statics = get_uleb(d, mut p)?
+        let instances = get_uleb(d, mut p)?
+        let directs = get_uleb(d, mut p)?
+        let virtuals = get_uleb(d, mut p)?
+        class.static_fields = fields(d, mut p, statics)?
+        class.instance_fields = fields(d, mut p, instances)?
+        class.direct_methods = methods(d, mut p, directs, whole)?
+        class.virtual_methods = methods(d, mut p, virtuals, whole)?
+    }
+    if values != 0 {
+        let p = values
+        let size = get_uleb(d, mut p)?.to_u64()
+        if size > class.static_fields.len() { fail Bad { at: values, what: "more values than static fields" } }
+        for i in 0..size {
+            if !whole {
+                walk_value(d, mut p, mut nowhere, 0)?
+                continue
+            }
+            let value: Vec<u8> = []
+            copy_value(d, mut p, mut nowhere, 0, mut value)?
+            class.static_fields[i].value = move value
+        }
+    }
+    if directory != 0 { annotate(d, directory, whole, mut class)? }
+    class
+}
+
+priv fn fields(d: [u8], mut at: u64, size: u32) -> Vec<Field> fails { Bad } {
+    let out: Vec<Field> = Vec.with_capacity<Field>(std.num.min(size.to_u64(), 64))
+    let id: u32 = 0
+    for _ in 0..size {
+        id = id + get_uleb(d, mut at)?
+        out.push(Field { id, flags: get_uleb(d, mut at)?, value: [], annotations: [] })
+    }
+    out
+}
+
+priv fn methods(d: [u8], mut at: u64, size: u32, whole: bool) -> Vec<Method> fails { Bad } {
+    let out: Vec<Method> = Vec.with_capacity<Method>(std.num.min(size.to_u64(), 64))
+    let id: u32 = 0
+    for _ in 0..size {
+        id = id + get_uleb(d, mut at)?
+        let flags = get_uleb(d, mut at)?
+        let off = get_uleb(d, mut at)?.to_u64()
+        let code: Option<Code> = if off == 0 { .None } else { .Some(code_item(d, off, whole)?) }
+        out.push(Method { id, flags, code: move code, annotations: [], param_annotations: [] })
+    }
+    out
+}
+
+priv fn code_item(d: [u8], off: u64, whole: bool) -> Code fails { Bad } {
+    let nowhere = Remap.identity()
+    let at = off
+    let registers = get_u16(d, mut at)?
+    let ins = get_u16(d, mut at)?
+    let outs = get_u16(d, mut at)?
+    let tries_size = get_u16(d, mut at)?.to_u64()
+    let debug_off = get_u32(d, mut at)?.to_u64()
+    let units = get_u32(d, mut at)?.to_u64()
+    need(d, at, units * 2)?
+    let insns = Vec.with_capacity<u16>(units)
+    for i in 0..units { insns.push(std.bytes.load_u16_le(d, at + i * 2)) }
+    at = at + units * 2
+    if units % 2 == 1 { at = at + 2 }
+    let Tries { tries, handlers } = read_tries(d, at, tries_size)?
+    let debug: Vec<u8> = []
+    if debug_off != 0 {
+        let p = debug_off
+        // Written again on output, so the bytes can stay as they are.
+        walk_debug(d, mut p, mut nowhere)?
+        if whole { debug = d[debug_off..p].to_vec() }
+    }
+    Code { registers, ins, outs, insns: move insns, tries: move tries, handlers: move handlers, debug: move debug }
+}
+
+pub struct Tries { pub tries: Vec<Try>, pub handlers: Vec<Handler> }
+
+/// The `count` try items at `at` and the handler lists after them.
+pub fn read_tries(d: [u8], at: u64, count: u64) -> Tries fails { Bad } {
+    let out = Tries { tries: [], handlers: [] }
+    if count == 0 { return out }
+    out.tries.reserve(count)
+    let base = at + count * 8
+    let p = base
+    let offsets: Vec<u64> = []
+    let lists = get_uleb(d, mut p)?
+    for _ in 0..lists {
+        offsets.push(p - base)
+        out.handlers.push(handler(d, mut p)?)
+    }
+    let q = at
+    for _ in 0..count {
+        let start = get_u32(d, mut q)?
+        let units = get_u16(d, mut q)?
+        let want = get_u16(d, mut q)?.to_u64()
+        // The offsets were pushed in increasing order.
+        let lo: u64 = 0
+        let hi = offsets.len()
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if offsets[mid] < want { lo = mid + 1 } else { hi = mid }
+        }
+        if lo == offsets.len() || offsets[lo] != want { fail Bad { at: q, what: "bad exception handler offset" } }
+        out.tries.push(Try { start, count: units, handler: lo.to_u32() })
+    }
+    out
+}
+
+priv fn handler(d: [u8], mut at: u64) -> Handler fails { Bad } {
+    let size = get_sleb(d, mut at)?
+    let count = if size < 0 { -size } else { size }
+    let catches: Vec<Catch> = Vec.with_capacity<Catch>(std.num.min(count.to_u64(), 64))
+    for _ in 0..count {
+        let ty = get_uleb(d, mut at)?
+        catches.push(Catch { ty, addr: get_uleb(d, mut at)? })
+    }
+    let catch_all = if size <= 0 { get_uleb(d, mut at)? } else { NO_INDEX }
+    Handler { catches: move catches, catch_all }
+}
+
+priv fn annotation_set(d: [u8], off: u64, whole: bool) -> Vec<Annotation> fails { Bad } {
+    let nowhere = Remap.identity()
+    let out: Vec<Annotation> = []
+    if off == 0 { return out }
+    let at = off
+    let size = get_u32(d, mut at)?
+    for _ in 0..size {
+        let p = get_u32(d, mut at)?.to_u64()
+        let visibility = get_u8(d, mut p)?
+        if !whole {
+            walk_annotation(d, mut p, mut nowhere, 0)?
+            continue
+        }
+        let body: Vec<u8> = []
+        copy_annotation(d, mut p, mut nowhere, 0, mut body)?
+        out.push(Annotation { visibility, body: move body })
+    }
+    out
+}
+
+/// Attaches the annotations of a class's `annotations_directory_item`.
+priv fn annotate(d: [u8], off: u64, whole: bool, mut class: Class) -> () fails { Bad } {
+    let at = off
+    class.annotations = annotation_set(d, get_u32(d, mut at)?.to_u64(), whole)?
+    let on_fields = get_u32(d, mut at)?
+    let on_methods = get_u32(d, mut at)?
+    let on_params = get_u32(d, mut at)?
+    for _ in 0..on_fields {
+        let id = get_u32(d, mut at)?
+        let set = annotation_set(d, get_u32(d, mut at)?.to_u64(), whole)?
+        if field_at(class.static_fields, id) is .Some(i) {
+            class.static_fields[i].annotations = move set
+        } else if field_at(class.instance_fields, id) is .Some(i) {
+            class.instance_fields[i].annotations = move set
+        } else {
+            fail Bad { at, what: "annotation on a field the class does not define" }
+        }
+    }
+    for _ in 0..on_methods {
+        let id = get_u32(d, mut at)?
+        let set = annotation_set(d, get_u32(d, mut at)?.to_u64(), whole)?
+        if method_at(class.direct_methods, id) is .Some(i) {
+            class.direct_methods[i].annotations = move set
+        } else if method_at(class.virtual_methods, id) is .Some(i) {
+            class.virtual_methods[i].annotations = move set
+        } else {
+            fail Bad { at, what: "annotation on a method the class does not define" }
+        }
+    }
+    for _ in 0..on_params {
+        let id = get_u32(d, mut at)?
+        let p = get_u32(d, mut at)?.to_u64()
+        let size = get_u32(d, mut p)?
+        let sets: Vec<Vec<Annotation>> = []
+        for _ in 0..size { sets.push(annotation_set(d, get_u32(d, mut p)?.to_u64(), whole)?) }
+        if method_at(class.direct_methods, id) is .Some(i) {
+            class.direct_methods[i].param_annotations = move sets
+        } else if method_at(class.virtual_methods, id) is .Some(i) {
+            class.virtual_methods[i].param_annotations = move sets
+        } else {
+            fail Bad { at, what: "annotation on a method the class does not define" }
+        }
+    }
+}
+
+priv fn field_at(xs: [Field], id: u32) -> Option<u64> {
+    for i in 0..xs.len() { if xs[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn method_at(xs: [Method], id: u32) -> Option<u64> {
+    for i in 0..xs.len() { if xs[i].id == id { return .Some(i) } }
+    .None
+}

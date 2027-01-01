@@ -1,0 +1,21 @@
+namespace server
+
+test "opcode names and widths" {
+    assert (dexlib2_opcode_name(0x6e) ?? "") == "INVOKE_VIRTUAL"
+    assert (dexlib2_opcode_name(0x0100) ?? "") == "PACKED_SWITCH_PAYLOAD"
+    assert (dexlib2_opcode_name(0xf8) ?? "") == "INVOKE_VIRTUAL_QUICK"
+    assert (dexlib2_opcode_name(0xfa) ?? "") == "INVOKE_POLYMORPHIC"
+    assert (dexlib2_opcode_name(0xfe) ?? "") == "CONST_METHOD_HANDLE"
+    assert dexlib2_opcode_name(0x3e).is_none() && dexlib2_opcode_name(0x0400).is_none()
+    let .Some(quick) = dexlib2_opcode_info(0xf8) else { return }
+    assert quick.format.width() == 3
+    let .Some(poly) = dexlib2_opcode_info(0xfa) else { return }
+    assert poly.format.width() == 4
+}
+
+test "every smali spelling names its opcode" {
+    for i in 0..OPCODE_COUNT { assert normalize_opcode_name(opcode_at(i).smali()) == opcode_at(i).name() }
+    assert normalize_opcode_name(" const/4\u{3000}") == "CONST_4"
+    assert is_dexlib2_opcode_name("invoke-virtual") && !is_dexlib2_opcode_name("invoke-nope")
+    assert (dexlib2_opcode_value("const/4") ?? 0) == 0x12
+}

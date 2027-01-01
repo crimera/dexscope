@@ -1,0 +1,102 @@
+namespace dexscope
+
+/// A message for the user. The caller decides the exit status.
+@derive(Eq, Show)
+pub struct Fail { pub message: str }
+
+priv const PRIMITIVES: [(str, str); 18] = [
+    ("V", "V"), ("Z", "Z"), ("B", "B"), ("S", "S"), ("C", "C"), ("I", "I"), ("J", "J"), ("F", "F"), ("D", "D"),
+    ("void", "V"), ("boolean", "Z"), ("byte", "B"), ("short", "S"), ("char", "C"), ("int", "I"), ("long", "J"),
+    ("float", "F"), ("double", "D"),
+]
+
+/// `s` without any leading or trailing `c`.
+priv fn trim_byte(s: str, c: u8) -> str {
+    let from: u64 = 0
+    let to = s.len()
+    while from < to && s.byte(from) == c { from = from + 1 }
+    while to > from && s.byte(to - 1) == c { to = to - 1 }
+    s[from..to].clone()
+}
+
+priv fn without_prefix(s: str, prefix: str) -> str {
+    if s.starts_with(prefix) { s[prefix.len()..s.len()].clone() } else { s.clone() }
+}
+
+priv fn without_suffix(s: str, suffix: str) -> str {
+    if s.ends_with(suffix) { s[0..s.len() - suffix.len()].clone() } else { s.clone() }
+}
+
+priv fn class_descriptor(raw: str) -> str {
+    let value = without_suffix(raw.trim(), ".class")
+    if value.starts_with("[") {
+        let element = class_descriptor(value[1..value.len()].clone())
+        return "[$element"
+    }
+    for p in PRIMITIVES { if value == p.0 { return p.1.clone() } }
+    let body = without_suffix(without_prefix(value, "L"), ";").replace("\\", "/").replace(".", "/")
+    "L${trim_byte(body, '/')};"
+}
+
+priv fn method_signature(raw: str) -> str {
+    let value = raw.trim()
+    if index_of(value, "->") is .Some(sep) {
+        if sep == 0 { return value }
+        return "${class_descriptor(value[0..sep].clone())}->${value[sep + 2..value.len()]}"
+    }
+    if index_of(value, "(") is .Some(paren) {
+        let dot = last_byte_before(value, paren, '.')
+        if dot is .Some(at) {
+            return "${class_descriptor(value[0..at].clone())}->${value[at + 1..value.len()]}"
+        }
+    }
+    value
+}
+
+priv fn last_byte_before(s: str, end: u64, c: u8) -> Option<u64> {
+    let i = end
+    while i > 0 {
+        i = i - 1
+        if s.byte(i) == c { return .Some(i) }
+    }
+    .None
+}
+
+priv fn index_of(s: str, needle: str) -> Option<u64> {
+    try { .Some(s.find(needle)?) } catch { NotFound {} => .None }
+}
+
+priv fn xref_target(raw: str, kind: Option<str>) -> str {
+    if kind is .Some(k) {
+        if k == "string" { return raw.trim() }
+        if k == "type" { return class_descriptor(raw) }
+        if k == "method" || k == "field" { return method_signature(raw) }
+    }
+    if raw.contains("->") { return method_signature(raw) }
+    if raw.contains(".") && !raw.contains(" ") { return class_descriptor(raw) }
+    raw.trim()
+}
+
+priv fn package_prefix(raw: str) -> str {
+    let value = raw.trim()
+    while value.starts_with("L") { value = value[1..value.len()].clone() }
+    while value.ends_with(";") { value = value[0..value.len() - 1].clone() }
+    trim_byte(value, '/').replace(".", "/")
+}
+
+/// `path` made absolute and folded, without following links.
+priv fn absolute(path: str) -> str needs { std.sys.Fs } fails { Fail } {
+    if path.starts_with("/") { return std.path.normalize(path) }
+    let cwd = std.sys.Fs.resolve(".") catch {
+        std.sys.IoError { kind, .. } => fail Fail { message: "cannot determine working directory: ${kind.message()}" }
+    }
+    std.path.normalize("$cwd/$path")
+}
+
+priv fn apk_path(raw: str) -> str needs { std.sys.Fs } fails { Fail } {
+    let value = raw.trim()
+    if value == "" || value == "." || value == ".." {
+        fail Fail { message: "APK path must be a non-empty path other than '.' or '..'" }
+    }
+    absolute(value)?
+}

@@ -1,0 +1,255 @@
+namespace churn
+
+pub struct ChurnRequest {
+    pub apk: str,
+    pub output: str,
+    pub map: Option<str>,
+    pub modes: Vec<str>,
+    pub scopes: Vec<str>,
+    pub seed: i64,
+    pub repack_to: Option<str>,
+    pub touched_from: Option<str>,
+}
+
+pub struct Count { pub name: str, pub value: u64 }
+
+pub struct ChurnResult {
+    pub units: Vec<Unit>,
+    pub map: str,
+    pub modes: Vec<str>,
+    pub scopes: Vec<str>,
+    pub mutated_classes: u64,
+    pub mutated_methods: u64,
+    pub counts: Vec<Count>,
+    pub unresolved: u64,
+    pub samples: Vec<str>,
+    pub invalid_registers: u64,
+}
+
+pub const MODES: [str; 10] = ["names", "members", "repack", "append-i", "prepend-param", "swap", "hoist", "decoy", "nop", "outline"]
+
+priv fn has(xs: [str], x: str) -> bool {
+    for y in xs { if x == y { return true } }
+    false
+}
+
+/// Expands presets and returns the modes in canonical order.
+pub fn parse_modes(values: [str]) -> Vec<str> fails { Failure } {
+    let wanted: Vec<str> = []
+    for raw in values {
+        let mode = std.text.lower(raw.trim())
+        if mode == "strict" || mode == "stress" {
+            for m in ["names", "append-i", "hoist", "decoy", "outline"] { wanted.push(m.clone()) }
+            if mode == "stress" {
+                wanted.push("swap")
+                wanted.push("prepend-param")
+            }
+        } else if has(MODES, mode) {
+            wanted.push(mode)
+        } else {
+            fail invalid("Unknown churn mode '$mode'. Use names, members, repack, append-i, prepend-param, swap, hoist, decoy, nop, outline, or preset strict/stress.")
+        }
+    }
+    if wanted.len() == 0 { fail invalid("At least one churn mode is required.") }
+    [m.clone() for m in MODES if has(wanted, m)]
+}
+
+/// Runs the churn on a loaded APK. `patched` is the touched-from APK, sharing `a`'s symbols.
+///
+/// Code edits run first and renames last, so modes compose without knowing about each other. `repack`
+/// wins over `names` for a class both would move.
+pub fn run(move a: App, patched: Option<App>, r: ChurnRequest) -> ChurnResult fails { Failure, dex.Bad } {
+    let modes = parse_modes(r.modes)?
+    let scopes: Vec<str> = []
+    for s in r.scopes { scopes.push(normalize_scope(s)?) }
+    if scopes.len() == 0 { scopes.push("L") }
+    if r.repack_to.is_some() && !has(modes, "repack") { fail invalid("repack_to requires the repack mode.") }
+    let counts: Vec<Count> = []
+    let scope = Scope { prefixes: [mutf8(s) for s in scopes], touched: .None }
+    if patched is .Some(p) {
+        a.symbols = p.symbols.clone()
+        let found = find_touched(a, p)?
+        counts.push(Count { name: "modified_classes", value: found.modified_classes })
+        counts.push(Count { name: "modified_methods", value: found.modified_methods })
+        counts.push(Count { name: "direct_callees", value: found.callees })
+        let Found { touched, .. } = move found
+        scope.touched = .Some(move touched)
+        let any = false
+        if scope.touched is .Some(t) { for c in t.classes.items_view() { any = any || scope.has_type(a.symbols, c) } }
+        if !any {
+            fail Failure {
+                code: "NOTHING_TOUCHED",
+                message: "'${r.touched_from ?? ""}' changes no class of '${r.apk}' in scope ${std.text.join(scopes, ",")}.",
+            }
+        }
+    }
+    let edits_code = false
+    for m in ["append-i", "prepend-param", "swap", "hoist", "nop", "outline"] { edits_code = edits_code || has(modes, m) }
+
+    let map = ChurnMap.empty()
+    map.seed = r.seed
+    map.modes = modes.clone()
+    map.scopes = scopes.clone()
+    let touched_classes = Set.new<u32>()
+    let mutated_methods: u64 = 0
+
+    if has(modes, "decoy") {
+        let made = decoys(mut a, scope, r.seed)
+        counts.push(Count { name: "decoy_classes", value: made.imitated.len() })
+        let Decoys { units, imitated } = move made
+        for d in imitated {
+            map.decoys.insert(d.from, d.to)
+            touched_classes.insert(d.from)
+            // Later modes treat decoys like their models.
+            if scope.touched is .Some(t) {
+                let wider = Touched { classes: t.classes.clone(), methods: t.methods.clone() }
+                wider.classes.insert(d.from)
+                scope.touched = .Some(move wider)
+            }
+        }
+        for u in move units { a.add(move u) }
+    }
+    // References the input already breaks do not count against the churn.
+    let broken_before = unresolved_references(a).len()
+
+    let code = CodeEdits { prototypes: [], skipped: 0, classes: [], edited_methods: 0, hoisted: 0, padded: 0, outlined: 0, outline_helpers: 0, outline_full: 0 }
+    let prototypes = has(modes, "append-i") || has(modes, "prepend-param") || has(modes, "swap")
+    // Renames are planned on the input names, before any code changes.
+    let classes: Vec<Rename> = []
+    let names: Vec<Count> = []
+    if has(modes, "names") {
+        classes = shuffle_classes(mut a, scope, r.seed)
+        names.push(Count { name: "renamed_classes", value: classes.len() })
+    }
+    if has(modes, "repack") {
+        let target = normalize_package(r.repack_to ?? "${display(package_of(scope.prefixes[0]))}r8repacked/")?
+        let moved = repackage(mut a, scope, r.seed, mutf8(target))
+        names.push(Count { name: "repackaged_classes", value: moved.classes.len() })
+        names.push(Count { name: "skipped_illegal_moves", value: moved.illegal })
+        let Repackage { classes: more, .. } = move moved
+        for m in move more { classes.push(move m) }
+    }
+    if has(modes, "members") {
+        let members = shuffle_members(a, scope, r.seed)
+        let fields: u64 = 0
+        for m in members.fields {
+            fields = fields + m.names.len()
+            map.fields.insert(m.class, rename_table(m.names))
+            touched_classes.insert(m.class)
+        }
+        for m in members.methods {
+            let table = rename_table(m.names)
+            if a.home(m.class) is .Some(home) {
+                let c = a.class(home)
+                for at in 0..method_count(c) {
+                    if table.contains(a.method_key(Member { home, at }).name) { mutated_methods = mutated_methods + 1 }
+                }
+            }
+            map.methods.insert(m.class, move table)
+            touched_classes.insert(m.class)
+        }
+        names.push(Count { name: "renamed_fields", value: fields })
+        names.push(Count { name: "renamed_static_methods", value: mutated_methods })
+    }
+    for c in classes {
+        map.classes.insert(c.from, c.to)
+        touched_classes.insert(c.from)
+    }
+
+    if edits_code {
+        let wanted = CodeModes {
+            append: has(modes, "append-i"), prepend: has(modes, "prepend-param"), swap: has(modes, "swap"),
+            hoist: has(modes, "hoist"), nop: has(modes, "nop"), outline: has(modes, "outline"),
+        }
+        code = edit_code(mut a, scope, wanted, r.seed) catch {
+            Failure { code, message } => fail Failure { code: code.clone(), message: message.clone() }
+            dex.Bad { at, what } => fail unwritable("$what at $at")
+        }
+        for c in code.classes { touched_classes.insert(c) }
+        mutated_methods = mutated_methods + code.edited_methods
+    }
+    if prototypes {
+        counts.push(Count { name: "edited_prototypes", value: code.prototypes.len() })
+        counts.push(Count { name: "skipped_prototypes", value: code.skipped })
+        if has(modes, "prepend-param") {
+            let statics: u64 = 0
+            let constructors: u64 = 0
+            for p in code.prototypes {
+                if !p.prepended { continue }
+                if std.bytes.eq(a.symbols.bytes(p.method.name), b"<init>") { constructors = constructors + 1 } else { statics = statics + 1 }
+            }
+            counts.push(Count { name: "prepended_static_methods", value: statics })
+            counts.push(Count { name: "prepended_constructors", value: constructors })
+        }
+    }
+    for n in move names { counts.push(move n) }
+    if has(modes, "hoist") { counts.push(Count { name: "hoisted_methods", value: code.hoisted }) }
+    if has(modes, "nop") { counts.push(Count { name: "nop_padded_methods", value: code.padded }) }
+    if has(modes, "outline") {
+        counts.push(Count { name: "outlined_methods", value: code.outlined })
+        counts.push(Count { name: "outline_helpers", value: code.outline_helpers })
+        counts.push(Count { name: "outline_runs_without_room", value: code.outline_full })
+    }
+    let CodeEdits { prototypes: made, .. } = move code
+    for p in move made {
+        let key = p.method
+        map.prototypes.insert(key, move p)
+    }
+    if scope.touched is .Some(t) { map.touched = .Some(Touched { classes: t.classes.clone(), methods: t.methods.clone() }) }
+
+    let text = map.encode(a.symbols)
+    apply_renames(mut a, map)
+    // The written bytes are all that counts from here on, so each model goes once its file is written.
+    let App { units, .. } = move a
+    let written: Vec<Unit> = []
+    for u in move units {
+        let raw = if u.changed {
+            dex.write(u.dex) catch { dex.Bad { at, what } => fail unwritable("${u.name}: $what at $at") }
+        } else {
+            std.mem.take(mut u.raw)
+        }
+        written.push(Unit.written(u.name, move raw, u.changed))
+    }
+    let Checked { missing, invalid_registers: invalid } = check_written(written, edits_code)?
+    let unresolved: u64 = if missing.len() > broken_before { missing.len() - broken_before } else { 0 }
+    let result = ChurnResult {
+        units: [], map: text, modes, scopes, mutated_classes: touched_classes.len(), mutated_methods, counts: move counts,
+        unresolved, samples: if unresolved == 0 { [] } else { missing.slice(0, std.num.min(missing.len(), 10)) },
+        invalid_registers: invalid,
+    }
+    result.units = move written
+    result
+}
+
+/// The input was readable, so what failed is the edited form, which often exceeds a DEX limit.
+priv fn unwritable(why: str) -> Failure {
+    Failure { code: "CHURN_FAILED", message: "Could not write the churned DEX files: $why." }
+}
+
+priv fn rename_table(names: [Rename]) -> Map<u32, u32> {
+    let out = Map.new<u32, u32>()
+    for n in names { out.insert(n.from, n.to) }
+    out
+}
+
+priv const OBJECT_METHODS: [str; 9] = ["getClass", "hashCode", "equals", "clone", "toString", "notify", "notifyAll", "wait", "finalize"]
+
+/// Members named by a reference table whose class is in the APK but which nothing there declares, sorted.
+pub fn unresolved_references(a: App) -> Vec<str> {
+    let missing = Set.new<str>()
+    let object_names = Set.new<u32>()
+    for name in OBJECT_METHODS { if a.symbols.find(std.bytes.of_str(name)) is .Some(id) { object_names.insert(id) } }
+    for u in a.units {
+        for f in u.fields {
+            if a.home(f.class).is_some() && a.resolve_field(f) == .Missing { missing.insert(a.symbols.field_text(f)) }
+        }
+        for m in u.methods {
+            if a.home(m.class).is_some() && !object_names.contains(m.name) && a.resolve_method(m) == .Missing {
+                missing.insert(a.symbols.method_text(m))
+            }
+        }
+    }
+    let out = [m.clone() for m in missing.items_view()]
+    out.sort()
+    out
+}

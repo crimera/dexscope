@@ -1,0 +1,9 @@
+namespace server
+
+test "mistakes in a pattern read as in Java" {
+    assert (java_syntax_message("(") ?? "") == "Unclosed group near index 1\n("
+    assert (java_syntax_message("[ab") ?? "") == "Unclosed character class near index 2\n[ab\n  ^"
+    assert (java_syntax_message("a)") ?? "") == "Unmatched closing ')' near index 0\na)\n^"
+    assert (java_syntax_message("*a") ?? "") == "Dangling meta character '*' near index 0\n*a\n^"
+    assert java_syntax_message("a(b)").is_none()
+}

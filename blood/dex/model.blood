@@ -1,0 +1,88 @@
+namespace dex
+
+/// Input that is not a DEX file this package can handle, or a model that cannot be written.
+@derive(Eq, Show)
+pub struct Bad { pub at: u64, pub what: str }
+
+pub const NO_INDEX: u32 = 0xffffffff
+
+/// A parsed DEX file.
+///
+/// Every reference is an index into the pools here. Pools may be edited in place and appended to in
+/// any order: `write` sorts them, merges equal entries, and remaps every reference. Annotation,
+/// value, and debug bytes also hold pool indices, so never reorder or remove a pool entry.
+pub struct Dex {
+    pub version: u32,
+    /// MUTF-8, without the terminating zero.
+    pub strings: Vec<Vec<u8>>,
+    /// String indices of the descriptors.
+    pub types: Vec<u32>,
+    pub protos: Vec<Proto>,
+    pub fields: Vec<FieldId>,
+    pub methods: Vec<MethodId>,
+    pub handles: Vec<Handle>,
+    /// Each an `encoded_array`.
+    pub call_sites: Vec<Vec<u8>>,
+    pub classes: Vec<Class>,
+}
+
+pub struct Proto { pub shorty: u32, pub ret: u32, pub params: Vec<u32> }
+
+@derive(Copy, Eq)
+pub struct FieldId { pub class: u32, pub ty: u32, pub name: u32 }
+
+@derive(Copy, Eq)
+pub struct MethodId { pub class: u32, pub proto: u32, pub name: u32 }
+
+/// `kind` 0 to 3 names a field in `member`, 4 to 8 a method.
+@derive(Copy, Eq)
+pub struct Handle { pub kind: u16, pub member: u32 }
+
+pub struct Class {
+    pub ty: u32,
+    pub flags: u32,
+    pub super: u32,
+    pub interfaces: Vec<u32>,
+    pub source: u32,
+    pub annotations: Vec<Annotation>,
+    pub static_fields: Vec<Field>,
+    pub instance_fields: Vec<Field>,
+    pub direct_methods: Vec<Method>,
+    pub virtual_methods: Vec<Method>,
+}
+
+/// `body` is an `encoded_annotation`.
+pub struct Annotation { pub visibility: u8, pub body: Vec<u8> }
+
+/// `value` is the initial `encoded_value` of a static field, empty for the default.
+pub struct Field { pub id: u32, pub flags: u32, pub value: Vec<u8>, pub annotations: Vec<Annotation> }
+
+pub struct Method {
+    pub id: u32,
+    pub flags: u32,
+    pub code: Option<Code>,
+    pub annotations: Vec<Annotation>,
+    /// One list per annotated parameter position, or empty.
+    pub param_annotations: Vec<Vec<Annotation>>,
+}
+
+pub struct Code {
+    pub registers: u16,
+    pub ins: u16,
+    pub outs: u16,
+    pub insns: Vec<u16>,
+    pub tries: Vec<Try>,
+    pub handlers: Vec<Handler>,
+    /// A `debug_info_item`, or empty.
+    pub debug: Vec<u8>,
+}
+
+/// `handler` is an index into `Code.handlers`.
+@derive(Copy, Eq)
+pub struct Try { pub start: u32, pub count: u16, pub handler: u32 }
+
+/// `catch_all` is `NO_INDEX` when absent.
+pub struct Handler { pub catches: Vec<Catch>, pub catch_all: u32 }
+
+@derive(Copy, Eq)
+pub struct Catch { pub ty: u32, pub addr: u32 }

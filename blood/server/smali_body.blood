@@ -1,0 +1,736 @@
+// Copyright (C) 2026 Reseam contributors, AGPL-3.0-or-later.
+namespace server
+
+/// Registers from `locals` up hold the parameters and are named `pN`.
+@derive(Copy)
+priv struct SmaliFrame { total: u32, locals: u32 }
+
+priv fn push_register(f: SmaliFrame, mut out: std.bytes.Bytes, register: u32) {
+    if register >= f.locals {
+        out.push_byte('p')
+        out.push_u64((register - f.locals).to_u64())
+    } else {
+        out.push_byte('v')
+        out.push_u64(register.to_u64())
+    }
+}
+
+/// The labels baksmali puts before an instruction, in the order it lists those of one address.
+priv const SMALI_LABELS: [str; 10] = [
+    "array_", "catch_", "catchall_", "cond_", "goto_", "pswitch_", "pswitch_data_", "sswitch_", "sswitch_data_", "try_start_",
+]
+priv const LABEL_ARRAY: u64 = 0
+priv const LABEL_CATCH: u64 = 1
+priv const LABEL_CATCHALL: u64 = 2
+priv const LABEL_COND: u64 = 3
+priv const LABEL_GOTO: u64 = 4
+priv const LABEL_PSWITCH: u64 = 5
+priv const LABEL_SSWITCH: u64 = 7
+priv const LABEL_TRY_START: u64 = 9
+
+priv fn push_label(mut out: std.bytes.Bytes, kind: u64, address: u64) {
+    out.push_byte(':')
+    out.push_str(SMALI_LABELS[kind])
+    out.push_hex(address, 1, .Lower)
+}
+
+priv struct SmaliCatch { at: u64, start: u64, end: u64, ty: u32, handler: u64 }
+
+/// A debug directive, its text a range of a shared buffer. `order` places it among those of one address.
+@derive(Copy)
+priv struct SmaliNote { at: u64, order: u8, from: u64, to: u64 }
+
+/// Where a method's instructions start, and what points into it.
+priv struct SmaliCode {
+    /// Instruction addresses, then the end of the code.
+    starts: Vec<u64>,
+    /// `address << 4 | kind`, sorted, possibly repeated.
+    labels: Vec<u64>,
+    /// The switch that reads each switch payload.
+    switches: Map<u64, u64>,
+    catches: Vec<SmaliCatch>,
+}
+
+priv fn smali_signed(insns: [u16], at: u64) -> i64 {
+    let raw = insns[at].to_i64() | (insns[at + 1].to_i64() << 16)
+    if raw >= 0x80000000 { raw - 0x100000000 } else { raw }
+}
+
+priv fn smali_short(unit: u16) -> i64 { if unit >= 0x8000 { unit.to_i64() - 0x10000 } else { unit.to_i64() } }
+priv fn smali_byte(unit: u16) -> i64 { if unit >= 0x80 { unit.to_i64() - 0x100 } else { unit.to_i64() } }
+
+/// The index of the instruction at `address`, or the count for the end of the code.
+priv fn SmaliCode.index_of(s: SmaliCode, address: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = s.starts.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if s.starts[mid] < address { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < s.starts.len() && s.starts[lo] == address { .Some(lo) } else { .None }
+}
+
+/// The address `delta` units from `at`, which must start an instruction or end the code.
+priv fn SmaliCode.target(s: SmaliCode, at: u64, delta: i64) -> u64 fails { dex.Bad } {
+    let address = at.to_i64() + delta
+    if address < 0 || s.index_of(address.to_u64()).is_none() { fail smali_refuse() }
+    address.to_u64()
+}
+
+priv fn SmaliCode.mark(mut s: SmaliCode, address: u64, kind: u64) fails { dex.Bad } {
+    if s.index_of(address).is_none() { fail smali_refuse() }
+    s.labels.push((address << 4) | kind)
+}
+
+/// Whether both assemblers know the opcode of `unit`, a payload included.
+priv fn smali_known(unit: u16) -> bool {
+    let op = unit & 0xff
+    if op == 0 { return unit <= 0x300 }
+    !((op >= 0x3e && op <= 0x43) || op == 0x73 || op == 0x79 || op == 0x7a || (op >= 0xe3 && op <= 0xf9))
+}
+
+/// The offset of a goto or a test at `at`.
+priv fn smali_branch(insns: [u16], at: u64) -> Option<i64> {
+    let op = insns[at] & 0xff
+    if op == 0x28 { return .Some(smali_byte(insns[at] >> 8)) }
+    if op == 0x29 || (op >= 0x32 && op <= 0x3d) { return .Some(smali_short(insns[at + 1])) }
+    if op == 0x2a { return .Some(smali_signed(insns, at + 1)) }
+    .None
+}
+
+priv fn smali_read(v: view.Dex, c: view.Code, insns: [u16]) -> SmaliCode fails { dex.Bad } {
+    if insns.is_empty() { fail smali_refuse() }
+    let s = SmaliCode { starts: [], labels: [], switches: Map.new<u64, u64>(), catches: [] }
+    let at: u64 = 0
+    while at < insns.len() {
+        if !smali_known(insns[at]) { fail smali_refuse() }
+        s.starts.push(at)
+        at = at + dex.insn_units(insns, at)?
+    }
+    s.starts.push(at)
+
+    for i in 0..s.starts.len() - 1 {
+        let from = s.starts[i]
+        let op = insns[from] & 0xff
+        if smali_branch(insns, from) is .Some(delta) {
+            let target = s.target(from, delta)?
+            s.mark(target, if op >= 0x32 { LABEL_COND } else { LABEL_GOTO })?
+        } else if op == 0x26 || op == 0x2b || op == 0x2c {
+            let payload = s.target(from, smali_signed(insns, from + 1))?
+            if payload == insns.len() { fail smali_refuse() }
+            if op == 0x26 {
+                s.mark(payload, LABEL_ARRAY)?
+                continue
+            }
+            // baksmali repeats a payload for each switch that shares it.
+            if s.switches.contains(payload) { fail smali_refuse() }
+            s.switches.insert(payload, from)
+            let kind = if op == 0x2b { LABEL_PSWITCH } else { LABEL_SSWITCH }
+            s.mark(payload, kind + 1)?
+            let packed = insns[payload] == 0x100
+            if !packed && insns[payload] != 0x200 { continue }
+            if packed != (op == 0x2b) { fail smali_refuse() }
+            let count = insns[payload + 1].to_u64()
+            for k in 0..count {
+                let target = s.target(from, smali_signed(insns, payload + if packed { 4 + k * 2 } else { 2 + (count + k) * 2 }))?
+                s.mark(target, kind)?
+            }
+        }
+    }
+
+    let tries = v.tries(c)?
+    for h in tries.handlers {
+        for k in h.catches { if s.index_of(k.addr.to_u64()).is_none() { fail smali_refuse() } }
+        if h.catch_all != dex.NO_INDEX && s.index_of(h.catch_all.to_u64()).is_none() { fail smali_refuse() }
+    }
+    for t in tries.tries {
+        let start = t.start.to_u64()
+        let end = start + t.count.to_u64()
+        if t.count == 0 || end > insns.len() { fail smali_refuse() }
+        s.mark(start, LABEL_TRY_START)?
+        let .Some(after) = s.index_of(end) else { fail smali_refuse() }
+        let at = s.starts[after - 1]
+        let h = t.handler.to_u64()
+        for k in tries.handlers[h].catches {
+            let handler = k.addr.to_u64()
+            if handler >= insns.len() { fail smali_refuse() }
+            s.mark(handler, LABEL_CATCH)?
+            s.catches.push(SmaliCatch { at, start, end, ty: k.ty, handler })
+        }
+        let all = tries.handlers[h].catch_all
+        if all != dex.NO_INDEX {
+            if all.to_u64() >= insns.len() { fail smali_refuse() }
+            s.mark(all.to_u64(), LABEL_CATCHALL)?
+            s.catches.push(SmaliCatch { at, start, end, ty: dex.NO_INDEX, handler: all.to_u64() })
+        }
+    }
+    s.catches.sort_by { (a: SmaliCatch, b: SmaliCatch) -> std.Ordering => a.at.cmp(b.at) }
+    s.labels.sort()
+    s
+}
+
+priv fn smali_body(
+    v: view.Dex, mut w: SmaliOut, method: view.Member, params: [u32], c: view.Code, frame: SmaliFrame, debug: view.Debug, insns: [u16],
+) fails { dex.Bad } {
+    let s = smali_read(v, c, insns)?
+    let count = s.starts.len() - 1
+    let texts = std.bytes.Bytes.new()
+    let notes = smali_debug(v, mut texts, method, params, frame, debug, s.starts[count - 1])?
+    let note: u64 = 0
+    let label: u64 = 0
+    let caught: u64 = 0
+    for i in 0..count {
+        let at = s.starts[i]
+        while note < notes.len() && notes[note].at <= at {
+            w.pending.push_bytes(texts.view_of()[notes[note].from..notes[note].to])
+            w.put("\n")
+            note = note + 1
+        }
+        smali_labels(s, mut w, at, mut label)
+        smali_insn(v, mut w.pending, frame, s, insns, at)?
+        w.put("\n")
+        let closed = caught
+        while caught < s.catches.len() && s.catches[caught].at == at {
+            if caught == closed {
+                push_label_named(mut w.pending, ":try_end_", s.catches[caught].end)
+                w.put("\n")
+            }
+            caught = caught + 1
+        }
+        for k in s.catches[closed..caught] {
+            if k.ty == dex.NO_INDEX {
+                w.put(".catchall {")
+            } else {
+                w.put(".catch ")
+                push_raw(mut w.pending, v.type_bytes(k.ty))
+                w.put(" {")
+            }
+            push_label(mut w.pending, LABEL_TRY_START, k.start)
+            push_label_named(mut w.pending, " .. :try_end_", k.end)
+            w.put("} ")
+            push_label(mut w.pending, if k.ty == dex.NO_INDEX { LABEL_CATCHALL } else { LABEL_CATCH }, k.handler)
+            w.put("\n")
+        }
+        if i + 1 < count { w.put("\n") }
+    }
+    smali_labels(s, mut w, insns.len(), mut label)
+}
+
+priv fn push_label_named(mut out: std.bytes.Bytes, name: str, address: u64) {
+    out.push_str(name)
+    out.push_hex(address, 1, .Lower)
+}
+
+/// Writes the labels at `address`, which start at `next`.
+priv fn smali_labels(s: SmaliCode, mut w: SmaliOut, address: u64, mut next: u64) {
+    while next < s.labels.len() && s.labels[next] >> 4 == address {
+        let key = s.labels[next]
+        next = next + 1
+        if next < s.labels.len() && s.labels[next] == key { continue }
+        push_label(mut w.pending, key & 0xf, address)
+        w.put("\n")
+    }
+}
+
+priv fn smali_insn(v: view.Dex, mut out: std.bytes.Bytes, f: SmaliFrame, s: SmaliCode, insns: [u16], at: u64) fails { dex.Bad } {
+    let unit = insns[at]
+    if unit == 0x100 || unit == 0x200 { return smali_switch(mut out, s, insns, at)? }
+    if unit == 0x300 { return smali_array(mut out, insns, at)? }
+    let .Some(info) = dexlib2_opcode_info(unit & 0xff) else { fail smali_refuse() }
+    out.push_str(info.smali())
+    let high = (unit >> 8).to_u32()
+    let a = high & 0xf
+    let b = high >> 4
+    match info.format {
+        .F10x => {}
+        .F10t | .F20t | .F30t => {
+            out.push_byte(' ')
+            smali_target(mut out, s, insns, at, LABEL_GOTO)?
+        }
+        .F11x => {
+            out.push_byte(' ')
+            push_register(f, mut out, high)
+        }
+        .F12x => push_registers(f, mut out, [a, b])
+        .F22x => push_registers(f, mut out, [high, insns[at + 1].to_u32()])
+        .F32x => push_registers(f, mut out, [insns[at + 1].to_u32(), insns[at + 2].to_u32()])
+        .F23x => push_registers(f, mut out, [high, (insns[at + 1] & 0xff).to_u32(), (insns[at + 1] >> 8).to_u32()])
+        .F11n => {
+            push_registers(f, mut out, [a])
+            out.push_str(", ")
+            push_smali_literal(mut out, if b >= 8 { b.to_i64() - 16 } else { b.to_i64() })
+        }
+        .F21s | .F21ih | .F21lh | .F31i | .F51l => {
+            let value = match info.format {
+                .F21s => smali_short(insns[at + 1])
+                .F21ih => smali_short(insns[at + 1]) << 16
+                .F21lh => (insns[at + 1].to_u64() << 48).to_i64()
+                .F31i => smali_signed(insns, at + 1)
+                _ => {
+                    let bits: u64 = 0
+                    for i in 0..4u64 { bits = bits | (insns[at + 1 + i].to_u64() << (i * 16)) }
+                    bits.to_i64()
+                }
+            }
+            push_registers(f, mut out, [high])
+            out.push_str(", ")
+            push_smali_literal(mut out, value)
+            // 0x13 to 0x15 load one register, 0x16 to 0x19 two.
+            if unit & 0xff <= 0x15 { push_float_hint(mut out, value.to_i32()) } else { push_double_hint(mut out, value) }
+        }
+        .F22b => {
+            push_registers(f, mut out, [high, (insns[at + 1] & 0xff).to_u32()])
+            out.push_str(", ")
+            push_smali_literal(mut out, smali_byte(insns[at + 1] >> 8))
+        }
+        .F22s => {
+            push_registers(f, mut out, [a, b])
+            out.push_str(", ")
+            push_smali_literal(mut out, smali_short(insns[at + 1]))
+        }
+        .F21t => {
+            push_registers(f, mut out, [high])
+            out.push_str(", ")
+            smali_target(mut out, s, insns, at, LABEL_COND)?
+        }
+        .F22t => {
+            push_registers(f, mut out, [a, b])
+            out.push_str(", ")
+            smali_target(mut out, s, insns, at, LABEL_COND)?
+        }
+        .F31t => {
+            push_registers(f, mut out, [high])
+            out.push_str(", ")
+            let kind = match unit & 0xff {
+                0x26 => LABEL_ARRAY
+                0x2b => LABEL_PSWITCH + 1
+                _ => LABEL_SSWITCH + 1
+            }
+            push_label(mut out, kind, s.target(at, smali_signed(insns, at + 1))?)
+        }
+        .F21c => {
+            push_registers(f, mut out, [high])
+            smali_reference(v, mut out, info.reference, insns[at + 1].to_u32())?
+        }
+        .F31c => {
+            push_registers(f, mut out, [high])
+            smali_reference(v, mut out, info.reference, insns[at + 1].to_u32() | (insns[at + 2].to_u32() << 16))?
+        }
+        .F22c => {
+            push_registers(f, mut out, [a, b])
+            smali_reference(v, mut out, info.reference, insns[at + 1].to_u32())?
+        }
+        .F35c | .F45cc => {
+            if b > 5 { fail smali_refuse() }
+            out.push_str(" {")
+            for i in 0..b.to_u64() {
+                if i > 0 { out.push_str(", ") }
+                push_register(f, mut out, if i == 4 { a } else { ((insns[at + 2] >> (i * 4).to_u16()) & 0xf).to_u32() })
+            }
+            out.push_byte('}')
+            smali_reference(v, mut out, info.reference, insns[at + 1].to_u32())?
+            if info.format == .F45cc { smali_reference(v, mut out, .MethodProto, insns[at + 3].to_u32())? }
+        }
+        .F3rc | .F4rcc => {
+            out.push_str(" {")
+            if high > 0 {
+                let first = insns[at + 2].to_u32()
+                let last = first + high - 1
+                push_register(f, mut out, first)
+                out.push_str(" .. ")
+                // The last register is named after the first: `vN` even when it is a parameter.
+                if first < f.locals {
+                    out.push_byte('v')
+                    out.push_u64(last.to_u64())
+                } else {
+                    push_register(f, mut out, last)
+                }
+            }
+            out.push_byte('}')
+            smali_reference(v, mut out, info.reference, insns[at + 1].to_u32())?
+            if info.format == .F4rcc { smali_reference(v, mut out, .MethodProto, insns[at + 3].to_u32())? }
+        }
+        _ => fail smali_refuse()
+    }
+}
+
+/// A space, then the registers separated by commas.
+priv fn push_registers(f: SmaliFrame, mut out: std.bytes.Bytes, registers: [u32]) {
+    for i in 0..registers.len() {
+        out.push_str(if i == 0 { " " } else { ", " })
+        push_register(f, mut out, registers[i])
+    }
+}
+
+priv fn smali_target(mut out: std.bytes.Bytes, s: SmaliCode, insns: [u16], at: u64, kind: u64) fails { dex.Bad } {
+    let .Some(delta) = smali_branch(insns, at) else { fail smali_refuse() }
+    push_label(mut out, kind, s.target(at, delta)?)
+}
+
+/// `, ` and the operand of an instruction. Unlike in declarations, a name with a space is refused.
+priv fn smali_reference(v: view.Dex, mut out: std.bytes.Bytes, kind: ReferenceKind, index: u32) fails { dex.Bad } {
+    out.push_str(", ")
+    match kind {
+        .String => {
+            if index >= v.string_count { fail smali_refuse() }
+            push_smali_string(mut out, v.string_bytes(index))
+        }
+        .Type => {
+            if index >= v.type_count { fail smali_refuse() }
+            push_plain(mut out, v.type_bytes(index))?
+        }
+        .Field => {
+            if index >= v.field_count { fail smali_refuse() }
+            let f = v.field(index)
+            push_plain(mut out, v.type_bytes(f.class))?
+            out.push_str("->")
+            push_plain(mut out, v.string_bytes(f.name))?
+            out.push_byte(':')
+            push_plain(mut out, v.type_bytes(f.ty))?
+        }
+        .Method => {
+            if index >= v.method_count { fail smali_refuse() }
+            let m = v.method(index)
+            push_plain(mut out, v.type_bytes(m.class))?
+            out.push_str("->")
+            push_plain(mut out, v.string_bytes(m.name))?
+            out.push_byte('(')
+            for p in v.params(m.proto) { push_plain(mut out, v.type_bytes(p))? }
+            out.push_byte(')')
+            push_plain(mut out, v.type_bytes(v.proto(m.proto).ret))?
+        }
+        .MethodProto => {
+            if index >= v.proto_count { fail smali_refuse() }
+            out.push_str(v.proto_text(index))
+        }
+        .MethodHandle => smali_handle(v, mut out, index)?
+        .CallSite => smali_call_site(v, mut out, index)?
+        .None => fail smali_refuse()
+    }
+}
+
+priv fn push_plain(mut out: std.bytes.Bytes, name: [u8]) fails { dex.Bad } {
+    if smali_has_space(name) { fail smali_refuse() }
+    push_raw(mut out, name)
+}
+
+priv const SMALI_HANDLES: [str; 9] = [
+    "static-put@", "static-get@", "instance-put@", "instance-get@", "invoke-static@", "invoke-instance@", "invoke-constructor@",
+    "invoke-direct@", "invoke-interface@",
+]
+
+priv fn smali_handle(v: view.Dex, mut out: std.bytes.Bytes, index: u32) fails { dex.Bad } {
+    let h = v.handle(index)
+    if h.kind > 8 { fail smali_refuse() }
+    out.push_str(SMALI_HANDLES[h.kind.to_u64()])
+    out.push_str(if h.kind < 4 { v.field_text(h.member) } else { v.method_text(h.member) })
+}
+
+/// `call_site_N("name", (args)R, extra...)@bootstrap`.
+priv fn smali_call_site(v: view.Dex, mut out: std.bytes.Bytes, index: u32) fails { dex.Bad } {
+    let site = v.call_site(index)?
+    if site.len() < 3 { fail smali_refuse() }
+    let .MethodHandle { index: bootstrap } = site[0] else { fail smali_refuse() }
+    let .String { index: name } = site[1] else { fail smali_refuse() }
+    let .MethodType { proto } = site[2] else { fail smali_refuse() }
+    out.push_str("call_site_$index(")
+    push_smali_string(mut out, v.string_bytes(name))
+    out.push_str(", ")
+    out.push_str(v.proto_text(proto))
+    for extra in site[3..] {
+        out.push_str(", ")
+        smali_argument(v, mut out, extra)?
+    }
+    out.push_str(")@")
+    smali_handle(v, mut out, bootstrap)?
+}
+
+/// A constant of a call site, on one line.
+priv fn smali_argument(v: view.Dex, mut out: std.bytes.Bytes, value: view.Value) fails { dex.Bad } {
+    match value {
+        .Boolean { value } => out.push_str(if value { "true" } else { "false" })
+        .Byte { value } => {
+            push_smali_hex(mut out, value)
+            out.push_byte('t')
+        }
+        .Short { value } => {
+            push_smali_hex(mut out, value)
+            out.push_byte('s')
+        }
+        .Char { value } => {
+            out.push_byte('\'')
+            push_smali_unit(mut out, value)
+            out.push_byte('\'')
+        }
+        .Int { value } => push_smali_hex(mut out, value)
+        .Long { value } => {
+            push_smali_hex(mut out, value)
+            out.push_byte('L')
+        }
+        .Float { value } => {
+            smali_number(mut out, float_value_text(value), value.to_f64())
+            out.push_byte('f')
+        }
+        .Double { value } => {
+            smali_number(mut out, double_value_text(value), value)
+        }
+        .MethodType { proto } => out.push_str(v.proto_text(proto))
+        .MethodHandle { index } => smali_handle(v, mut out, index)?
+        .String { index } => push_smali_string(mut out, v.string_bytes(index))
+        .Type { index } => push_raw(mut out, v.type_bytes(index))
+        .Field { index } => out.push_str(v.field_text(index))
+        .Method { index } => out.push_str(v.method_text(index))
+        .Enum { field } => {
+            out.push_str(".enum ")
+            out.push_str(v.field_text(field))
+        }
+        .Array { items } => {
+            out.push_byte('{')
+            for i in 0..items.len() {
+                if i > 0 { out.push_str(", ") }
+                smali_argument(v, mut out, items[i])?
+            }
+            out.push_byte('}')
+        }
+        .Annotation { annotation } => {
+            out.push_str(".subannotation ")
+            push_raw(mut out, v.type_bytes(annotation.ty))
+            for e in annotation.elements {
+                out.push_byte(' ')
+                push_raw(mut out, v.string_bytes(e.name))
+                out.push_str(" = ")
+                smali_argument(v, mut out, e.value)?
+            }
+        }
+        .Null => out.push_str("null")
+    }
+}
+
+/// `java`, a number in Java's notation, as Rust's `{:?}` writes it: with an exponent only below 1e-4
+/// and from 1e16.
+priv fn smali_number(mut out: std.bytes.Bytes, java: str, value: f64) {
+    let split = java.find("E") catch { NotFound {} => java.len() }
+    let magnitude = std.f64.abs(value)
+    let plain = value == 0.0 || (magnitude >= 1e-4 && magnitude < 1e16)
+    if !std.f64.is_finite(value) || (plain && split == java.len()) {
+        out.push_str(java)
+        return
+    }
+    if value < 0.0 { out.push_byte('-') }
+    let d = javafmt_digits(java[if value < 0.0 { 1 } else { 0 }..].clone().replace("E", "e"))
+    if !plain {
+        out.push_str(d.digits[0..1])
+        if d.digits.len() > 1 {
+            out.push_byte('.')
+            out.push_str(d.digits[1..])
+        }
+        out.push_byte('e')
+        out.push_i64(d.exp)
+        return
+    }
+    if d.exp < 0 {
+        out.push_str("0.")
+        for _ in 1..-d.exp { out.push_byte('0') }
+        out.push_str(d.digits)
+        return
+    }
+    for i in 0..std.num.max(d.exp.to_u64() + 1, d.digits.len()) {
+        if i == d.exp.to_u64() + 1 { out.push_byte('.') }
+        out.push_byte(if i < d.digits.len() { d.digits.byte(i) } else { '0' })
+    }
+    if d.digits.len() <= d.exp.to_u64() + 1 { out.push_str(".0") }
+}
+
+priv fn smali_switch(mut out: std.bytes.Bytes, s: SmaliCode, insns: [u16], at: u64) fails { dex.Bad } {
+    // baksmali comments out a payload that no switch reads.
+    let .Some(from) = s.switches.lookup(at) else { fail smali_refuse() }
+    let count = insns[at + 1].to_u64()
+    if insns[at] == 0x100 {
+        out.push_str(".packed-switch ")
+        push_smali_hex(mut out, smali_signed(insns, at + 2))
+        for i in 0..count {
+            out.push_str("\n    ")
+            push_label(mut out, LABEL_PSWITCH, s.target(from, smali_signed(insns, at + 4 + i * 2))?)
+        }
+        out.push_str("\n.end packed-switch")
+        return
+    }
+    out.push_str(".sparse-switch")
+    for i in 0..count {
+        out.push_str("\n    ")
+        push_smali_hex(mut out, smali_signed(insns, at + 2 + i * 2))
+        out.push_str(" -> ")
+        push_label(mut out, LABEL_SSWITCH, s.target(from, smali_signed(insns, at + 2 + (count + i) * 2))?)
+    }
+    out.push_str("\n.end sparse-switch")
+}
+
+priv fn smali_array(mut out: std.bytes.Bytes, insns: [u16], at: u64) fails { dex.Bad } {
+    let width = insns[at + 1].to_u64()
+    if width != 1 && width != 2 && width != 4 && width != 8 { fail smali_refuse() }
+    out.push_str(".array-data ")
+    out.push_u64(width)
+    out.push_byte('\n')
+    let count = insns[at + 2].to_u64() | (insns[at + 3].to_u64() << 16)
+    for i in 0..count {
+        out.push_str("    ")
+        let from = at + 4 + i * width / 2
+        match width {
+            1 => {
+                push_smali_hex(mut out, smali_byte(if i % 2 == 0 { insns[from] & 0xff } else { insns[from] >> 8 }))
+                out.push_byte('t')
+            }
+            2 => {
+                push_smali_hex(mut out, smali_short(insns[from]))
+                out.push_byte('s')
+            }
+            4 => {
+                let value = smali_signed(insns, from)
+                push_smali_hex(mut out, value)
+                push_float_hint(mut out, value.to_i32())
+            }
+            _ => {
+                let bits: u64 = 0
+                for k in 0..4u64 { bits = bits | (insns[from + k].to_u64() << (k * 16)) }
+                push_smali_literal(mut out, bits.to_i64())
+                push_double_hint(mut out, bits.to_i64())
+            }
+        }
+        out.push_byte('\n')
+    }
+    out.push_str(".end array-data")
+}
+
+/// What a register holds as far as the debug info says. Indices are `dex.NO_INDEX` when unknown, and
+/// `name` is `SMALI_THIS` for the receiver.
+@derive(Copy)
+priv struct SmaliLocal { name: u32, ty: u32, signature: u32, ended: bool }
+
+priv const SMALI_THIS: u32 = 0xfffffffe
+
+priv fn no_local() -> SmaliLocal { SmaliLocal { name: dex.NO_INDEX, ty: dex.NO_INDEX, signature: dex.NO_INDEX, ended: false } }
+
+/// The debug directives of a method in the order they are listed, their text in `texts`.
+priv fn smali_debug(
+    v: view.Dex, mut texts: std.bytes.Bytes, method: view.Member, params: [u32], frame: SmaliFrame, debug: view.Debug, last: u64,
+) -> Vec<SmaliNote> fails { dex.Bad } {
+    let out: Vec<SmaliNote> = []
+    if debug.ops.is_empty() { return out }
+    let locals = smali_param_locals(v, method, params, frame, debug)?
+    let address: u64 = 0
+    let line = debug.line.to_i64()
+    for op in debug.ops {
+        if address > last { break }
+        let from = texts.len()
+        let order: u8 = 3
+        match op {
+            .AdvancePc { units } => address = (address + units.to_u64()) & 0xffffffff
+            .AdvanceLine { lines } => line = (line + lines) & 0xffffffff
+            .StartLocal { register, name, ty, signature } => {
+                let local = SmaliLocal { name, ty, signature, ended: false }
+                smali_local(v, mut texts, ".local ", ", ", frame, register, local)?
+                if register.to_u64() < locals.len() { locals[register.to_u64()] = local }
+            }
+            .EndLocal { register } => {
+                let known = register.to_u64() < locals.len()
+                let local = if known { locals[register.to_u64()] } else { no_local() }
+                if local.ended {
+                    local = no_local()
+                    known = false
+                }
+                smali_local(v, mut texts, ".end local ", "    # ", frame, register, local)?
+                local.ended = true
+                if known { locals[register.to_u64()] = local }
+            }
+            .RestartLocal { register } => {
+                let known = register.to_u64() < locals.len()
+                let local = if known { locals[register.to_u64()] } else { no_local() }
+                local.ended = false
+                smali_local(v, mut texts, ".restart local ", "    # ", frame, register, local)?
+                if known { locals[register.to_u64()] = local }
+            }
+            // baksmali writes the start of the epilogue as `.prologue` too.
+            .PrologueEnd | .EpilogueBegin => {
+                order = 0
+                texts.push_str(".prologue")
+            }
+            .SetFile { name } => {
+                order = 1
+                texts.push_str(".source")
+                if name != dex.NO_INDEX {
+                    texts.push_byte(' ')
+                    push_smali_string(mut texts, v.string_bytes(name))
+                }
+            }
+            .Line { units, lines } => {
+                address = (address + units.to_u64()) & 0xffffffff
+                line = (line + lines) & 0xffffffff
+                if address > last { break }
+                order = 2
+                texts.push_str(".line ")
+                texts.push_i64(line)
+            }
+        }
+        if texts.len() > from { out.push(SmaliNote { at: address, order, from, to: texts.len() }) }
+    }
+    out.sort_by { (a: SmaliNote, b: SmaliNote) -> std.Ordering => if a.at != b.at { a.at.cmp(b.at) } else { a.order.cmp(b.order) } }
+    out
+}
+
+/// The parameters in their registers, moved there from the last one down as dexlib2 does.
+priv fn smali_param_locals(v: view.Dex, method: view.Member, params: [u32], frame: SmaliFrame, debug: view.Debug) -> Vec<SmaliLocal> fails { dex.Bad } {
+    let out: Vec<SmaliLocal> = []
+    if method.flags & 0x8 == 0 { out.push(SmaliLocal { name: SMALI_THIS, ty: v.method(method.id).class, ..no_local() }) }
+    for i in 0..params.len() {
+        let name = if i < debug.params.len() { debug.params[i] } else { dex.NO_INDEX }
+        out.push(SmaliLocal { name, ty: params[i], ..no_local() })
+    }
+    let count = out.len()
+    let total = frame.total.to_u64()
+    if count > total { fail smali_refuse() }
+    while out.len() < total { out.push(no_local()) }
+    if count == total { return out }
+    let to = total
+    let from = count
+    while from > 0 {
+        from = from - 1
+        to = to - 1
+        let local = out[from]
+        if smali_words(v, local.ty) == 2 {
+            if to == 0 { break }
+            to = to - 1
+            if to == from { break }
+        }
+        out[to] = local
+        out[from] = no_local()
+        if to == 0 { break }
+    }
+    out
+}
+
+priv fn smali_local(
+    v: view.Dex, mut out: std.bytes.Bytes, directive: str, separator: str, frame: SmaliFrame, register: u32, local: SmaliLocal,
+) fails { dex.Bad } {
+    out.push_str(directive)
+    push_register(frame, mut out, register)
+    if local.name == dex.NO_INDEX && local.ty == dex.NO_INDEX && local.signature == dex.NO_INDEX { return }
+    out.push_str(separator)
+    if local.name == dex.NO_INDEX {
+        out.push_str("null")
+    } else if local.name == SMALI_THIS {
+        out.push_str("\"this\"")
+    } else {
+        push_smali_text(mut out, v.string_bytes(local.name))
+    }
+    out.push_byte(':')
+    if local.ty == dex.NO_INDEX { out.push_byte('V') } else { push_smali_type(mut out, v.type_bytes(local.ty))? }
+    if local.signature != dex.NO_INDEX {
+        out.push_str(", ")
+        push_smali_text(mut out, v.string_bytes(local.signature))
+    }
+}
+
+/// Like `push_smali_string`, but a lone surrogate is U+FFFD, as in decoded text.
+priv fn push_smali_text(mut out: std.bytes.Bytes, text: [u8]) {
+    if std.bytes.find_byte(text, 0, text.len(), 0xed) < text.len() { push_smali_string(mut out, dex.mutf8(view.text(text))) } else { push_smali_string(mut out, text) }
+}

@@ -1,0 +1,302 @@
+// Copyright (C) 2026 Reseam contributors, AGPL-3.0-or-later.
+namespace dex
+
+/// New index of every pool entry. An empty table leaves its pool as it is. While `marking`, every
+/// index that passes through is recorded instead.
+pub struct Remap {
+    strings: Vec<u32>,
+    types: Vec<u32>,
+    protos: Vec<u32>,
+    fields: Vec<u32>,
+    methods: Vec<u32>,
+    marking: bool,
+    used: Used,
+}
+
+pub struct Used { strings: Vec<bool>, types: Vec<bool>, protos: Vec<bool>, fields: Vec<bool>, methods: Vec<bool> }
+
+pub fn Used.none() -> Used { Used { strings: [], types: [], protos: [], fields: [], methods: [] } }
+
+pub fn Remap.identity() -> Remap {
+    Remap { strings: [], types: [], protos: [], fields: [], methods: [], marking: false, used: Used.none() }
+}
+
+priv fn mark(mut seen: Vec<bool>, index: u32) -> () fails { Bad } {
+    within(index, seen.len())?
+    seen[index.to_u64()] = true
+}
+
+pub fn Remap.string(mut r: Remap, index: u32) -> u32 fails { Bad } {
+    if r.marking { mark(mut r.used.strings, index)? }
+    moved(r.strings, index)?
+}
+
+pub fn Remap.ty(mut r: Remap, index: u32) -> u32 fails { Bad } {
+    if r.marking { mark(mut r.used.types, index)? }
+    moved(r.types, index)?
+}
+
+pub fn Remap.proto(mut r: Remap, index: u32) -> u32 fails { Bad } {
+    if r.marking { mark(mut r.used.protos, index)? }
+    moved(r.protos, index)?
+}
+
+pub fn Remap.field(mut r: Remap, index: u32) -> u32 fails { Bad } {
+    if r.marking { mark(mut r.used.fields, index)? }
+    moved(r.fields, index)?
+}
+
+pub fn Remap.method(mut r: Remap, index: u32) -> u32 fails { Bad } {
+    if r.marking { mark(mut r.used.methods, index)? }
+    moved(r.methods, index)?
+}
+
+priv fn moved(table: [u32], index: u32) -> u32 fails { Bad } {
+    if table.len() == 0 { return index }
+    if index.to_u64() >= table.len() { fail Bad { at: index.to_u64(), what: "pool index out of range" } }
+    let to = table[index.to_u64()]
+    if to == NO_INDEX { fail Bad { at: index.to_u64(), what: "reference to a pool entry that was dropped" } }
+    to
+}
+
+/// Copies an optional string index written as uleb128p1, where zero means none.
+priv fn copy_string_p1(d: [u8], mut at: u64, mut r: Remap, mut out: Vec<u8>) -> () fails { Bad } {
+    let v = get_uleb(d, mut at)?
+    put_uleb(mut out, if v == 0 { 0 } else { r.string(v - 1)? + 1 })
+}
+
+priv fn copy_type_p1(d: [u8], mut at: u64, mut r: Remap, mut out: Vec<u8>) -> () fails { Bad } {
+    let v = get_uleb(d, mut at)?
+    put_uleb(mut out, if v == 0 { 0 } else { r.ty(v - 1)? + 1 })
+}
+
+priv fn copy_uleb(d: [u8], mut at: u64, mut out: Vec<u8>) -> () fails { Bad } {
+    put_uleb(mut out, get_uleb(d, mut at)?)
+}
+
+priv fn value_index(d: [u8], mut at: u64, size: u64) -> u32 fails { Bad } {
+    if size > 4 { fail Bad { at, what: "index wider than four bytes" } }
+    let index: u32 = 0
+    for i in 0..size { index = index | (get_u8(d, mut at)?.to_u32() << (i * 8).to_u32()) }
+    index
+}
+
+/// The new index for an `encoded_value` of a kind that holds one.
+priv fn move_value_index(kind: u8, index: u32, mut r: Remap) -> u32 fails { Bad } {
+    if kind == 0x15 { r.proto(index)? }
+        else if kind == 0x17 { r.string(index)? }
+        else if kind == 0x18 { r.ty(index)? }
+        else if kind == 0x19 || kind == 0x1b { r.field(index)? }
+        else if kind == 0x1a { r.method(index)? }
+        else { index }
+}
+
+/// Copies one `encoded_value`, moving the pool indices in it.
+priv fn copy_value(d: [u8], mut at: u64, mut r: Remap, depth: u64, mut out: Vec<u8>) -> () fails { Bad } {
+    if depth > 64 { fail Bad { at, what: "values nested too deeply" } }
+    let head = get_u8(d, mut at)?
+    let kind = head & 0x1f
+    let size = (head >> 5).to_u64() + 1
+    if kind == 0x1c {
+        out.push(head)
+        copy_array(d, mut at, mut r, depth + 1, mut out)?
+    } else if kind == 0x1d {
+        out.push(head)
+        copy_annotation(d, mut at, mut r, depth + 1, mut out)?
+    } else if kind == 0x1e || kind == 0x1f {
+        out.push(head)
+    } else if kind >= 0x15 && kind <= 0x1b {
+        let to = move_value_index(kind, value_index(d, mut at, size)?, mut r)?
+        let width: u32 = if to > 0xffffff { 4 } else if to > 0xffff { 3 } else if to > 0xff { 2 } else { 1 }
+        out.push(kind | ((width - 1) << 5).to_u8())
+        for i in 0..width { out.push(((to >> (i * 8)) & 0xff).to_u8()) }
+    } else {
+        need(d, at, size)?
+        out.push(head)
+        for i in 0..size { out.push(d[at + i]) }
+        at = at + size
+    }
+}
+
+priv fn copy_array(d: [u8], mut at: u64, mut r: Remap, depth: u64, mut out: Vec<u8>) -> () fails { Bad } {
+    let size = get_uleb(d, mut at)?
+    put_uleb(mut out, size)
+    for _ in 0..size { copy_value(d, mut at, mut r, depth, mut out)? }
+}
+
+priv struct Element { name: u32, value: Vec<u8> }
+
+/// Copies one `encoded_annotation`. Its elements are ordered by name index, so moving names can
+/// reorder them.
+priv fn copy_annotation(d: [u8], mut at: u64, mut r: Remap, depth: u64, mut out: Vec<u8>) -> () fails { Bad } {
+    put_uleb(mut out, r.ty(get_uleb(d, mut at)?)?)
+    let size = get_uleb(d, mut at)?
+    put_uleb(mut out, size)
+    let elements: Vec<Element> = []
+    for _ in 0..size {
+        let name = r.string(get_uleb(d, mut at)?)?
+        let value: Vec<u8> = []
+        copy_value(d, mut at, mut r, depth, mut value)?
+        elements.push(Element { name, value: move value })
+    }
+    elements.sort_by { (a: Element, b: Element) -> std.Ordering => a.name.cmp(b.name) }
+    for e in elements {
+        put_uleb(mut out, e.name)
+        out.push_bytes(e.value)
+    }
+}
+
+/// Copies one `debug_info_item`.
+priv fn copy_debug(d: [u8], mut at: u64, mut r: Remap, mut out: Vec<u8>) -> () fails { Bad } {
+    copy_uleb(d, mut at, mut out)?
+    let params = get_uleb(d, mut at)?
+    put_uleb(mut out, params)
+    for _ in 0..params { copy_string_p1(d, mut at, mut r, mut out)? }
+    while true {
+        let op = get_u8(d, mut at)?
+        out.push(op)
+        if op == 0 { return }
+        if op == 1 || op == 5 || op == 6 {
+            copy_uleb(d, mut at, mut out)?
+        } else if op == 2 {
+            put_sleb(mut out, get_sleb(d, mut at)?)
+        } else if op == 3 || op == 4 {
+            copy_uleb(d, mut at, mut out)?
+            copy_string_p1(d, mut at, mut r, mut out)?
+            copy_type_p1(d, mut at, mut r, mut out)?
+            if op == 4 { copy_string_p1(d, mut at, mut r, mut out)? }
+        } else if op == 9 {
+            copy_string_p1(d, mut at, mut r, mut out)?
+        }
+    }
+}
+
+// These pass over what the `copy_` functions above copy: they fail on the same input, and hand `r` the
+// same indices, without writing anything.
+
+priv fn walk_string_p1(d: [u8], mut at: u64, mut r: Remap) -> () fails { Bad } {
+    let v = get_uleb(d, mut at)?
+    if v != 0 { let _ = r.string(v - 1)? }
+}
+
+priv fn walk_value(d: [u8], mut at: u64, mut r: Remap, depth: u64) -> () fails { Bad } {
+    if depth > 64 { fail Bad { at, what: "values nested too deeply" } }
+    let head = get_u8(d, mut at)?
+    let kind = head & 0x1f
+    let size = (head >> 5).to_u64() + 1
+    if kind == 0x1c {
+        walk_array(d, mut at, mut r, depth + 1)?
+    } else if kind == 0x1d {
+        walk_annotation(d, mut at, mut r, depth + 1)?
+    } else if kind >= 0x15 && kind <= 0x1b {
+        let _ = move_value_index(kind, value_index(d, mut at, size)?, mut r)?
+    } else if kind != 0x1e && kind != 0x1f {
+        need(d, at, size)?
+        at = at + size
+    }
+}
+
+priv fn walk_array(d: [u8], mut at: u64, mut r: Remap, depth: u64) -> () fails { Bad } {
+    for _ in 0..get_uleb(d, mut at)? { walk_value(d, mut at, mut r, depth)? }
+}
+
+priv fn walk_annotation(d: [u8], mut at: u64, mut r: Remap, depth: u64) -> () fails { Bad } {
+    r.ty(get_uleb(d, mut at)?)?
+    for _ in 0..get_uleb(d, mut at)? {
+        r.string(get_uleb(d, mut at)?)?
+        walk_value(d, mut at, mut r, depth)?
+    }
+}
+
+priv fn walk_debug(d: [u8], mut at: u64, mut r: Remap) -> () fails { Bad } {
+    get_uleb(d, mut at)?
+    for _ in 0..get_uleb(d, mut at)? { walk_string_p1(d, mut at, mut r)? }
+    while true {
+        let op = get_u8(d, mut at)?
+        if op == 0 { return }
+        if op == 1 || op == 5 || op == 6 {
+            get_uleb(d, mut at)?
+        } else if op == 2 {
+            get_sleb(d, mut at)?
+        } else if op == 3 || op == 4 {
+            get_uleb(d, mut at)?
+            walk_string_p1(d, mut at, mut r)?
+            let ty = get_uleb(d, mut at)?
+            if ty != 0 { r.ty(ty - 1)? }
+            if op == 4 { walk_string_p1(d, mut at, mut r)? }
+        } else if op == 9 {
+            walk_string_p1(d, mut at, mut r)?
+        }
+    }
+}
+
+priv fn walk_insns(insns: [u16], mut r: Remap) -> () fails { Bad } {
+    let at: u64 = 0
+    while at < insns.len() {
+        let units = insn_units(insns, at)?
+        let op = (insns[at] & 0xff).to_u8()
+        if op == THROW_VERIFICATION_ERROR { move_verification_index(insns, at, mut r)? }
+        match ref_of(op) {
+            .String => { r.string(insns[at + 1].to_u32())? }
+            .JumboString => { r.string(unit32(insns, at + 1))? }
+            .Type => { r.ty(insns[at + 1].to_u32())? }
+            .Field => { r.field(insns[at + 1].to_u32())? }
+            .Method => { r.method(insns[at + 1].to_u32())? }
+            .MethodAndProto => {
+                r.method(insns[at + 1].to_u32())?
+                r.proto(insns[at + 3].to_u32())?
+            }
+            .Proto => { r.proto(insns[at + 1].to_u32())? }
+            .CallSite | .Handle | .None => {}
+        }
+        at = at + units
+    }
+}
+
+priv fn move_verification_index(insns: [u16], at: u64, mut r: Remap) -> u32 fails { Bad } {
+    let index = insns[at + 1].to_u32()
+    let pool = insns[at] >> 14
+    if pool == 0 { r.ty(index)? } else if pool == 1 { r.field(index)? } else { r.method(index)? }
+}
+
+priv fn narrow(index: u32) -> u16 fails { Bad } {
+    if index > 0xffff { fail Bad { at: index.to_u64(), what: "index does not fit a 16-bit operand" } }
+    index.to_u16()
+}
+
+/// Appends the instructions with their pool indices moved.
+priv fn copy_insns(insns: [u16], mut r: Remap, mut out: Vec<u8>) -> () fails { Bad } {
+    let at: u64 = 0
+    while at < insns.len() {
+        let units = insn_units(insns, at)?
+        let start = out.len()
+        for i in 0..units { out.push_u16_le(insns[at + i]) }
+        let unit = insns[at]
+        let op = (unit & 0xff).to_u8()
+        if op == THROW_VERIFICATION_ERROR {
+            out.put_u16_le(start + 2, narrow(move_verification_index(insns, at, mut r)?)?)
+        }
+        // A payload starts with opcode 0x00, which has no operand.
+        let kind = ref_of(op)
+        if kind != .None {
+            let index = insns[at + 1].to_u32()
+            match kind {
+                .String => out.put_u16_le(start + 2, narrow(r.string(index)?)?)
+                .JumboString => {
+                    let wide = index | (insns[at + 2].to_u32() << 16)
+                    out.put_u32_le(start + 2, r.string(wide)?)
+                }
+                .Type => out.put_u16_le(start + 2, narrow(r.ty(index)?)?)
+                .Field => out.put_u16_le(start + 2, narrow(r.field(index)?)?)
+                .Method => out.put_u16_le(start + 2, narrow(r.method(index)?)?)
+                .MethodAndProto => {
+                    out.put_u16_le(start + 2, narrow(r.method(index)?)?)
+                    out.put_u16_le(start + 6, narrow(r.proto(insns[at + 3].to_u32())?)?)
+                }
+                .Proto => out.put_u16_le(start + 2, narrow(r.proto(index)?)?)
+                .CallSite | .Handle | .None => {}
+            }
+        }
+        at = at + units
+    }
+}

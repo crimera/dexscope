@@ -1,0 +1,336 @@
+namespace server
+
+const MAX_TRACE_DEPTH: u64 = 512
+const MAX_DEFINITIONS: u64 = 256
+
+/// `trace_arg`: where the value of a register at one instruction can come from.
+pub fn trace_arg(ctx: Ctx, args: Args) -> Answer needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+    let (class, signature) = split_method_arguments(args, .None, ["method_signature", "method"])?
+    let apk = args.required_string(["apk"])?
+    let at_offset = args.optional_int("at_offset_code_units")?
+    if at_offset is .None { at_offset = args.optional_int("at_offset")? }
+    let at_index = args.optional_int("at_index")?
+    if !args.has("register") { fail invalid_argument("register must be provided.") }
+    let .Some(register) = args.optional_int("register")? else { fail invalid_argument("register must be an integer.") }
+
+    if !class.starts_with("L") || !class.ends_with(";") {
+        fail bad_trace("class must be a class descriptor.", "Use Lpackage/Class; syntax.")
+    }
+    if register < 0 { fail bad_trace("reg must be a non-negative physical register.", "Use --reg vN.") }
+    if at_offset.is_none() == at_index.is_none() {
+        fail bad_trace("Provide exactly one of at_offset or at_index.", "Use --at-offset HEX or --at-index N.")
+    }
+    if (at_offset ?? at_index ?? 0) < 0 {
+        fail bad_trace("Instruction offset and index must be non-negative.", "Use a valid method instruction location.")
+    }
+    if signature == "" || has_whitespace(signature) {
+        fail bad_trace("method must be a non-empty method name or signature.", "Use Lclass;->method(args)return.")
+    }
+    ctx.repo.with_apk(apk) { a => try trace_answer(a, class, signature, at_offset, at_index, register.to_u32()) }?
+}
+
+priv fn bad_trace(message: str, recovery: str) -> Failure { failure("INVALID_ARGUMENT", message, recovery) }
+
+priv fn trace_answer(
+    a: Apk, class: str, signature: str, at_offset: Option<i32>, at_index: Option<i32>, register: u32,
+) -> Answer fails { Failure } {
+    let c = trace_class(a, class)?
+    let v = a.dex(c)
+    let slot = trace_method(a, c, class, signature)?
+    if slot.code == 0 {
+        fail failure(
+            "METHOD_NO_IMPLEMENTATION", "Method '$signature' has no inspectable bytecode implementation.",
+            "Choose a concrete, non-native method with a DEX code item.",
+        )
+    }
+    let body = Body.read(v, slot.code)?
+    let facts = method_facts(v, slot, body.registers)
+    let target = trace_target(body, at_offset, at_index)?
+    check_register(facts, register)?
+    let flow = prepare_trace(body, v, class, facts)?
+    let live = live_sets(flow.insns) catch {
+        BadFlow { what } => fail failure(
+            "TRACE_FAILED", "Could not analyze register liveness: ${safe_message(what)}",
+            "Use a readable method with a valid register layout and control-flow graph.",
+        )
+    }
+    let traced = reaching(body, flow, v, facts, target, register)
+    let live_in = live.live_in(target)
+
+    let definitions: Vec<str> = []
+    let paths = ""
+    for i in 0..traced.definitions.len() {
+        let d = traced.definitions[i]
+        definitions.push(d.json())
+        paths.push("path ${i + 1}:")
+        for step in d.chain { paths.push(" $step;") }
+        paths.push(" source=${d.source}\n")
+    }
+    if definitions.len() == 0 { paths = "NO_REACHING_DEFINITION" }
+    let offset = body.offsets[target]
+    let o = Obj.new()
+    o.text("class", class)
+    o.text("method", facts.signature)
+    o.int("at_index", target.to_i64())
+    o.int("at_offset", offset.to_i64())
+    o.text("register", "v${traced.register}")
+    o.int("width", traced.width.to_i64())
+    o.json("live_registers", numbers_json(live_in))
+    o.json("definitions", array(definitions))
+    let shown: Vec<str> = []
+    for r in live_in { shown.push("$r") }
+    let pair = if traced.width == 2 { "..v${traced.register + 1}" } else { "" }
+    let head = "# method $class->${facts.signature} @ index $target offset 0x${flow_hex(offset.to_u64())}\n# register: v${traced.register}$pair (live=${std.text.join(shown, ",")})\n"
+    answer(o.done(), trim_newline("$head$paths"))
+}
+
+pub fn trace_class(a: Apk, descriptor: str) -> ClassRef fails { Failure } {
+    let found = a.find(descriptor)
+    if found.len() == 0 { fail failure("CLASS_NOT_FOUND", "Class '$descriptor' was not found.", "Use an exact class descriptor.") }
+    if found.len() > 1 {
+        fail failure("CLASS_AMBIGUOUS", "Class '$descriptor' has multiple definitions.", "Use an APK with one definition.")
+    }
+    found[0]
+}
+
+priv fn trace_method(a: Apk, c: ClassRef, class: str, signature: str) -> MethodSlot fails { Failure } {
+    let v = a.dex(c)
+    let full = signature.contains("(")
+    let found: Vec<MethodSlot> = []
+    let names: Vec<str> = []
+    for slot in method_slots(a, c)? {
+        let canonical = v.signature(slot.method)
+        if if full { canonical == signature } else { v.string(v.method(slot.method).name) == signature } {
+            found.push(slot)
+            names.push(canonical)
+        }
+    }
+    if found.len() == 0 {
+        fail failure("METHOD_NOT_FOUND", "Method '$signature' was not found in '$class'.", "Use an exact method name or signature.")
+    }
+    if found.len() > 1 {
+        fail failure(
+            "OVERLOADED_METHOD", "Method '$signature' in '$class' is overloaded: ${std.text.join(names, ", ")}.",
+            "Use one of the candidate full signatures.",
+        )
+    }
+    found[0]
+}
+
+priv fn trace_target(b: Body, at_offset: Option<i32>, at_index: Option<i32>) -> u64 fails { Failure } {
+    if b.len() == 0 { fail failure("TRACE_FAILED", "Method has no instructions.", "Choose a concrete method with instructions.") }
+    let index: u64 = 0
+    if at_index is .Some(i) {
+        index = i.to_u64()
+    } else {
+        let offset = at_offset ?? 0
+        let .Some(i) = b.index_at_offset(offset.to_i64()) else {
+            fail bad_trace(
+                "No instruction exists at code-unit offset $offset.", "Use an exact instruction offset reported by inspect-method.",
+            )
+        }
+        index = i
+    }
+    if index >= b.len() || b.is_payload(index) {
+        fail bad_trace(
+            "Instruction index $index is outside the method or identifies a payload.", "Use an index of an executable instruction.",
+        )
+    }
+    index
+}
+
+pub fn check_register(f: MethodFacts, register: u32) -> () fails { Failure } {
+    if register >= f.register_count {
+        fail bad_trace(
+            "Register v$register is outside the method register range 0..${f.register_count.to_i64() - 1}.",
+            "Use a physical register present in the selected method.",
+        )
+    }
+}
+
+/// The control flow of a method in both directions, ready for any number of traces.
+pub struct TraceFlow { pub insns: Vec<SoundInsn>, pub predecessors: Vec<Vec<u64>> }
+
+pub fn prepare_trace(b: Body, v: view.Dex, class: str, f: MethodFacts) -> TraceFlow fails { Failure } {
+    let insns = to_sound_insns(b, v) catch {
+        BadFlow { what } => fail failure(
+            "TRACE_FAILED", "Could not build control flow for '$class->${f.signature}': ${safe_message(what)}",
+            "Use a readable method with verifiable instruction and branch offsets.",
+        )
+    }
+    let predecessors: Vec<Vec<u64>> = []
+    for _ in 0..insns.len() { predecessors.push([]) }
+    for i in 0..insns.len() { for s in insns[i].successors { predecessors[s].push(i) } }
+    TraceFlow { insns: move insns, predecessors: move predecessors }
+}
+
+/// One place a value can come from, with the moves it went through on the way.
+pub struct Definition {
+    pub chain: Vec<str>,
+    pub source: str,
+    pub kind: str,
+    pub index: Option<i64>,
+    pub parameter: Option<i64>,
+}
+
+priv fn Definition.json(d: Definition) -> str {
+    let o = Obj.new()
+    o.texts("chain", d.chain)
+    o.text("source", d.source)
+    o.text("source_kind", d.kind)
+    o.opt_int("definition_index", d.index)
+    o.opt_int("parameter_index", d.parameter)
+    o.done()
+}
+
+pub struct Traced { pub register: u32, pub width: u32, pub definitions: Vec<Definition> }
+
+/// The definitions of `register` that reach instruction `target`, found by walking every path
+/// backwards. A word of a wide value stands for the whole value.
+pub fn reaching(b: Body, flow: TraceFlow, v: view.Dex, f: MethodFacts, target: u64, register: u32) -> Traced {
+    let start = register
+    let width: u32 = 1
+    if wide_start(b, flow, v, target, register) is .Some(first) {
+        start = first
+        width = 2
+    }
+    let t = Tracer { on_path: Set.new<u64>(), seen: Set.new<str>(), chain: [], definitions: [] }
+    trace_before(mut t, b, flow, v, f, target, start, width, 0)
+    let Tracer { definitions, .. } = move t
+    Traced { register: start, width, definitions: move definitions }
+}
+
+priv fn wide_start(b: Body, flow: TraceFlow, v: view.Dex, i: u64, register: u32) -> Option<u32> {
+    for p in flow.insns[i].wide_pairs { if register == p.0 || register == p.1 { return .Some(p.0) } }
+    let starts = wide_value_starts(b, v, i)
+    if b.info(i).reference == .Method { for r in starts { if register == r || register == r + 1 { return .Some(r) } } }
+    for r in starts { if register == r { return .Some(r) } }
+    .None
+}
+
+priv struct Tracer {
+    /// The index, register, and width of every step on the current path.
+    on_path: Set<u64>,
+    seen: Set<str>,
+    chain: Vec<str>,
+    definitions: Vec<Definition>,
+}
+
+priv fn full(t: Tracer) -> bool { t.definitions.len() >= MAX_DEFINITIONS }
+
+priv fn define(mut t: Tracer, source: str, kind: str, index: Option<i64>, parameter: Option<i64>) {
+    if full(t) { return }
+    let key = "${index ?? -2} ${parameter ?? -2} $kind $source"
+    for step in t.chain {
+        key.push("\n")
+        key.push(step)
+    }
+    if t.seen.insert(move key) {
+        t.definitions.push(Definition { chain: t.chain.clone(), source: source.clone(), kind: kind.clone(), index, parameter })
+    }
+}
+
+priv fn trace_before(
+    mut t: Tracer, b: Body, flow: TraceFlow, v: view.Dex, f: MethodFacts, i: u64, register: u32, width: u32, depth: u64,
+) {
+    if full(t) { return }
+    let step = (i << 20) | (register.to_u64() << 2) | width.to_u64()
+    if depth >= MAX_TRACE_DEPTH || !t.on_path.insert(step) {
+        define(mut t, "loop or trace-depth limit while tracing v$register before instruction $i", "cycle", .None, .None)
+        return
+    }
+    if flow.predecessors[i].len() == 0 { define_parameter(mut t, f, register, width) }
+    for p in flow.predecessors[i] {
+        if full(t) { break }
+        let written = false
+        for r in flow.insns[p].def { if r == register || (width == 2 && r == register + 1) { written = true } }
+        if !written {
+            trace_before(mut t, b, flow, v, f, p, register, width, depth + 1)
+            continue
+        }
+        let op = b.op(p)
+        if op_is_move(op) {
+            let source = b.insns[p].regs[1]
+            t.chain.push("v$register <- ${dashed_name(b.info(p))} v$source")
+            trace_before(mut t, b, flow, v, f, p, source, if op_is_move_wide(op) { 2 } else { 1 }, depth + 1)
+            let _ = t.chain.try_pop()
+        } else {
+            define_at(mut t, b, v, p, register)
+        }
+    }
+    let _ = t.on_path.remove(step)
+}
+
+/// `const-4` for `CONST_4`.
+priv fn dashed_name(info: OpcodeInfo) -> str { info.smali().replace("/", "-") }
+
+/// The instruction at `i` writes the register.
+priv fn define_at(mut t: Tracer, b: Body, v: view.Dex, i: u64, register: u32) {
+    let op = b.op(i)
+    let insn = b.insns[i]
+    let name = dashed_name(insn.info)
+    let at: Option<i64> = .Some(i.to_i64())
+    if op_in(op, 0x0a, 0x0c) {
+        let call = i
+        while call > 0 && b.is_payload(call - 1) { call = call - 1 }
+        if call > 0 {
+            if b.info(call - 1).reference == .Method {
+                if b.ref_into(call - 1, .Method) is .Some(m) {
+                    define(mut t, "invoke result ${v.method_text(m)}", "invoke_result", at, .None)
+                    return
+                }
+            }
+        }
+        define(mut t, "$name into v$register", "unknown", at, .None)
+        return
+    }
+    let source = ""
+    let kind = ""
+    if op == 0x1a || op == 0x1b {
+        source = "$name \"${v.string(insn.index)}\""
+        kind = "constant"
+    } else if op_in(op, 0x12, 0x19) && insn.literal.is_some() {
+        source = "$name ${insn.literal ?? 0}"
+        kind = "constant"
+    } else if op_in(op, 0x60, 0x66) || op == 0xe5 || op == 0xea {
+        source = "static field ${if b.is_bare(i) { "" } else { v.field_text(insn.index) }}"
+        kind = "static_field"
+    } else if op_in(op, 0x52, 0x58) || op == 0xe3 || op == 0xe7 || op == 0xe8 {
+        source = "instance field ${if b.is_bare(i) { "" } else { v.field_text(insn.index) }} from object v${insn.regs[1]}"
+        kind = "instance_field"
+    } else if op == 0x22 {
+        source = "new instance ${v.type_text(insn.index)}"
+        kind = "new_instance"
+    } else if op == 0x0d {
+        source = "caught exception"
+        kind = "exception"
+    } else {
+        source = "$name defines v$register"
+        kind = "operation"
+    }
+    define(mut t, source, kind, at, .None)
+}
+
+/// The walk reached the start of the method.
+priv fn define_parameter(mut t: Tracer, f: MethodFacts, register: u32, width: u32) {
+    let wanted = register.to_i64()
+    let first = f.register_count.to_i64() - f.parameter_registers().to_i64()
+    let next = first
+    if !f.is_static {
+        if wanted == next || (width == 2 && wanted + 1 == next) {
+            define(mut t, "receiver p0 (v$next): ${f.class}", "parameter", .Some(-1), .Some(-1))
+            return
+        }
+        next = next + 1
+    }
+    for i in 0..f.parameters.len() {
+        let words = type_words(f.parameters[i]).to_i64()
+        if wanted == next || (width == 2 && wanted + 1 == next) {
+            let span = if words == 2 { "..v${next + 1}" } else { "" }
+            define(mut t, "parameter p${next - first} (v$next$span): ${f.parameters[i]}", "parameter", .None, .Some(i.to_i64()))
+            return
+        }
+        next = next + words
+    }
+    define(mut t, "no reaching definition for v$register", "unresolved", .None, .None)
+}

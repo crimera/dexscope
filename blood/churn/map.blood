@@ -1,0 +1,541 @@
+namespace churn
+
+/// The renames and prototype edits a churn made. Every key uses the names of the input APK, so a
+/// method is looked up the same way whichever modes ran.
+pub struct ChurnMap {
+    pub seed: i64,
+    pub modes: Vec<str>,
+    pub scopes: Vec<str>,
+    pub classes: Map<u32, u32>,
+    pub fields: Map<u32, Map<u32, u32>>,
+    pub methods: Map<u32, Map<u32, u32>>,
+    pub prototypes: Map<MethodKey, Prototype>,
+    /// Decoy class to the class it imitates.
+    pub decoys: Map<u32, u32>,
+    pub touched: Option<Touched>,
+}
+
+pub struct Prototype {
+    pub method: MethodKey,
+    pub parameters: Vec<u32>,
+    /// The original parameter index at each new position, or none when unchanged. Leaves out added parameters.
+    pub order: Option<Vec<u64>>,
+    pub appended: bool,
+    pub prepended: bool,
+    /// Where in `parameters` the added `I` is, or none for the end.
+    pub appended_index: Option<u64>,
+}
+
+pub fn ChurnMap.empty() -> ChurnMap {
+    ChurnMap {
+        seed: 0, modes: [], scopes: [], classes: Map.new<u32, u32>(), fields: Map.new<u32, Map<u32, u32>>(),
+        methods: Map.new<u32, Map<u32, u32>>(), prototypes: Map.new<MethodKey, Prototype>(), decoys: Map.new<u32, u32>(), touched: .None,
+    }
+}
+
+// JSON output.
+
+priv fn push_json_str(mut out: str, text: str) { out.push(std.json.encode<str>(text)) }
+
+priv fn push_str_list(mut out: str, xs: Vec<str>) {
+    out.push("[")
+    for i in 0..xs.len() {
+        if i > 0 { out.push(",") }
+        push_json_str(mut out, xs[i])
+    }
+    out.push("]")
+}
+
+priv fn push_types(mut out: str, xs: [u32], s: Symbols) {
+    out.push("[")
+    for i in 0..xs.len() {
+        if i > 0 { out.push(",") }
+        push_json_str(mut out, s.text(xs[i]))
+    }
+    out.push("]")
+}
+
+priv fn push_pair_map(mut out: str, m: Map<u32, u32>, s: Symbols) {
+    let keys: Vec<u32> = []
+    for k in m.keys_view() { keys.push(k) }
+    keys.sort_by { (x: u32, y: u32) -> std.Ordering => dex.cmp_mutf8(s.bytes(x), s.bytes(y)) }
+    out.push("{")
+    for i in 0..keys.len() {
+        if i > 0 { out.push(",") }
+        push_json_str(mut out, s.text(keys[i]))
+        out.push(":")
+        if m.get_view(keys[i]) is .Some(v) { push_json_str(mut out, s.text(v)) }
+    }
+    out.push("}")
+}
+
+priv fn push_nested(mut out: str, m: Map<u32, Map<u32, u32>>, s: Symbols) {
+    let keys: Vec<u32> = []
+    for k in m.keys_view() { keys.push(k) }
+    keys.sort_by { (x: u32, y: u32) -> std.Ordering => dex.cmp_mutf8(s.bytes(x), s.bytes(y)) }
+    out.push("{")
+    for i in 0..keys.len() {
+        if i > 0 { out.push(",") }
+        push_json_str(mut out, s.text(keys[i]))
+        out.push(":")
+        if m.get_view(keys[i]) is .Some(inner) { push_pair_map(mut out, inner, s) }
+    }
+    out.push("}")
+}
+
+priv fn push_nums(mut out: str, xs: Vec<u64>) {
+    out.push("[")
+    for i in 0..xs.len() {
+        if i > 0 { out.push(",") }
+        std.text.push_u64(mut out, xs[i])
+    }
+    out.push("]")
+}
+
+pub fn ChurnMap.encode(m: ChurnMap, s: Symbols) -> str {
+    let out = ""
+    out.push("{\"format\":\"dexscope-churn-map\",\"version\":1,\"seed\":")
+    std.text.push_i64(mut out, m.seed)
+    out.push(",\"modes\":")
+    push_str_list(mut out, m.modes)
+    out.push(",\"scopes\":")
+    push_str_list(mut out, m.scopes)
+    out.push(",\"classes\":")
+    push_pair_map(mut out, m.classes, s)
+    out.push(",\"fields\":")
+    push_nested(mut out, m.fields, s)
+    out.push(",\"methods\":")
+    push_nested(mut out, m.methods, s)
+    let proto_keys: Vec<MethodKey> = []
+    for k in m.prototypes.keys_view() { proto_keys.push(k) }
+    proto_keys.sort_by { (x: MethodKey, y: MethodKey) -> std.Ordering =>
+        dex.cmp_mutf8(s.method_bytes(x), s.method_bytes(y))
+    }
+    out.push(",\"prototypes\":[")
+    for i in 0..proto_keys.len() {
+        if i > 0 { out.push(",") }
+        let k = proto_keys[i]
+        if m.prototypes.get_view(k) is .Some(p) {
+            let shape = s.protos[k.proto.to_u64()]
+            out.push("{\"class\":")
+            push_json_str(mut out, s.text(k.class))
+            out.push(",\"name\":")
+            push_json_str(mut out, s.text(k.name))
+            out.push(",\"parameters\":")
+            push_types(mut out, shape.params, s)
+            out.push(",\"return_type\":")
+            push_json_str(mut out, s.text(shape.ret))
+            out.push(",\"new_parameters\":")
+            push_types(mut out, p.parameters, s)
+            out.push(",\"order\":")
+            if p.order is .Some(order) { push_nums(mut out, order) } else { out.push("null") }
+            out.push(",\"appended_int\":")
+            out.push(if p.appended { "true" } else { "false" })
+            out.push(",\"prepended_boolean\":")
+            out.push(if p.prepended { "true" } else { "false" })
+            out.push(",\"appended_index\":")
+            if p.appended_index is .Some(idx) { std.text.push_u64(mut out, idx) } else { out.push("null") }
+            out.push("}")
+        }
+    }
+    out.push("],\"decoys\":")
+    push_pair_map(mut out, m.decoys, s)
+    out.push(",\"touched\":")
+    if m.touched is .Some(t) {
+        let classes: Vec<u32> = []
+        for ty in t.classes.items_view() { classes.push(ty) }
+        classes.sort_by { (x: u32, y: u32) -> std.Ordering => dex.cmp_mutf8(s.bytes(x), s.bytes(y)) }
+        out.push("{\"classes\":[")
+        for i in 0..classes.len() {
+            if i > 0 { out.push(",") }
+            push_json_str(mut out, s.text(classes[i]))
+        }
+        out.push("],\"methods\":[")
+        let methods: Vec<MethodKey> = []
+        for mk in t.methods.items_view() { methods.push(mk) }
+        methods.sort_by { (x: MethodKey, y: MethodKey) -> std.Ordering =>
+            dex.cmp_mutf8(s.method_bytes(x), s.method_bytes(y))
+        }
+        for i in 0..methods.len() {
+            if i > 0 { out.push(",") }
+            let mk = methods[i]
+            let shape = s.protos[mk.proto.to_u64()]
+            out.push("[")
+            push_json_str(mut out, s.text(mk.class))
+            out.push(",")
+            push_json_str(mut out, s.text(mk.name))
+            out.push(",")
+            push_json_str(mut out, s.text(shape.ret))
+            for p in shape.params {
+                out.push(",")
+                push_json_str(mut out, s.text(p))
+            }
+            out.push("]")
+        }
+        out.push("]}")
+    } else {
+        out.push("null")
+    }
+    out.push("}")
+    out
+}
+
+// JSON input.
+
+priv fn invalid_churn(path: str, reason: str) -> Failure {
+    Failure { code: "INVALID_CHURN_MAP", message: "Cannot use churn map '$path': $reason." }
+}
+
+priv fn bad_json(path: str) -> Failure { invalid_churn(path, "it is not valid JSON") }
+
+priv fn cursor_kind(c: std.json.Cursor, path: str) -> std.json.Kind fails { Failure } {
+    c.kind() catch { std.json.Bad { .. } => fail bad_json(path) }
+}
+
+priv fn next_field(mut c: std.json.Cursor, path: str) -> Option<std.json.Field> fails { Failure } {
+    c.next_field() catch { std.json.Bad { .. } => fail bad_json(path) }
+}
+
+priv fn next_elem(mut c: std.json.Cursor, path: str) -> Option<std.json.Cursor> fails { Failure } {
+    c.next_elem() catch { std.json.Bad { .. } => fail bad_json(path) }
+}
+
+priv fn get_field(c: std.json.Cursor, key: str, path: str) -> Option<std.json.Cursor> fails { Failure } {
+    c.get_field(key) catch { std.json.Bad { .. } => fail bad_json(path) }
+}
+
+priv fn required(c: std.json.Cursor, key: str, path: str) -> std.json.Cursor fails { Failure } {
+    let got = get_field(c, key, path)?
+    match got {
+        .Some(v) => v,
+        .None => fail invalid_churn(path, "No value for property '$key' of `ObjectNode`"),
+    }
+}
+
+priv fn as_str(c: std.json.Cursor, path: str) -> str fails { Failure } {
+    c.as_str() catch { std.json.Bad { .. } => fail bad_json(path) }
+}
+
+priv fn as_i64(c: std.json.Cursor, path: str) -> i64 fails { Failure } {
+    c.as_i64() catch { std.json.Bad { .. } => fail bad_json(path) }
+}
+
+priv fn as_u64(c: std.json.Cursor, path: str) -> u64 fails { Failure } {
+    c.as_u64() catch { std.json.Bad { .. } => fail bad_json(path) }
+}
+
+priv fn as_bool(c: std.json.Cursor, path: str) -> bool fails { Failure } {
+    c.as_bool() catch { std.json.Bad { .. } => fail bad_json(path) }
+}
+
+priv fn decode_key(raw: [u8], path: str) -> str fails { Failure } {
+    let buf = std.bytes.Bytes.with_capacity(raw.len() + 2)
+    buf.push_byte('"')
+    buf.push_bytes(raw)
+    buf.push_byte('"')
+    let c = std.json.Cursor.new(buf.view_of())
+    c.as_str() catch { std.json.Bad { .. } => fail bad_json(path) }
+}
+
+priv fn read_strings(c: std.json.Cursor, path: str) -> Vec<str> fails { Failure } {
+    let out: Vec<str> = []
+    let it = c
+    while true {
+        let next = next_elem(mut it, path)?
+        let .Some(e) = next else { break }
+        out.push(as_str(e, path)?)
+    }
+    out
+}
+
+priv fn read_string_map(c: std.json.Cursor, mut s: Symbols, path: str) -> Map<u32, u32> fails { Failure } {
+    let out = Map.new<u32, u32>()
+    let it = c
+    while true {
+        let next = next_field(mut it, path)?
+        let .Some(f) = next else { break }
+        let key = decode_key(f.key_raw, path)?
+        let val = as_str(f.value, path)?
+        let k = s.of(mutf8(key))
+        let v = s.of(mutf8(val))
+        out.insert(k, v)
+    }
+    out
+}
+
+priv fn read_nested_map(c: std.json.Cursor, mut s: Symbols, path: str) -> Map<u32, Map<u32, u32>> fails { Failure } {
+    let out = Map.new<u32, Map<u32, u32>>()
+    let it = c
+    while true {
+        let next = next_field(mut it, path)?
+        let .Some(f) = next else { break }
+        let key = decode_key(f.key_raw, path)?
+        let k = s.of(mutf8(key))
+        let inner = read_string_map(f.value, mut s, path)?
+        out.insert(k, move inner)
+    }
+    out
+}
+
+priv fn read_opt_nums(c: std.json.Cursor, path: str) -> Option<Vec<u64>> fails { Failure } {
+    if cursor_kind(c, path)? == .Null { return .None }
+    let out: Vec<u64> = []
+    let it = c
+    while true {
+        let next = next_elem(mut it, path)?
+        let .Some(e) = next else { break }
+        out.push(as_u64(e, path)?)
+    }
+    .Some(move out)
+}
+
+priv fn read_opt_u64(c: std.json.Cursor, path: str) -> Option<u64> fails { Failure } {
+    if cursor_kind(c, path)? == .Null { return .None }
+    .Some(as_u64(c, path)?)
+}
+
+priv fn read_prototype(c: std.json.Cursor, mut s: Symbols, path: str) -> Prototype fails { Failure } {
+    let class_name = as_str(required(c, "class", path)?, path)?
+    let name = as_str(required(c, "name", path)?, path)?
+    let params_s = read_strings(required(c, "parameters", path)?, path)?
+    let ret = as_str(required(c, "return_type", path)?, path)?
+    let new_params_s = read_strings(required(c, "new_parameters", path)?, path)?
+    let params: Vec<u32> = []
+    for p in params_s { params.push(s.of(mutf8(p))) }
+    let ret_sym = s.of(mutf8(ret))
+    let proto = s.proto(ret_sym, params.view_of())
+    let new_params: Vec<u32> = []
+    for p in new_params_s { new_params.push(s.of(mutf8(p))) }
+    let order: Option<Vec<u64>> = .None
+    if get_field(c, "order", path)? is .Some(o) { order = read_opt_nums(o, path)? }
+    let appended = as_bool(required(c, "appended_int", path)?, path)?
+    let prepended = false
+    if get_field(c, "prepended_boolean", path)? is .Some(v) {
+        if cursor_kind(v, path)? != .Null { prepended = as_bool(v, path)? }
+    }
+    let appended_index: Option<u64> = .None
+    if get_field(c, "appended_index", path)? is .Some(v) { appended_index = read_opt_u64(v, path)? }
+    Prototype {
+        method: MethodKey { class: s.of(mutf8(class_name)), name: s.of(mutf8(name)), proto },
+        parameters: move new_params, order, appended, prepended, appended_index,
+    }
+}
+
+/// `path` is only for messages.
+pub fn decode_map(text: str, path: str, mut s: Symbols) -> ChurnMap fails { Failure } {
+    let bytes = std.bytes.of_str(text)
+    let start = std.json.Cursor.new(bytes.view_of())
+    let doc = start.next_doc() catch { std.json.Bad { .. } => fail bad_json(path) }
+    let root = match doc {
+        .Some(c) => c,
+        .None => fail invalid_churn(path, "it is not a version 1 dexscope-churn-map file"),
+    }
+    if cursor_kind(root, path)? != .Object { fail invalid_churn(path, "it is not a version 1 dexscope-churn-map file") }
+    let right_format = false
+    if get_field(root, "format", path)? is .Some(f) {
+        if cursor_kind(f, path)? == .Str && as_str(f, path)? == "dexscope-churn-map" { right_format = true }
+    }
+    let right_version = false
+    if get_field(root, "version", path)? is .Some(v) {
+        if cursor_kind(v, path)? == .Number {
+            let n = v.as_i64() catch { std.json.Bad { .. } => -1 }
+            if n == 1 { right_version = true }
+        }
+    }
+    if !right_format || !right_version { fail invalid_churn(path, "it is not a version 1 dexscope-churn-map file") }
+    let seed = as_i64(required(root, "seed", path)?, path)?
+    let modes = read_strings(required(root, "modes", path)?, path)?
+    let scopes = read_strings(required(root, "scopes", path)?, path)?
+    let classes = read_string_map(required(root, "classes", path)?, mut s, path)?
+    let fields = read_nested_map(required(root, "fields", path)?, mut s, path)?
+    let methods = read_nested_map(required(root, "methods", path)?, mut s, path)?
+    let prototypes = Map.new<MethodKey, Prototype>()
+    let proto_it = required(root, "prototypes", path)?
+    while true {
+        let next = next_elem(mut proto_it, path)?
+        let .Some(e) = next else { break }
+        let p = read_prototype(e, mut s, path)?
+        prototypes.insert(p.method, move p)
+    }
+    let decoys = read_string_map(required(root, "decoys", path)?, mut s, path)?
+    let touched: Option<Touched> = .None
+    if get_field(root, "touched", path)? is .Some(tn) {
+        if cursor_kind(tn, path)? != .Null {
+            let class_list = read_strings(required(tn, "classes", path)?, path)?
+            let class_set = Set.new<u32>()
+            for c in class_list { class_set.insert(s.of(mutf8(c))) }
+            let method_set = Set.new<MethodKey>()
+            let mit = required(tn, "methods", path)?
+            while true {
+                let next = next_elem(mut mit, path)?
+                let .Some(entry) = next else { break }
+                let parts = read_strings(entry, path)?
+                if parts.len() < 3 { fail invalid_churn(path, "a touched method is incomplete") }
+                let cls = s.of(mutf8(parts[0]))
+                let name = s.of(mutf8(parts[1]))
+                let ret = s.of(mutf8(parts[2]))
+                let params: Vec<u32> = []
+                for i in 3..parts.len() { params.push(s.of(mutf8(parts[i]))) }
+                let proto = s.proto(ret, params.view_of())
+                method_set.insert(MethodKey { class: cls, name, proto })
+            }
+            touched = .Some(Touched { classes: move class_set, methods: move method_set })
+        }
+    }
+    ChurnMap { seed, modes, scopes, classes, fields, methods, prototypes, decoys, touched }
+}
+
+// Lookups.
+
+/// Precomputed forward and reverse views of a churn map.
+pub struct MapLookup {
+    priv classes: Map<u32, u32>,
+    priv original_classes: Map<u32, u32>,
+    priv fields: Map<u32, Map<u32, u32>>,
+    priv original_fields: Map<u32, Map<u32, u32>>,
+    priv methods: Map<u32, Map<u32, u32>>,
+    priv original_methods: Map<u32, Map<u32, u32>>,
+    priv prototypes: Map<MethodKey, Prototype>,
+    priv original_prototypes: Map<MethodKey, MethodKey>,
+}
+
+priv fn reverse_nested(src: Map<u32, Map<u32, u32>>) -> Map<u32, Map<u32, u32>> {
+    let out = Map.new<u32, Map<u32, u32>>()
+    for cls in src.keys_view() {
+        if src.get_view(cls) is .Some(inner) {
+            let rev = Map.new<u32, u32>()
+            for name in inner.keys_view() {
+                if inner.get_view(name) is .Some(to) { rev.insert(to, name) }
+            }
+            out.insert(cls, move rev)
+        }
+    }
+    out
+}
+
+pub fn ChurnMap.lookup(m: ChurnMap, mut s: Symbols) -> MapLookup {
+    let original_classes = Map.new<u32, u32>()
+    for from in m.classes.keys_view() {
+        if m.classes.get_view(from) is .Some(to) { original_classes.insert(to, from) }
+    }
+    let original_fields = reverse_nested(m.fields)
+    let original_methods = reverse_nested(m.methods)
+    let original_prototypes = Map.new<MethodKey, MethodKey>()
+    for p in m.prototypes.values_view() {
+        let method = p.method
+        let ret = s.protos[method.proto.to_u64()].ret
+        let params = p.parameters.clone()
+        let proto = s.proto(ret, params.view_of())
+        original_prototypes.insert(MethodKey { class: method.class, name: method.name, proto }, method)
+    }
+    MapLookup {
+        classes: m.classes.clone(), original_classes, fields: m.fields.clone(), original_fields,
+        methods: m.methods.clone(), original_methods, prototypes: m.prototypes.clone(), original_prototypes,
+    }
+}
+
+priv fn map_type(mut s: Symbols, ty: u32, table: Map<u32, u32>) -> u32 {
+    if table.len() == 0 { return ty }
+    let desc = s.bytes(ty)
+    let dims: u64 = 0
+    while dims < desc.len() && desc[dims] == '[' { dims = dims + 1 }
+    let element = desc[dims..desc.len()].to_vec()
+    if s.find(element.view_of()) is .Some(es) {
+        if table.get_view(es) is .Some(to) {
+            let target = s.bytes(to).to_vec()
+            if dims == 0 { return to }
+            let buf: Vec<u8> = []
+            for i in 0..dims { buf.push(desc[i]) }
+            buf.push_bytes(target.view_of())
+            return s.of(buf.view_of())
+        }
+    }
+    ty
+}
+
+pub fn MapLookup.churned_method(l: MapLookup, mut s: Symbols, k: MethodKey) -> MethodKey {
+    let out_class = map_type(mut s, k.class, l.classes)
+    let out_name: u32 = 0
+    if l.methods.get_view(k.class) is .Some(inner) {
+        if inner.get_view(k.name) is .Some(v) { out_name = v } else { out_name = k.name }
+    } else { out_name = k.name }
+    let shape = s.protos[k.proto.to_u64()]
+    let ret_sym = shape.ret
+    let base_params = shape.params.clone()
+    let raw_params: Vec<u32> = []
+    if l.prototypes.get_view(k) is .Some(p) {
+        for x in p.parameters { raw_params.push(x) }
+    } else {
+        for x in base_params { raw_params.push(x) }
+    }
+    let ret = map_type(mut s, ret_sym, l.classes)
+    let params: Vec<u32> = []
+    for p in raw_params { params.push(map_type(mut s, p, l.classes)) }
+    let proto = s.proto(ret, params.view_of())
+    MethodKey { class: out_class, name: out_name, proto }
+}
+
+pub fn MapLookup.original_method(l: MapLookup, mut s: Symbols, k: MethodKey) -> MethodKey {
+    let owner = map_type(mut s, k.class, l.original_classes)
+    let out_name: u32 = 0
+    if l.original_methods.get_view(owner) is .Some(inner) {
+        if inner.get_view(k.name) is .Some(v) { out_name = v } else { out_name = k.name }
+    } else { out_name = k.name }
+    let shape = s.protos[k.proto.to_u64()]
+    let ret_sym = shape.ret
+    let raw_params = shape.params.clone()
+    let ret = map_type(mut s, ret_sym, l.original_classes)
+    let params: Vec<u32> = []
+    for p in raw_params { params.push(map_type(mut s, p, l.original_classes)) }
+    let proto = s.proto(ret, params.view_of())
+    let key = MethodKey { class: owner, name: out_name, proto }
+    if l.original_prototypes.get_view(key) is .Some(orig) { return MethodKey { class: orig.class, name: orig.name, proto: orig.proto } }
+    key
+}
+
+pub fn MapLookup.original_type(l: MapLookup, mut s: Symbols, ty: u32) -> u32 {
+    map_type(mut s, ty, l.original_classes)
+}
+
+pub fn MapLookup.original_field(l: MapLookup, mut s: Symbols, k: FieldKey) -> FieldKey {
+    let owner = map_type(mut s, k.class, l.original_classes)
+    let out_name: u32 = 0
+    if l.original_fields.get_view(owner) is .Some(inner) {
+        if inner.get_view(k.name) is .Some(v) { out_name = v } else { out_name = k.name }
+    } else { out_name = k.name }
+    let ty = map_type(mut s, k.ty, l.original_classes)
+    FieldKey { class: owner, name: out_name, ty }
+}
+
+pub fn MapLookup.parameter_sources(l: MapLookup, mut s: Symbols, churned: MethodKey) -> Vec<Option<u64>> {
+    let orig = l.original_method(mut s, churned)
+    if l.prototypes.get_view(orig) is .Some(p) {
+        let base: Vec<Option<u64>> = []
+        if p.order is .Some(order) {
+            for v in order { base.push(.Some(v)) }
+        } else {
+            let n = s.protos[p.method.proto.to_u64()].params.len()
+            for i in 0..n { base.push(.Some(i)) }
+        }
+        if p.prepended {
+            let out: Vec<Option<u64>> = [.None]
+            for i in 0..base.len() { out.push(base[i]) }
+            base = out
+        }
+        if p.appended {
+            let idx: u64 = if p.appended_index is .Some(ix) { ix } else { base.len() }
+            let out: Vec<Option<u64>> = []
+            for i in 0..base.len() {
+                if i == idx { out.push(.None) }
+                out.push(base[i])
+            }
+            if idx >= base.len() { out.push(.None) }
+            base = out
+        }
+        return move base
+    }
+    let out: Vec<Option<u64>> = []
+    let n = s.protos[churned.proto.to_u64()].params.len()
+    for i in 0..n { out.push(.Some(i)) }
+    out
+}

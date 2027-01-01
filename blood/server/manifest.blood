@@ -1,0 +1,476 @@
+namespace server
+
+priv const NO_PACKAGE: str = "Can not decode without package"
+priv const MISSING_NAME: str = "AndroidManifest.xml does not declare a package name."
+
+@derive(Copy, Eq)
+priv enum ManifestTarget { All, Activities, Services, Receivers, Schemes, Package, Xml }
+
+/// Which components to show.
+priv struct Selection { target: ManifestTarget, action: Option<str>, scheme: Option<str>, query: Option<str> }
+
+priv struct IntentFilter {
+    actions: Vec<str> = [],
+    categories: Vec<str> = [],
+    schemes: Vec<str> = [],
+    hosts: Vec<str> = [],
+    path_prefixes: Vec<str> = [],
+    mime_types: Vec<str> = [],
+}
+
+priv struct Component {
+    kind: str,
+    name: str,
+    exported: Option<bool>,
+    permission: Option<str>,
+    filters: Vec<IntentFilter>,
+    target_activity: Option<str>,
+}
+
+priv struct ManifestInfo {
+    package: str,
+    version_code: Option<i64>,
+    version_name: Option<str>,
+    min_sdk: Option<i64>,
+    target_sdk: Option<i64>,
+    components: Vec<Component>,
+    xml: Option<str>,
+}
+
+pub fn manifest(_ctx: Ctx, args: Args) -> Answer needs { std.sys.Fs } fails { Failure } {
+    let apk = args.required_string(["apk"])?
+    let target: ManifestTarget = if args.bool("xml", false)? { .Xml } else {
+        manifest_target(args.optional_string(["type", "target_type", "targetType"])?)?
+    }
+    let selection = Selection {
+        target, action: args.optional_string(["action", "action_filter", "actionFilter"])?,
+        scheme: args.optional_string(["scheme", "scheme_filter", "schemeFilter"])?, query: args.optional_string(["query"])?,
+    }
+    let path = resolve(apk)?
+    let zip = open_zip(path) catch { ZipBad { .. } => fail manifest_failed(apk, "Failed to find end record") }
+    let result = try read_manifest(zip, apk, target == .Xml)
+    zip.close()
+    let info = result?
+    info.components = select_components(info.components, selection)
+    if info.xml is .Some(xml) { return Answer { json: manifest_json(apk, info), text: xml.clone() } }
+    Answer { json: manifest_json(apk, info), text: manifest_text(info) }
+}
+
+priv fn manifest_target(value: Option<str>) -> ManifestTarget fails { Failure } {
+    let .Some(name) = value else { return .All }
+    match full_lower(name).replace("-", "_") {
+        "all" => .All
+        "activities" => .Activities
+        "services" => .Services
+        "receivers" => .Receivers
+        "schemes" => .Schemes
+        "package" => .Package
+        "xml" => .Xml
+        _ => fail failure(
+            "INVALID_ARGUMENT", "Invalid TargetType value '$name'.",
+            "Use one of: all, activities, services, receivers, schemes, package, xml.",
+        )
+    }
+}
+
+priv fn manifest_failed(apk: str, detail: str) -> Failure {
+    failure(
+        "MANIFEST_PARSE_FAILED", "Could not parse AndroidManifest.xml in APK '$apk': $detail",
+        "Replace or re-obtain the APK, then retry the manifest inspection.",
+    )
+}
+
+priv fn read_manifest(zip: ZipFile, apk: str, want_xml: bool) -> ManifestInfo fails { Failure } {
+    let .Some(at) = zip.find("AndroidManifest.xml") else { fail manifest_failed(apk, "AndroidManifest.xml is missing from the APK.") }
+    let bytes = zip.read(at) catch { ZipBad { what } => fail manifest_failed(apk, what) }
+    let doc = Xml.parse(bytes) catch { ResBad { what } => fail manifest_failed(apk, header_problem(bytes) ?? what.clone()) }
+    let tree = XmlTree.of(doc)
+    let .Some(root) = tree.child(tree.roots, "manifest") else { fail manifest_failed(apk, MISSING_NAME) }
+    let package: Option<str> = .None
+    if tree.plain_attribute(root, "package") is .Some(a) { package = a.string_value() }
+    let .Some(name) = package else { fail manifest_failed(apk, MISSING_NAME) }
+
+    // The manifest needs a resource table beside it, even when no attribute refers to one.
+    let .Some(table_at) = zip.find("resources.arsc") else { fail manifest_failed(apk, NO_PACKAGE) }
+    let held = open_entry(zip, table_at) catch { ZipBad { what } => fail manifest_failed(apk, what) }
+    let table_bytes = held.view_of(zip) catch { ZipBad { what } => fail manifest_failed(apk, what) }
+    let names = NameTable { table: .None, problem: .None }
+    match (try ResTable.parse(table_bytes)) {
+        .Ok(table) => names.table = .Some(table)
+        .Err(e) => names.problem = .Some(e)
+    }
+    if want_xml {
+        if names.problem is .Some(e) { fail manifest_failed(apk, e.what) }
+        if names.table is .Some(table) { if table.packages.len() == 0 { fail manifest_failed(apk, NO_PACKAGE) } }
+    }
+    let out = ManifestInfo {
+        package: name, version_code: .None, version_name: .None, min_sdk: .None, target_sdk: .None, components: [], xml: .None,
+    }
+    if tree.child(tree.nodes[root].children, "application") is .Some(app) { out.components = components_of(tree, app, out.package, names) }
+    if tree.attribute_with_id(root, 0x0101021b) is .Some(a) { out.version_code = a.int_value() }
+    if tree.attribute_with_id(root, 0x0101021c) is .Some(a) { out.version_name = a.string_value() }
+    if tree.child(tree.nodes[root].children, "uses-sdk") is .Some(sdk) {
+        if tree.attribute_with_id(sdk, 0x0101020c) is .Some(a) { out.min_sdk = a.int_value() }
+        if tree.attribute_with_id(sdk, 0x01010270) is .Some(a) { out.target_sdk = a.int_value() }
+    }
+    if want_xml { out.xml = .Some(xml_text(doc, names) catch { ResBad { what } => fail manifest_failed(apk, what) }) }
+    out
+}
+
+/// What is wrong with the header of the document, in the words the first daemon used for it.
+priv fn header_problem(d: [u8]) -> Option<str> {
+    if d.len() == 0 { return .Some("java.io.IOException: Not bin xml: BlockReader: Finished: 0") }
+    if d.len() < 8 { return .None }
+    let size = std.bytes.load_u32_le(d, 4).to_u64()
+    if size <= d.len() { return .None }
+    .Some("java.io.IOException: Higher chunk size: $size, available = ${d.len()}")
+}
+
+// ---------------------------------------------------------------------------------------------
+// The element tree.
+
+priv struct ManifestAttribute {
+    name: str,
+    /// The framework resource id of the name, or zero.
+    id: u32,
+    /// The text it was written as.
+    raw: Option<str>,
+    value: ResValue,
+    /// The text of a string value.
+    typed: Option<str>,
+    /// Whether it is in the Android namespace.
+    android: bool,
+    /// Whether it is in the Android namespace, has the `android` prefix, or has no prefix.
+    loose: bool,
+}
+
+priv struct XmlNode { name: str, attributes: Vec<ManifestAttribute>, children: Vec<u64> }
+
+/// The elements of a document. Children and roots are indices into `nodes`.
+priv struct XmlTree { nodes: Vec<XmlNode>, roots: Vec<u64> }
+
+priv struct NamespaceScope { prefix: str, uri: str }
+
+priv fn XmlTree.of(x: Xml) -> XmlTree {
+    let out = XmlTree { nodes: [], roots: [] }
+    let open: Vec<u64> = []
+    let scopes: Vec<NamespaceScope> = []
+    for event in x.events {
+        match event {
+            .StartNamespace { prefix, uri } => scopes.push(NamespaceScope { prefix: x.text(prefix), uri: x.text(uri) })
+            .EndNamespace { .. } => { let _ = scopes.pop() catch { NotFound {} => continue } }
+            .StartElement { name, .. } => {
+                let node = XmlNode { name: x.text(name), attributes: [], children: [] }
+                for a in x.attributes(event) { node.attributes.push(manifest_attribute(x, a, scopes)) }
+                open.push(out.nodes.len())
+                out.nodes.push(move node)
+            }
+            .EndElement { .. } => {
+                let done = open.pop() catch { NotFound {} => continue }
+                if open.len() == 0 { out.roots.push(done) } else { out.nodes[open[open.len() - 1]].children.push(done) }
+            }
+            .Text { .. } => {}
+        }
+    }
+    out
+}
+
+priv fn manifest_attribute(x: Xml, a: XmlAttribute, scopes: [NamespaceScope]) -> ManifestAttribute {
+    let android = false
+    let prefix = ""
+    if a.ns != NO_STRING {
+        let uri = x.text(a.ns)
+        android = uri == ANDROID_NS
+        let i = scopes.len()
+        while i > 0 {
+            i = i - 1
+            if scopes[i].uri == uri {
+                prefix = scopes[i].prefix.clone()
+                break
+            }
+        }
+    }
+    ManifestAttribute {
+        name: x.text(a.name), id: x.id_of(a.name), raw: x.attribute_text(a), value: a.value,
+        typed: if a.value.kind == VALUE_STRING { .Some(x.text(a.value.data)) } else { .None },
+        android, loose: android || prefix == "android" || prefix == "",
+    }
+}
+
+priv fn ManifestAttribute.string_value(a: ManifestAttribute) -> Option<str> { a.typed.clone() }
+
+priv fn ManifestAttribute.int_value(a: ManifestAttribute) -> Option<i64> {
+    if a.value.kind == VALUE_INT { .Some(a.value.data.to_i32().to_i64()) } else { .None }
+}
+
+priv fn XmlTree.child(t: XmlTree, among: [u64], name: str) -> Option<u64> {
+    for i in among { if t.nodes[i].name == name { return .Some(i) } }
+    .None
+}
+
+priv fn XmlTree.attribute_with_id(t: XmlTree, node: u64, id: u32) -> Option<view ManifestAttribute> {
+    for i in 0..t.nodes[node].attributes.len() { if t.nodes[node].attributes[i].id == id { return .Some(t.nodes[node].attributes[i]) } }
+    .None
+}
+
+/// The first attribute called `name` without a resource id, else the last one with an id.
+priv fn XmlTree.plain_attribute(t: XmlTree, node: u64, name: str) -> Option<view ManifestAttribute> {
+    let last: Option<u64> = .None
+    for i in 0..t.nodes[node].attributes.len() {
+        if t.nodes[node].attributes[i].name != name { continue }
+        last = .Some(i)
+        if t.nodes[node].attributes[i].id == 0 { break }
+    }
+    if last is .Some(i) { .Some(t.nodes[node].attributes[i]) } else { .None }
+}
+
+/// The Android attribute called `name`, else one that could be it.
+priv fn XmlTree.attribute(t: XmlTree, node: u64, name: str) -> Option<view ManifestAttribute> {
+    let loose: Option<u64> = .None
+    for i in 0..t.nodes[node].attributes.len() {
+        if t.nodes[node].attributes[i].name != name { continue }
+        if t.nodes[node].attributes[i].android { return .Some(t.nodes[node].attributes[i]) }
+        if loose.is_none() && t.nodes[node].attributes[i].loose { loose = .Some(i) }
+    }
+    if loose is .Some(i) { .Some(t.nodes[node].attributes[i]) } else { .None }
+}
+
+/// The text of an attribute, or its decoded value when that is blank. None when both are.
+priv fn XmlTree.value(t: XmlTree, node: u64, name: str, names: NameTable) -> Option<str> {
+    let .Some(a) = t.attribute(node, name) else { return .None }
+    if a.raw is .Some(raw) { if trim_space(raw) != "" { return .Some(raw.clone()) } }
+    let typed = a.typed.clone() ?? ""
+    let text = value_text(a.value, a.id, typed, names) catch { ResBad { .. } => return .None }
+    if trim_space(text) == "" { .None } else { .Some(text) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Components.
+
+/// Only a name that starts with a dot is relative to the package.
+priv fn full_class_name(package: str, name: str) -> str { if name.starts_with(".") { "$package$name" } else { name.clone() } }
+
+priv fn components_of(t: XmlTree, app: u64, package: str, names: NameTable) -> Vec<Component> {
+    let out: Vec<Component> = []
+    for node in t.nodes[app].children {
+        let kind = t.nodes[node].name.clone()
+        if kind != "activity" && kind != "activity-alias" && kind != "service" && kind != "receiver" { continue }
+        let .Some(name) = t.value(node, "name", names) else { continue }
+        let c = Component {
+            name: full_class_name(package, name), exported: .None, permission: t.value(node, "permission", names),
+            filters: [], target_activity: .None, kind,
+        }
+        if t.attribute(node, "exported") is .Some(a) { c.exported = .Some(a.value.data != 0) }
+        if c.kind == "activity-alias" {
+            if t.value(node, "targetActivity", names) is .Some(target) { c.target_activity = .Some(full_class_name(package, target)) }
+        }
+        for child in t.nodes[node].children { if t.nodes[child].name == "intent-filter" { c.filters.push(filter_of(t, child, names)) } }
+        out.push(move c)
+    }
+    out
+}
+
+priv fn filter_of(t: XmlTree, node: u64, names: NameTable) -> IntentFilter {
+    let out = IntentFilter {}
+    for child in t.nodes[node].children {
+        match t.nodes[child].name {
+            "action" => add_unique(mut out.actions, t.value(child, "name", names))
+            "category" => add_unique(mut out.categories, t.value(child, "name", names))
+            "data" => {
+                add_unique(mut out.schemes, t.value(child, "scheme", names))
+                add_unique(mut out.hosts, t.value(child, "host", names))
+                add_unique(mut out.path_prefixes, t.value(child, "pathPrefix", names))
+                add_unique(mut out.mime_types, t.value(child, "mimeType", names))
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn add_unique(mut values: Vec<str>, value: Option<str>) {
+    if value is .Some(v) { if !values.contains(v) { values.push(v.clone()) } }
+}
+
+priv fn select_components(components: [Component], s: Selection) -> Vec<Component> {
+    let out: Vec<Component> = []
+    let by_filter = s.action.is_some() || s.scheme.is_some() || s.target == .Schemes
+    for i in 0..components.len() {
+        let c = components[i].clone()
+        let wanted = match s.target {
+            .All | .Schemes => true
+            .Activities => c.kind == "activity" || c.kind == "activity-alias"
+            .Services => c.kind == "service"
+            .Receivers => c.kind == "receiver"
+            .Package | .Xml => false
+        }
+        if !wanted { continue }
+        let named = true
+        if s.query is .Some(q) {
+            named = contains_ignore_case(c.kind, q) || contains_ignore_case(c.name, q)
+                || (if c.permission is .Some(p) { contains_ignore_case(p, q) } else { false })
+        }
+        let matching: Vec<IntentFilter> = []
+        for k in 0..c.filters.len() { if filter_matches(c.filters[k], s, named) { matching.push(c.filters[k].clone()) } }
+        if matching.len() == 0 && (by_filter || !named) { continue }
+        if by_filter || s.query.is_some() { c.filters = move matching }
+        out.push(move c)
+    }
+    out
+}
+
+priv fn filter_matches(f: IntentFilter, s: Selection, named: bool) -> bool {
+    if s.action is .Some(action) { if !f.actions.contains(action) { return false } }
+    if s.scheme is .Some(scheme) {
+        let found = false
+        for value in f.schemes { if folds_equal(value, scheme) { found = true } }
+        if !found { return false }
+    }
+    if s.target == .Schemes && f.schemes.len() == 0 { return false }
+    let .Some(query) = s.query else { return true }
+    if named { return true }
+    for value in f.actions { if contains_ignore_case(value, query) { return true } }
+    for value in f.categories { if contains_ignore_case(value, query) { return true } }
+    for value in f.schemes { if contains_ignore_case(value, query) { return true } }
+    for value in f.hosts { if contains_ignore_case(value, query) { return true } }
+    for value in f.path_prefixes { if contains_ignore_case(value, query) { return true } }
+    for value in f.mime_types { if contains_ignore_case(value, query) { return true } }
+    false
+}
+
+priv fn same_folded(a: std.text.Char, b: std.text.Char) -> bool {
+    a == b || std.text.upper_char(a) == std.text.upper_char(b) || std.text.lower_char(a) == std.text.lower_char(b)
+}
+
+/// Whether `text` starts with `prefix` at byte `from`, ignoring case. `whole` asks for nothing after it.
+priv fn matches_folded(text: str, from: u64, prefix: str, whole: bool) -> bool {
+    let at = from
+    let i: u64 = 0
+    while i < prefix.len() {
+        if at == text.len() { return false }
+        let a = std.text.decode_char(text, at)
+        let b = std.text.decode_char(prefix, i)
+        if !same_folded(a.c, b.c) { return false }
+        at = at + a.len
+        i = i + b.len
+    }
+    !whole || at == text.len()
+}
+
+priv fn folds_equal(a: str, b: str) -> bool { matches_folded(a, 0, b, true) }
+
+priv fn contains_ignore_case(text: str, needle: str) -> bool {
+    if needle == "" { return true }
+    let at: u64 = 0
+    while at < text.len() {
+        if matches_folded(text, at, needle, false) { return true }
+        at = at + std.text.decode_char(text, at).len
+    }
+    false
+}
+
+/// Lowercase by Unicode's full mapping, where `std.text.lower` maps one character to one.
+pub fn full_lower(text: str) -> str {
+    let out = std.text.lower(text)
+    if std.bytes.is_ascii(text) || (!text.contains("\u{130}") && !text.contains("\u{3a3}")) { return out }
+    out.clear()
+    let at: u64 = 0
+    let after_letter = false
+    while at < text.len() {
+        let c = std.text.decode_char(text, at)
+        at = at + c.len
+        let letter = std.text.lower_char(c.c) != std.text.upper_char(c.c)
+        if c.c == 0x130 {
+            out.push("i\u{307}")
+        } else if c.c == 0x3a3 && after_letter {
+            // A capital sigma that ends a word has its own small letter.
+            let next = if at < text.len() { std.text.decode_char(text, at).c } else { std.text.Char(0x20) }
+            out.push(if std.text.lower_char(next) != std.text.upper_char(next) { "\u{3c3}" } else { "\u{3c2}" })
+        } else {
+            out.push_char(std.text.lower_char(c.c))
+        }
+        after_letter = letter
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Output.
+
+priv fn text_or_null(value: Option<str>) -> str { value.clone() ?? "null" }
+priv fn int_or_null(value: Option<i64>) -> str { if value is .Some(v) { "$v" } else { "null" } }
+
+priv fn manifest_text(m: ManifestInfo) -> str {
+    let out = "package: ${m.package} (versionCode=${int_or_null(m.version_code)}, versionName=${text_or_null(m.version_name)}, "
+    out.push("minSdk=${int_or_null(m.min_sdk)}, targetSdk=${int_or_null(m.target_sdk)})")
+    for i in 0..m.components.len() {
+        let c = m.components[i]
+        out.push("\n${c.kind} ${c.name}")
+        if c.target_activity is .Some(target) { out.push(" -> $target") }
+        out.push(" (exported=")
+        out.push(if c.exported is .Some(yes) { if yes { "true" } else { "false" } } else { "null" })
+        if c.permission is .Some(permission) { out.push(", permission=$permission") }
+        out.push(")")
+        for k in 0..c.filters.len() {
+            let f = c.filters[k]
+            out.push("\n  intent-filter [${join_without(f.actions, "android.intent.action.")}]")
+            if f.categories.len() > 0 { out.push(" categories=[${join_without(f.categories, "android.intent.category.")}]") }
+            push_list(mut out, "schemes", f.schemes)
+            push_list(mut out, "hosts", f.hosts)
+            push_list(mut out, "paths", f.path_prefixes)
+            push_list(mut out, "mimeTypes", f.mime_types)
+        }
+    }
+    out
+}
+
+/// The values separated by commas, each without `prefix`.
+priv fn join_without(values: [str], prefix: str) -> str {
+    let out = ""
+    for i in 0..values.len() {
+        if i > 0 { out.push(", ") }
+        out.push(if values[i].starts_with(prefix) { values[i][prefix.len()..] } else { values[i][0..] })
+    }
+    out
+}
+
+priv fn push_list(mut out: str, label: str, values: [str]) {
+    if values.len() > 0 { out.push(" $label=[${join_without(values, "")}]") }
+}
+
+priv fn manifest_json(apk: str, m: ManifestInfo) -> str {
+    let components: Vec<str> = []
+    for i in 0..m.components.len() { components.push(component_json(m.components[i])) }
+    let o = Obj.new()
+    o.text("apk", apk)
+    o.text("package_name", m.package)
+    o.opt_int("version_code", m.version_code)
+    o.opt_text("version_name", m.version_name)
+    o.opt_int("min_sdk_version", m.min_sdk)
+    o.opt_int("target_sdk_version", m.target_sdk)
+    o.json("components", array(components))
+    if m.xml is .Some(xml) { o.text("xml", xml) }
+    o.done()
+}
+
+priv fn component_json(c: Component) -> str {
+    let filters: Vec<str> = []
+    for i in 0..c.filters.len() {
+        let f = Obj.new()
+        f.texts("actions", c.filters[i].actions)
+        f.texts("categories", c.filters[i].categories)
+        f.texts("schemes", c.filters[i].schemes)
+        f.texts("hosts", c.filters[i].hosts)
+        f.texts("path_prefixes", c.filters[i].path_prefixes)
+        f.texts("mime_types", c.filters[i].mime_types)
+        filters.push(f.done())
+    }
+    let o = Obj.new()
+    o.text("type", c.kind)
+    o.text("name", c.name)
+    if c.exported is .Some(yes) { o.bool("exported", yes) } else { o.null("exported") }
+    o.opt_text("permission", c.permission)
+    o.json("intent_filters", array(filters))
+    if c.target_activity is .Some(target) { o.text("target_activity", target) }
+    o.done()
+}

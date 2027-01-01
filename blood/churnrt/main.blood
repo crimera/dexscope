@@ -1,0 +1,91 @@
+namespace churnrt
+
+/// Runs churn or hook-diff with positional arguments, for the parity script:
+/// `churn IN OUT MAP SEED MODES SCOPES [TOUCHED_FROM] [REPACK_TO]` or
+/// `hook-diff BASELINE CHURNED MAP PREFIX EXCLUDES LIMIT`. `-` leaves an argument out.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        try { run(args)? } catch {
+            churn.Failure { code, message } => { std.sys.Stdio.eprintln("$code: $message"); 1 }
+            dex.Bad { at, what } => { std.sys.Stdio.eprintln("bad DEX: $what at $at"); 1 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path: ${kind.message()}"); 1 }
+            Archive { what } => { std.sys.Stdio.eprintln("bad APK: $what"); 1 }
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("not UTF-8"); 1 }
+        }
+    }
+}
+
+struct Archive { what: str }
+
+fn opt(args: [str], i: u64) -> Option<str> { if i < args.len() && args[i] != "-" { .Some(args[i].clone()) } else { .None } }
+fn list(value: Option<str>) -> Vec<str> { if value is .Some(v) { v.split(",") } else { [] } }
+
+fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { churn.Failure, dex.Bad, std.sys.IoError, Archive, std.Malformed } {
+    if args[0] == "churn" {
+        let archive = open(std.sys.Fs.read(args[1])?)?
+        let app = load(archive, churn.App.new())?
+        let patched: Option<churn.App> = .None
+        if opt(args, 7) is .Some(path) { patched = .Some(load(open(std.sys.Fs.read(path)?)?, churn.App.sharing(app.symbols))?) }
+        let seed = std.num.parse_i64(args[4]) catch { _ => 42 }
+        let result = churn.run(move app, patched, churn.ChurnRequest {
+            apk: args[1].clone(), output: args[2].clone(), map: opt(args, 3), modes: list(.Some(args[5].clone())), scopes: list(opt(args, 6)),
+            seed, repack_to: opt(args, 8), touched_from: opt(args, 7),
+        })?
+        save(archive, result.units, args[2])?
+        if opt(args, 3) is .Some(path) { std.sys.write_text(path, result.map)? }
+        let counts = [std.text.concat("${c.name}=", "${c.value}") for c in result.counts]
+        std.sys.Stdio.write_out("classes=${result.mutated_classes} methods=${result.mutated_methods} ${std.text.join(counts, " ")} unresolved=${result.unresolved} invalid=${result.invalid_registers}\n")?
+        return 0
+    }
+    let limit = std.num.parse_u64(args[6]) catch { _ => 100 }
+    let diff = churn.HookDiff.new(churn.DiffRequest {
+        baseline_apk: args[1].clone(), churned_apk: args[2].clone(), hook_prefix: args[4].clone(), excluded: list(opt(args, 5)), limit,
+    }, churn.Symbols.new())
+    scan(args[1], false, mut diff)?
+    let map = churn.decode_map(std.sys.Fs.read_text(args[3])?, args[3], mut diff.symbols)?
+    diff.use_map(map)
+    scan(args[2], true, mut diff)?
+    let result = churn.HookDiff.finish(move diff)?
+    std.sys.Stdio.write_out("${result.json}}\n${result.text}")?
+    if result.passed { 0 } else { 1 }
+}
+
+fn options() -> zip.Options {
+    zip.Options { max_entry_bytes: 0x40000000, max_archive_bytes: 0x80000000, max_entries: 1000000, max_inflated_bytes: 0x100000000, ..zip.Options.default() }
+}
+
+fn open(raw: [u8]) -> zip.Archive fails { Archive } {
+    zip.Archive.from_bytes_with(raw, options()) catch { e => fail Archive { what: "$e" } }
+}
+
+fn load(archive: zip.Archive, move app: churn.App) -> churn.App fails { dex.Bad, Archive } {
+    let number: u64 = 1
+    while true {
+        let name = if number == 1 { "classes.dex" } else { "classes$number.dex" }
+        if archive.find(name).is_none() { break }
+        let raw = archive.bytes(name, options()) catch { e => fail Archive { what: "$e" } }
+        let unit = churn.Unit.read(name, move raw, mut app.symbols)?
+        app.add(move unit)
+        number = number + 1
+    }
+    app
+}
+
+fn scan(path: str, churned: bool, mut diff: churn.HookDiff) -> () needs { std.sys.Fs } fails { dex.Bad, Archive, std.sys.IoError } {
+    let archive = open(std.sys.Fs.read(path)?)?
+    let number: u64 = 1
+    while true {
+        let name = if number == 1 { "classes.dex" } else { "classes$number.dex" }
+        if archive.find(name).is_none() { break }
+        let raw = archive.bytes(name, options()) catch { e => fail Archive { what: "$e" } }
+        if churned { diff.add_churned(raw)? } else { diff.add_baseline(raw)? }
+        number = number + 1
+    }
+}
+
+fn save(archive: zip.Archive, units: [churn.Unit], path: str) -> () needs { std.sys.Fs } fails { std.sys.IoError, Archive } {
+    let out = zip.Archive.new()
+    for u in units { out.put(u.name, u.raw, .Stored) catch { e => fail Archive { what: "$e" } } }
+    std.sys.Fs.write(path, out.to_bytes())?
+}

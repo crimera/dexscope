@@ -1,0 +1,27 @@
+namespace server
+
+priv fn regex_error(pattern: str) -> str {
+    let made = try CompatRegex.new(pattern, false)
+    if made is .Err(e) { e.message.clone() } else { "" }
+}
+
+test "a plain pattern uses the linear engine" {
+    assert CompatRegex.new("a.c", false)? is .Fast { .. }
+    assert CompatRegex.new("INVOKE", true)?.is_match("invoke-virtual")
+}
+
+test "lookaround and backreferences fall back" {
+    let look = CompatRegex.new("a(?=b)", false)?
+    assert look.is_match("xab") && !look.is_match("xac")
+    assert CompatRegex.new("(a)\\1", true)?.is_match("xAAa")
+    assert CompatRegex.new("(?<=a|bb)c", false)?.is_match("bbc")
+}
+
+test "messages say what is wrong and where" {
+    assert regex_error("([unclosed") == "Invalid regex '([unclosed': Parsing error at position 10: Invalid character class"
+    assert regex_error("(unclosed") == "Invalid regex '(unclosed': Parsing error at position 9: Opening parenthesis without closing parenthesis"
+    assert regex_error("a)") == "Invalid regex 'a)': Parsing error at position 1: General parsing error: end of string not reached"
+    assert regex_error("*a") == "Invalid regex '*a': Parsing error at position 0: Target of repeat operator is invalid"
+    assert regex_error("(?<=a+)b") == "Invalid regex '(?<=a+)b': Error compiling regex: Look-behind assertion without constant size"
+    assert regex_error("[z-a]") == "Invalid regex '[z-a]': Error compiling regex: Regex error: error parsing pattern 0"
+}

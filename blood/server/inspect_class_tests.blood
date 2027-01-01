@@ -1,0 +1,35 @@
+namespace server
+
+test "class descriptors in any form" {
+    for form in ["Lcom/a/B;", "Lcom.a.B;", "Lcom/a/B", "com.a.B", "com/a/B;", "  com.a.B  "] {
+        assert smali_descriptor(form) == "Lcom/a/B;"
+    }
+    for good in ["Lcom/a/B$$C;", "La;"] { assert is_class_descriptor(good) }
+    for bad in ["L;", "Lcom//B;", "Lcom/a b;", "Lcom/a/B", "L/a;", "La/;"] { assert !is_class_descriptor(bad) }
+}
+
+test "flags depend on what has them" {
+    assert std.text.join(class_flag_names(0x601, ON_CLASS), " ") == "public interface abstract"
+    assert class_flag_prefix(0x40, ON_CLASS) == ""
+    assert class_flag_prefix(0x40, ON_FIELD) == "volatile "
+    assert class_flag_prefix(0x1040, ON_METHOD) == "bridge synthetic "
+    assert class_flag_prefix(0x10001, ON_METHOD) == "public constructor "
+    assert class_flag_prefix(0x4018, ON_FIELD) == "static final enum "
+}
+
+test "values are escaped and bounded" {
+    assert escape_value("a\"b\\c\nd\te\r") == "a\\\"b\\\\c\\nd\\te\\r"
+    let long = ""
+    for _ in 0..5000 { long.push("a") }
+    let cut = bounded_value(long)
+    assert cut.len() == 4095 + 3 && cut.ends_with("\u{2026}")
+    let fits = long[0..4096].clone()
+    assert bounded_value(fits) == fits
+}
+
+test "ties between shortest decimals go up in values" {
+    assert float_value_text(2097152.25) == "2097152.3"
+    assert float_value_text(0.00024414062) == "2.4414063E-4"
+    assert float_value_text(std.f32.from_bits(1)) == "1.4E-45"
+    assert double_value_text(2.0e23) == "2.0E23"
+}

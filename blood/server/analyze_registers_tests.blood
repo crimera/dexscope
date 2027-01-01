@@ -1,0 +1,49 @@
+namespace server
+
+test "integer literals are signed decimal or hex" {
+    assert parse_integer_literal("0x10") == .Some(16)
+    assert parse_integer_literal("-0X10") == .Some(-16)
+    assert parse_integer_literal("+7") == .Some(7)
+    for bad in ["0x", "-", "abc", "9223372036854775808", "-0x8000000000000001", ""] {
+        assert parse_integer_literal(bad).is_none()
+    }
+    assert parse_integer_literal("9223372036854775807") == .Some(std.i64.MAX)
+    assert parse_integer_literal("-0x8000000000000000") == .Some(std.i64.MIN)
+}
+
+test "constants pick the narrowest encoding" {
+    assert format_constant(0, 7, false) == "const/4 v0, 0x7"
+    assert format_constant(0, -9, false) == "const/16 v0, -0x9"
+    assert format_constant(16, 1, false) == "const/16 v16, 0x1"
+    assert format_constant(300, 1, false) == "const v300, 0x1"
+    assert format_constant(3, 0x100000000, true) == "const-wide v3, 0x100000000"
+    assert format_signed_hex(std.i64.MIN) == "-0x8000000000000000"
+}
+
+test "registers are numbers or texts" {
+    assert parse_registers([.Str { value: "v1, 2" }, std.json.Value.parse("3")?], "x", true)? == [1, 2, 3]
+    assert (try parse_register("12", "x", false)).is_err()
+    assert (try parse_register("v", "x", true)).is_err()
+    let far = try parse_register("v2147483648", "x", true)
+    assert far is .Err(Failure { message, .. }) && message.contains("out of range")
+    assert (try parse_registers([std.json.Value.parse("1.5")?], "x", true)).is_err()
+}
+
+priv fn provider_insn(registers: [u32], written: Option<u32>, flow: ProviderFlow) -> ProviderInsn {
+    ProviderInsn { registers: registers.to_vec(), written, flow }
+}
+
+test "the provider offers written registers, then free ones" {
+    let insns = [
+        provider_insn([0], .Some(0), .Next), provider_insn([1, 2], .Some(2), .Next), provider_insn([], .None, .Exit),
+    ]
+    let two = provider_json(5, insns, 0, 2, [], "m")?
+    assert two.contains("\"candidate_queue\":[0,2]") && two.ends_with("\"status\":\"SUCCESS\"}")
+    // The third is found only once the scan reaches the return.
+    assert provider_json(5, insns, 0, 3, [], "m")?.contains("\"candidate_queue\":[0,2,3,4]")
+}
+
+test "the provider rejects a branch at instruction 0" {
+    let json = provider_json(2, [provider_insn([], .None, .Goto)], 0, 1, [], "m")?
+    assert json.contains("\"message\":\"Invalid index: 0\"") && json.ends_with("\"status\":\"CONSTRUCTOR_FAILED\"}")
+}

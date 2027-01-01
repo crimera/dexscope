@@ -1,0 +1,206 @@
+namespace server
+
+test "the hash of two things depends on their order" {
+    assert mix(mix(7, 1), 2) != mix(mix(7, 2), 1)
+    // A field `I` of type `J` is not a field `J` of type `I`.
+    assert mix(hash_of(b"I"), hash_of(b"J")) != mix(hash_of(b"J"), hash_of(b"I"))
+}
+
+test "only names that no tool numbers are the same in every version" {
+    assert has_stable_name(b"Lcom/x/Player;") && has_stable_name(b"Lcom/x/Player$State;")
+    for name in ["Lcom/x/a;", "Lcom/x/Player$1;", "Lcom/x/Player$$$$ExternalSyntheticLambda3;", "LX/0ab;", "L;", ""] { assert !has_stable_name(dex.mutf8(name)) }
+}
+
+test "two bodies are lined up by what they share" {
+    assert common_tokens([1, 2, 3], [1, 2, 3]) == [(0, 0), (1, 1), (2, 2)]
+    assert common_tokens([1, 2, 9, 3, 4], [1, 8, 2, 3, 5, 4]) == [(0, 0), (1, 2), (3, 3), (4, 5)]
+    assert common_tokens([], [1]).len() == 0
+    // Lists that are too long keep what they share at both ends.
+    let long = Vec.filled<u64>(600, 5)
+    let other = Vec.filled<u64>(600, 6)
+    long[0] = 1
+    other[0] = 1
+    long[599] = 2
+    other[599] = 2
+    assert common_tokens(long, other) == [(0, 0), (599, 599)]
+}
+
+/// What the classes of a small app are called in one version.
+priv struct AppNaming { account: str, store: str, extra: str, twins: [str; 2], getter: str, text: str }
+
+/// An app with a data class, a class without a name that stores it, a class that nothing tells, and two classes that
+/// look the same.
+priv fn small_app(n: AppNaming) -> Making {
+    let m = Making.new()
+    let _ = m.data(n.account, [], "Account")
+    let store = m.class(n.store, OBJECT, [], ["a"])
+    for (name, text) in [(n.getter.clone(), n.text.clone()), ("b", "offline")] {
+        let id = m.method(n.store, name, [n.account.clone()], STRING)
+        let code: Vec<u16> = []
+        for part in [text.clone(), "accounts", "of", "this", "phone", "only"] {
+            let string = m.text(part)
+            load_text(mut code, string, 1)
+            let print = m.method(n.account, "toString", [], STRING)
+            call_method(mut code, 0x6e, print, [5])
+            code.push(0x010c)
+        }
+        code.push(0x0111)
+        m.code(store, id, 1, 2, code)
+    }
+    let extra = m.class(n.extra, OBJECT, [], [])
+    let id = m.method(n.extra, "a", [], "V")
+    m.code(extra, id, 1, 1, [0x000e])
+    for twin in n.twins { let _ = m.class(twin, OBJECT, [], ["a", "b"]) }
+    m
+}
+
+priv fn old_app() -> Making { small_app(AppNaming { account: "Lp/a;", store: "Lp/b;", extra: "Lp/c;", twins: ["Lp/d;", "Lp/e;"], getter: "a", text: "load" }) }
+/// Here `Lp/a;` is the store, and `Lp/b;` the account.
+priv fn new_app() -> Making { small_app(AppNaming { account: "Lp/b;", store: "Lp/a;", extra: "Lp/f;", twins: ["Lp/g;", "Lp/h;"], getter: "c", text: "load" }) }
+
+priv fn no_resources() -> (ResourceNames, ResourceNames) { (ResourceNames.none(), ResourceNames.none()) }
+
+priv fn map_of(a: Apk, b: Apk, class: str) -> str needs { std.sys.Clock, std.tasks.Tasks } {
+    let m = match_versions(a, b, no_resources(), Blind { percent: 0 }, Deadline.after(60000)) catch { TimedOut { stage } => return stage }
+    let .Some(x) = m.p.old.number(a, dex.mutf8(class)) else { return "missing" }
+    let c = m.class_match(x)
+    if c.new is .Some(y) { "${b.descriptor(m.p.new.classes[y.to_u64()])} ${c.level.wire()}" } else { c.level.wire() }
+}
+
+test "classes are mapped by name, by code, and not when several look the same" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (a, b) = (old_app().apk()?, new_app().apk()?)
+        defer close_apk(move a)
+        defer close_apk(move b)
+        assert map_of(a, b, "Lp/a;") == "Lp/b; certain"
+        assert map_of(a, b, "Lp/b;") == "Lp/a; certain"
+        for twin in ["Lp/d;", "Lp/e;"] { assert map_of(a, b, twin) == "not_sure" }
+        assert map_of(a, b, "Lp/z;") == "missing"
+    }
+}
+
+priv fn asked(a: Apk, b: Apk, targets: [str], members: bool) -> str needs { std.sys.Clock, std.tasks.Tasks } {
+    let list: Vec<MapTarget> = []
+    for t in targets {
+        let one = map_target(t) catch { f => return f.code }
+        list.push(move one)
+    }
+    let stop = Deadline.after(60000)
+    let m = match_versions(a, b, no_resources(), Blind { percent: 0 }, stop) catch { TimedOut { stage } => return stage }
+    let out = answer_map(a, b, m, list, members, stop) catch { f => return f.code }
+    out.text
+}
+
+test "the answer warns about names that now mean another class" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (a, b) = (old_app().apk()?, new_app().apk()?)
+        defer close_apk(move a)
+        defer close_apk(move b)
+        let text = asked(a, b, ["Lp/a;"], false)
+        assert text.starts_with("Lp/a; -> Lp/b;  ~Account  certain: same name and fields") && text.ends_with("\n  (a in the new version is another class)")
+        assert asked(a, b, ["Lp/zz;"], false) == "Lp/zz; -> ?  not found: the old version has no such class"
+        assert asked(a, b, ["Lp/d;"], false).starts_with("Lp/d; -> ?  not sure: ")
+        assert asked(a, b, ["Lp/a;->"], false) == "INVALID_ARGUMENT"
+    }
+}
+
+test "members are mapped by original name and by code" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (a, b) = (old_app().apk()?, new_app().apk()?)
+        defer close_apk(move a)
+        defer close_apk(move b)
+        assert asked(a, b, ["Lp/a;->b"], false).contains("\nLp/a;->b:Ljava/lang/Object; -> Lp/b;->b:Ljava/lang/Object;  ~y  certain: same original name")
+        // `a` is called `c` now, and `b` kept its letter.
+        let text = asked(a, b, ["Lp/b;"], true)
+        assert text.contains("\n  a(Lp/a;)Ljava/lang/String; -> Lp/a;->c(Lp/b;)Ljava/lang/String;  certain: ")
+        assert text.contains("\n  b(Lp/a;)Ljava/lang/String; -> Lp/a;->b(Lp/b;)Ljava/lang/String;  certain: ")
+        assert asked(a, b, ["Lp/b;->nope"], false).ends_with("Lp/b;->nope -> ?  not found: the old class has no such member")
+    }
+}
+
+test "a class whose partner changed is still found" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (a, b) = (old_app().apk()?, small_app(AppNaming { account: "Lp/b;", store: "Lp/a;", extra: "Lp/f;", twins: ["Lp/g;", "Lp/h;"], getter: "c", text: "fetch" }).apk()?)
+        defer close_apk(move a)
+        defer close_apk(move b)
+        assert map_of(a, b, "Lp/b;").starts_with("Lp/a; ")
+    }
+}
+
+test "contradictions make a pair less sure" {
+    let good = PairFacts {
+        new: 0, source: .Place, same_shape: true, same_color: true, twins: 1, shape_twins: 1, family: 1, weight: 40, rivals: 0, moved: false, renamed: false,
+        likeness: 100, strong: 3, weak: 0, against: 0, right: 5, wrong: 0, score: 0.0, next: 0.0,
+    }
+    assert good.level() == .Certain && good.reason() == "same code, same place in 3 classes"
+    assert PairFacts { against: 9, family: 30, ..good }.level() == .Unsure
+    assert PairFacts { wrong: 6, ..good }.level() == .Unsure
+    assert PairFacts { moved: true, same_shape: false, strong: 1, ..good }.level() == .Unsure
+    assert PairFacts { same_shape: false, same_color: false, rivals: 4, likeness: 95, ..good }.level() == .Likely
+    assert PairFacts { source: .Likeness, same_shape: false, same_color: false, likeness: 80, score: 0.2, next: 0.1, ..good }.level() == .Unsure
+    let weak = PairFacts { source: .Likeness, same_shape: false, same_color: false, likeness: 80, score: 0.7, next: 0.1, strong: 0, ..good }
+    assert weak.level() == .Likely && weak.reason() == "70% alike, next 10%"
+}
+
+test "the search stops when its time is up" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (a, b) = (old_app().apk()?, new_app().apk()?)
+        defer close_apk(move a)
+        defer close_apk(move b)
+        assert (try match_versions(a, b, no_resources(), Blind { percent: 0 }, Deadline { at: 0 })).is_err()
+        // What was found in time can be used after that time.
+        let m = match_versions(a, b, no_resources(), Blind { percent: 0 }, Deadline.after(60000))?
+        assert m.p.deadline.at == std.u64.MAX && !m.p.late()
+    }
+}
+
+test "damaged files do not stop the search" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (old, good) = (old_app().apk()?, new_app().apk()?)
+        defer close_apk(move old)
+        defer close_apk(move good)
+        let bytes = good.entries[0].dex.data.clone()
+        let tried: u64 = 0
+        for i in 0..600u64 {
+            let bad = bytes.clone()
+            // Past the magic, one byte at a time and then a few at once.
+            for k in 0..1 + i % 4 { bad[8 + (i * 7919 + k * 104729) % (bytes.len() - 8)] = (i * 31 + k * 97 + 255).to_u8() }
+            let v = view.open(move bad) catch { dex.Bad { .. } => continue }
+            let b = apk_of([move v])
+            tried = tried + 1
+            let _ = asked(old, b, ["Lp/a;", "Lp/b;->a", "Lp/d;"], true)
+            let _ = asked(b, old, ["Lp/a;", "Lp/b;->a", "Lp/d;"], true)
+            close_apk(move b)
+        }
+        assert tried > 100
+    }
+}
+
+priv fn kept_maps(r: Repository) -> u64 { r.maps.with { mut list => list.len_linear() } }
+
+test "what was found is kept while both APKs are open" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let paths: Vec<str> = []
+        for class in ["La;", "Lbb;", "Lccc;"] { paths.push(write_apk(dir, class)?) }
+        let repo = Repository.new(2, Limits { ..LIMITS })
+        defer Repository.close(move repo)
+        for _ in 0..3 { assert repo.with_map(paths[0], paths[1], Deadline.after(60000), { _, _, m => .Ok(answer("", "${m.p.old.len() + m.p.new.len()}")) })?.text == "2" }
+        assert kept_maps(repo) == 1
+        // A third APK closes the first.
+        assert class_in(repo, paths[2]) == "Lccc;" && kept_maps(repo) == 0
+        let _ = repo.with_map(paths[1], paths[2], Deadline.after(60000), { _, _, _ => .Ok(answer("", "")) })?
+        assert kept_maps(repo) == 1
+        repo.clear()
+        assert kept_maps(repo) == 0
+        // Requests at once.
+        let texts = std.tasks.for_n_bounded(12, 12) { i =>
+            if i % 5 == 4 { repo.clear() }
+            let done = try repo.with_map(paths[0], paths[1 + i % 2], Deadline.after(60000), { _, _, m => .Ok(answer("", "${m.p.old.len()}")) })
+            if done is .Ok(a) { a.text.clone() } else { "failed" }
+        }
+        for t in texts { assert t == "1" }
+        assert kept_maps(repo) <= 2
+    }
+}

@@ -1,0 +1,448 @@
+namespace churn
+
+@derive(Eq)
+pub struct Origin { pub text: Vec<u8>, pub cleared: bool }
+
+@derive(Copy, Eq, Hash)
+priv struct Point { priv position: i64, priv register: u32 }
+
+@derive(Copy, Eq, Hash)
+priv struct PointKey { priv position: i64, priv register: u32, priv depth: u64 }
+
+priv const MAX_DEPTH: u64 = 3
+priv const MAX_NESTED_ALTERNATIVES: u64 = 8
+priv const ENTRY: i64 = -1
+
+/// Describes where register values in one method came from, in the input APK's names.
+pub struct ValueOrigins {
+    priv unit: view Unit,
+    priv method: MethodKey,
+    priv flags: u32,
+    priv insns: Vec<u16>,
+    priv starts: Vec<u64>,
+    priv code: Vec<SoundInsn>,
+    priv predecessors: Vec<Vec<u64>>,
+    priv cleared: Map<u64, u64>,
+    priv described: Map<PointKey, Origin>,
+    priv params: Vec<u32>,
+    priv incoming: u32,
+    priv register_count: u32,
+}
+
+pub fn ValueOrigins.new(u: Unit, s: Symbols, method: MethodKey, flags: u32, c: dex.Code, cleared: Map<u64, u64>) -> ValueOrigins fails { dex.Bad } {
+    let insns = c.insns.view_of().to_vec()
+    let starts = dex.starts(insns.view_of())?
+    let code = sound_insns(c)?
+    let predecessors: Vec<Vec<u64>> = []
+    for _ in 0..code.len() { predecessors.push([]) }
+    if code.len() > 0 {
+        let reachable = Vec.filled<bool>(code.len(), false)
+        let pending: Vec<u64> = [0]
+        let head: u64 = 0
+        while head < pending.len() {
+            let position = pending[head]
+            head = head + 1
+            if reachable[position] { continue }
+            reachable[position] = true
+            for next in code[position].successors {
+                predecessors[next].push(position)
+                pending.push(next)
+            }
+        }
+    }
+    let params = s.protos[method.proto.to_u64()].params.clone()
+    let incoming = Symbols.incoming(s, method, flags)
+    ValueOrigins {
+        unit: u, method, flags, insns, starts, code, predecessors, cleared: cleared.clone(),
+        described: Map.new<PointKey, Origin>(), params, incoming,
+        register_count: c.registers.to_u32(),
+    }
+}
+
+/// Origins of the arguments passed by the invoke at `position`, receiver first.
+pub fn ValueOrigins.arguments(mut vo: ValueOrigins, l: MapLookup, mut s: Symbols, position: u64) -> Vec<Origin> {
+    let regs = argument_registers(vo.unit, s, vo.insns.view_of(), vo.starts, position)
+    let out: Vec<Origin> = []
+    for r in regs { out.push(vo.origin(l, mut s, position, r, MAX_DEPTH)) }
+    out
+}
+
+priv fn argument_registers(u: Unit, s: Symbols, insns: [u16], starts: [u64], position: u64) -> Vec<u32> {
+    let at = starts[position]
+    let regs = registers_of(insns, at)
+    let op = (insns[at] & 0xff).to_u8()
+    let idx = insns[at + 1].to_u64()
+    let key = u.methods[idx]
+    let params = s.protos[key.proto.to_u64()].params
+    let out: Vec<u32> = []
+    let word: u64 = 0
+    if !(op == 0x71 || op == 0x77) {
+        if word < regs.len() { out.push(regs[word]) }
+        word = word + 1
+    }
+    for p in params {
+        if word < regs.len() { out.push(regs[word]) }
+        word = word + width(s.bytes(p)).to_u64()
+    }
+    out
+}
+
+priv fn ValueOrigins.origin(mut vo: ValueOrigins, l: MapLookup, mut s: Symbols, position: u64, register: u32, depth: u64) -> Origin {
+    let key = PointKey { position: position.to_i64(), register, depth }
+    if vo.described.lookup(key) is .Some(v) { return v }
+    let defs = vo.definitions(position, register)
+    let origins: Vec<Origin> = []
+    for p in defs { origins.push(vo.describe(l, mut s, p, depth)) }
+    let texts: Vec<Vec<u8>> = []
+    for o in origins.view_of() {
+        let exists = false
+        for t in texts { if std.bytes.eq(t, o.text) { exists = true } }
+        if !exists { texts.push(o.text.clone()) }
+    }
+    sort_texts(mut texts)
+    let text: Vec<u8> = []
+    if texts.len() == 0 {
+        text.push_bytes(b"unreachable code")
+    } else if depth < MAX_DEPTH && texts.len() > MAX_NESTED_ALTERNATIVES {
+        text.push_bytes(b"one of ")
+        push_dec(mut text, texts.len())
+        text.push_bytes(b" values")
+    } else {
+        for i in 0..texts.len() {
+            if i > 0 { text.push_bytes(b" or ") }
+            text.push_bytes(texts[i].view_of())
+        }
+    }
+    let cleared = false
+    for o in origins { if o.cleared { cleared = true } }
+    let result = Origin { text, cleared }
+    vo.described.insert(key, result.clone())
+    result
+}
+
+priv fn sort_texts(mut xs: Vec<Vec<u8>>) {
+    let i: u64 = 1
+    while i < xs.len() {
+        let j = i
+        while j > 0 && dex.cmp_mutf8(xs[j - 1].view_of(), xs[j].view_of()) == .Greater {
+            let tmp = xs[j - 1].clone()
+            xs[j - 1] = xs[j].clone()
+            xs[j] = move tmp
+            j = j - 1
+        }
+        i = i + 1
+    }
+}
+
+priv fn ValueOrigins.definitions(vo: ValueOrigins, position: u64, register: u32) -> Vec<Point> {
+    let found: Vec<Point> = []
+    let found_set = Set.new<Point>()
+    let seen = Set.new<Point>()
+    let pending: Vec<Point> = [Point { position: position.to_i64(), register }]
+    while pending.len() > 0 {
+        let point = pending[pending.len() - 1]
+        pending.truncate(pending.len() - 1)
+        if seen.contains(point) { continue }
+        seen.insert(point)
+        if point.position == 0 {
+            let entry = Point { position: ENTRY, register: point.register }
+            if !found_set.contains(entry) { found_set.insert(entry); found.push(entry) }
+        }
+        if point.position < 0 { continue }
+        let pos = point.position.to_u64()
+        let preds = vo.predecessors[pos]
+        for j in 0..preds.len() {
+            let previous = preds[j]
+            let at = vo.starts[previous]
+            let op = (vo.insns[at] & 0xff).to_u8()
+            let defined = false
+            for r in vo.code[previous].def { if r == point.register { defined = true } }
+            if !defined || op == 0x1f {
+                pending.push(Point { position: previous.to_i64(), register: point.register })
+            } else if is_move_op(op) {
+                let regs = registers_of(vo.insns.view_of(), at)
+                let a = regs[0].to_i64()
+                let b = regs[1].to_i64()
+                let moved = b + point.register.to_i64() - a
+                if moved < 0 { continue }
+                pending.push(Point { position: previous.to_i64(), register: moved.to_u32() })
+            } else {
+                let def = Point { position: previous.to_i64(), register: point.register }
+                if !found_set.contains(def) { found_set.insert(def); found.push(def) }
+            }
+        }
+    }
+    found
+}
+
+priv fn is_move_op(op: u8) -> bool { op >= 0x01 && op <= 0x09 && op != 0x0a && op != 0x0b && op != 0x0c && op <= 0x09 }
+
+priv fn ValueOrigins.describe(mut vo: ValueOrigins, l: MapLookup, mut s: Symbols, definition: Point, depth: u64) -> Origin {
+    if definition.position == ENTRY { return Origin { text: vo.incoming(l, mut s, definition.register), cleared: false } }
+    let pos = definition.position.to_u64()
+    let reg = definition.register
+    if vo.cleared.lookup(pos) is .Some(word) {
+        let text: Vec<u8> = []
+        text.push_bytes(b"cleared argument word ")
+        push_dec(mut text, word)
+        return Origin { text, cleared: true }
+    }
+    let at = vo.starts[pos]
+    let op = (vo.insns[at] & 0xff).to_u8()
+    let name = opcode_name(op)
+    let regs = registers_of(vo.insns.view_of(), at)
+    let tainted = false
+    let text: Vec<u8> = []
+    if op == 0x0d {
+        text.push_bytes(b"caught exception")
+    } else if op == 0x0a || op == 0x0b || op == 0x0c {
+        let (res, nested) = vo.result(l, mut s, pos, depth)
+        if nested { tainted = true }
+        text.push_bytes(res.view_of())
+    } else if field_reference_key(vo.unit, vo.insns.view_of(), at) is .Some(fk) {
+        let field = l.original_field(mut s, fk)
+        let field_text = field_bytes(s, field)
+        let is_sget = name.starts_with("sget")
+        if is_sget {
+            text.push_bytes(b"static field ")
+            text.push_bytes(field_text.view_of())
+        } else {
+            text.push_bytes(b"field ")
+            text.push_bytes(field_text.view_of())
+            text.push_bytes(b" of ")
+            let obj = if regs.len() > 1 { regs[1] } else { 0 }
+            let (arg, nested) = vo.operand(l, mut s, pos, obj, depth)
+            if nested { tainted = true }
+            text.push_bytes(arg.view_of())
+        }
+    } else if string_reference(vo.unit, vo.insns.view_of(), at) is .Some(raw) {
+        text.push_bytes(quote(raw).view_of())
+    } else if op == 0x1c && type_reference(vo.unit, vo.insns.view_of(), at) is .Some(ty) {
+        let orig = l.original_type(mut s, ty)
+        text.push_bytes(b"class ")
+        text.push_bytes(s.bytes(orig))
+    } else if op == 0x22 && type_reference(vo.unit, vo.insns.view_of(), at) is .Some(ty) {
+        let orig = l.original_type(mut s, ty)
+        text.push_bytes(b"new ")
+        text.push_bytes(s.bytes(orig))
+    } else if dex.literal(vo.insns.view_of(), at) is .Some(value) && regs.len() == 1 {
+        text.push_bytes(b"constant ")
+        push_sdec(mut text, value)
+    } else {
+        let two_addr = op >= 0xb0 && op <= 0xcf
+        let used: Vec<u32> = []
+        if two_addr || regs.len() == 0 {
+            for r in regs { used.push(r) }
+        } else {
+            for i in 1..regs.len() { used.push(regs[i]) }
+        }
+        let parts: Vec<Vec<u8>> = []
+        for r in used.view_of() {
+            let (part, nested) = vo.operand(l, mut s, pos, r, depth)
+            if nested { tainted = true }
+            parts.push(move part)
+        }
+        if dex.literal(vo.insns.view_of(), at) is .Some(value) {
+            let part: Vec<u8> = []
+            push_sdec(mut part, value)
+            parts.push(move part)
+        }
+        if type_reference(vo.unit, vo.insns.view_of(), at) is .Some(ty) {
+            let orig = l.original_type(mut s, ty)
+            let part: Vec<u8> = []
+            part.push_bytes(s.bytes(orig))
+            parts.push(move part)
+        }
+        text.push_bytes(mutf8(name))
+        text.push_bytes(b"(")
+        for i in 0..parts.len() {
+            if i > 0 { text.push_bytes(b", ") }
+            text.push_bytes(parts[i].view_of())
+        }
+        text.push_bytes(b")")
+    }
+    let high = regs.len() > 0 && reg != regs[0]
+    if high {
+        let out: Vec<u8> = []
+        out.push_bytes(b"high word of ")
+        out.push_bytes(text.view_of())
+        return Origin { text: out, cleared: tainted }
+    }
+    Origin { text, cleared: tainted }
+}
+
+priv fn ValueOrigins.operand(mut vo: ValueOrigins, l: MapLookup, mut s: Symbols, position: u64, used: u32, depth: u64) -> (Vec<u8>, bool) {
+    if depth == 0 { return (b"...".to_vec(), false) }
+    let o = vo.origin(l, mut s, position, used, depth - 1)
+    (o.text, o.cleared)
+}
+
+priv fn ValueOrigins.result(mut vo: ValueOrigins, l: MapLookup, mut s: Symbols, position: u64, depth: u64) -> (Vec<u8>, bool) {
+    let producer: Option<u64> = .None
+    let q = position
+    while q > 0 {
+        q = q - 1
+        if vo.insns[vo.starts[q]] != 0 { producer = .Some(q); break }
+    }
+    if producer is .None {
+        let text: Vec<u8> = []
+        text.push_bytes(b"result of null")
+        return (text, false)
+    }
+    let p = producer.unwrap_or(0)
+    let at = vo.starts[p]
+    let op = (vo.insns[at] & 0xff).to_u8()
+    let target = method_reference_key(vo.unit, vo.insns.view_of(), at)
+    if target is .None {
+        let text: Vec<u8> = []
+        text.push_bytes(b"result of ")
+        text.push_bytes(mutf8(unit_name(vo.insns.view_of(), at)))
+        return (text, false)
+    }
+    let key = target.unwrap_or(MethodKey { class: 0, name: 0, proto: 0 })
+    let called = key
+    let name: Vec<u8> = []
+    name.push_bytes(b"result of ")
+    let orig = l.original_method(mut s, called)
+    name.push_bytes(s.method_bytes(orig))
+    let regs = argument_registers(vo.unit, s, vo.insns.view_of(), vo.starts, p)
+    if depth == 0 || regs.len() == 0 { return (name, false) }
+    let values: Vec<Origin> = []
+    for r in regs.view_of() { values.push(vo.origin(l, mut s, p, r, depth - 1)) }
+    let receiver: u64 = if op == 0x71 || op == 0x77 { 0 } else { 1 }
+    let sources = l.parameter_sources(mut s, called)
+    let pairs: Vec<(u64, u64)> = []
+    for i in 0..sources.len() {
+        if sources[i] is .Some(src) {
+            let vi = receiver + i
+            if vi < values.len() { pairs.push((src, vi)) }
+        }
+    }
+    pairs.sort_by { (a: (u64, u64), b: (u64, u64)) -> std.Ordering => a.0.cmp(b.0) }
+    let used: Vec<Origin> = []
+    for i in 0..receiver { if i < values.len() { used.push(values[i].clone()) } }
+    for pair in pairs.view_of() { used.push(values[pair.1].clone()) }
+    let tainted = false
+    for o in used.view_of() { if o.cleared { tainted = true } }
+    if used.len() == 0 { return (name, tainted) }
+    let text: Vec<u8> = []
+    text.push_bytes(name.view_of())
+    text.push_bytes(b" with (")
+    for i in 0..used.len() {
+        if i > 0 { text.push_bytes(b", ") }
+        text.push_bytes(used[i].text.view_of())
+    }
+    text.push_bytes(b")")
+    (text, tainted)
+}
+
+priv fn ValueOrigins.incoming(vo: ValueOrigins, l: MapLookup, mut s: Symbols, register: u32) -> Vec<u8> {
+    let mut_word = register.to_i64() - (vo.register_count.to_i64() - vo.incoming.to_i64())
+    if mut_word < 0 { return b"uninitialized register".to_vec() }
+    if !is_static(vo.flags) {
+        if mut_word == 0 { return b"this".to_vec() }
+        mut_word = mut_word - 1
+    }
+    let sources = l.parameter_sources(mut s, vo.method)
+    for index in 0..vo.params.len() {
+        let ty = vo.params[index]
+        let w = width(s.bytes(ty)).to_i64()
+        if mut_word < w {
+            if index >= sources.len() || sources[index] is .None { return b"parameter added by churn".to_vec() }
+            let source = match sources[index] { .Some(v) => v, .None => 0 }
+            let orig_ty = l.original_type(mut s, ty)
+            let text: Vec<u8> = []
+            text.push_bytes(b"parameter ")
+            push_dec(mut text, source)
+            text.push_bytes(b" (")
+            text.push_bytes(s.bytes(orig_ty))
+            text.push_bytes(b")")
+            if mut_word != 0 {
+                let high: Vec<u8> = []
+                high.push_bytes(b"high word of ")
+                high.push_bytes(text.view_of())
+                return high
+            }
+            return text
+        }
+        mut_word = mut_word - w
+    }
+    b"uninitialized register".to_vec()
+}
+
+pub fn quote(value: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [34]
+    let i: u64 = 0
+    while i < value.len() {
+        let b = value[i]
+        if b == 92 { out.push(92); out.push(92) }
+        else if b == 10 { out.push(92); out.push(110) }
+        else { out.push(b) }
+        i = i + 1
+    }
+    out.push(34)
+    out
+}
+
+pub fn field_bytes(s: Symbols, f: FieldKey) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(s.bytes(f.class))
+    out.push_bytes(b"->")
+    out.push_bytes(s.bytes(f.name))
+    out.push(58)
+    out.push_bytes(s.bytes(f.ty))
+    out
+}
+
+// References an instruction makes, reduced to the symbol pools. None too when a damaged file lacks the entry.
+
+pub fn method_reference_key(u: Unit, insns: [u16], at: u64) -> Option<MethodKey> {
+    if dex.is_payload(insns[at]) { return .None }
+    let op = (insns[at] & 0xff).to_u8()
+    let method = (op >= 0x6e && op <= 0x72) || (op >= 0x74 && op <= 0x78) || op == 0xfa || op == 0xfb
+        || (op == dex.THROW_VERIFICATION_ERROR && (insns[at] >> 14) == 2)
+    if !method { return .None }
+    if at + 1 >= insns.len() || insns[at + 1].to_u64() >= u.methods.len() { return .None }
+    .Some(u.methods[insns[at + 1].to_u64()])
+}
+
+pub fn field_reference_key(u: Unit, insns: [u16], at: u64) -> Option<FieldKey> {
+    if dex.is_payload(insns[at]) { return .None }
+    let op = (insns[at] & 0xff).to_u8()
+    let field = (op >= 0x52 && op <= 0x6d)
+        || (op == dex.THROW_VERIFICATION_ERROR && (insns[at] >> 14) == 1)
+    if !field { return .None }
+    if at + 1 >= insns.len() || insns[at + 1].to_u64() >= u.fields.len() { return .None }
+    .Some(u.fields[insns[at + 1].to_u64()])
+}
+
+pub fn string_reference(u: Unit, insns: [u16], at: u64) -> Option<[u8]> {
+    if dex.is_payload(insns[at]) { return .None }
+    let op = (insns[at] & 0xff).to_u8()
+    if op != 0x1a && op != 0x1b { return .None }
+    let .Some(idx) = dex.index_of(insns, at) else { return .None }
+    if idx.to_u64() >= u.dex.strings.len() { return .None }
+    .Some(u.dex.strings[idx.to_u64()])
+}
+
+pub fn type_reference(u: Unit, insns: [u16], at: u64) -> Option<u32> {
+    if dex.is_payload(insns[at]) { return .None }
+    let op = (insns[at] & 0xff).to_u8()
+    let is_type = op == 0x1c || op == 0x1f || op == 0x20 || (op >= 0x22 && op <= 0x25)
+        || (op == dex.THROW_VERIFICATION_ERROR && (insns[at] >> 14) == 0)
+    if !is_type { return .None }
+    if at + 1 >= insns.len() || insns[at + 1].to_u64() >= u.types.len() { return .None }
+    .Some(u.types[insns[at + 1].to_u64()])
+}
+
+pub fn push_dec(mut out: Vec<u8>, v: u64) {
+    let t = std.bytes.Bytes.new()
+    t.push_u64(v)
+    out.push_bytes(t.view_of())
+}
+
+pub fn push_sdec(mut out: Vec<u8>, v: i64) {
+    let t = std.bytes.Bytes.new()
+    t.push_i64(v)
+    out.push_bytes(t.view_of())
+}

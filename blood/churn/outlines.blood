@@ -1,0 +1,299 @@
+namespace churn
+
+/// Moves runs of `StringBuilder.append` calls in `toString()` methods to shared static helpers, as
+/// R8's outliner does. A run starts and ends anywhere, so a label and the value it describes may end
+/// up on different sides of a helper call.
+pub struct Outliner {
+    /// A class name the APK does not use.
+    helper: u32,
+    builder: u32,
+    append: u32,
+    to_string: u32,
+    /// The `()Ljava/lang/String;` prototype.
+    to_string_proto: u32,
+    object: u32,
+    string: u32,
+    void: u32,
+    seed: i64,
+    /// Every helper in use, in the order it was first needed.
+    helpers: Vec<MethodKey>,
+    known: Set<MethodKey>,
+    /// Runs left inline because their DEX has no room for another method reference.
+    pub full: u64,
+}
+
+/// Appends that move together, as instruction numbers, and the type each takes.
+priv struct Run { appends: Vec<u64>, types: Vec<u32> }
+
+/// With the builder, the most argument words a call can list.
+const MAX_RUN_WORDS: u64 = 4
+const MIN_RUN: u64 = 2
+/// Calls and loads name registers with four bits.
+const MAX_OUTLINED_REGISTERS: u64 = 16
+const MAX_METHOD_REFS: u64 = 65536
+/// Below this many free method references, only helpers that take objects and strings are added. A
+/// handful of those serve most models.
+const SCARCE_REFS: u64 = 256
+const STATIC_PUBLIC: u32 = 0x9
+
+pub fn Outliner.new(mut a: App, seed: i64) -> Outliner {
+    let helper: u32 = 0
+    for i in 0..1000000u64 {
+        helper = a.symbols.of(mutf8("Lr8outlined/a$i;"))
+        if a.home(helper).is_none() { break }
+    }
+    let string = a.symbols.of(b"Ljava/lang/String;")
+    let none: Vec<u32> = []
+    Outliner {
+        helper, string, seed, builder: a.symbols.of(b"Ljava/lang/StringBuilder;"), append: a.symbols.of(b"append"),
+        to_string: a.symbols.of(b"toString"), to_string_proto: a.symbols.proto(string, none),
+        object: a.symbols.of(b"Ljava/lang/Object;"), void: a.symbols.of(b"V"), helpers: [], known: Set.new<MethodKey>(), full: 0,
+    }
+}
+
+pub fn Outliner.accepts(o: Outliner, key: MethodKey, flags: u32) -> bool {
+    key.name == o.to_string && key.proto == o.to_string_proto && !is_static(flags)
+}
+
+/// The type a one-argument `append` call takes, or none for any other instruction.
+priv fn Outliner.appended(o: Outliner, u: Unit, s: Symbols, insns: [u16], at: u64) -> Option<u32> {
+    if (insns[at] & 0xff) != 0x6e { return .None }
+    let .Some(m) = u.invoked(insns, at) else { return .None }
+    let params = s.protos[m.proto.to_u64()].params.view_of()
+    if m.class != o.builder || m.name != o.append || params.len() != 1 { return .None }
+    .Some(params[0])
+}
+
+/// A load that only writes a register: constants and field reads.
+priv fn is_load(op: u8) -> bool { op == 0x00 || (op >= 0x12 && op <= 0x15) || op == 0x1a || op == 0x1b || is_movable_load(op) }
+
+/// A load whose destination can be swapped for another register below 16.
+priv fn is_movable_load(op: u8) -> bool { op == 0x1a || (op >= 0x52 && op <= 0x58) }
+
+priv fn writes_register(insns: [u16], at: u64, register: u32) -> bool {
+    let op = (insns[at] & 0xff).to_u8()
+    if !sets_register(op) { return false }
+    let first = dex.registers(insns, at).at(0)
+    first == register || (sets_wide(op) && first + 1 == register)
+}
+
+priv fn names_register(u: Unit, s: Symbols, insns: [u16], at: u64, register: u32) -> bool {
+    for r in registers_of(insns, at) { if r == register { return true } }
+    for r in u.wide_starts(s, insns, at) { if r + 1 == register { return true } }
+    writes_register(insns, at, register)
+}
+
+/// True when nothing after instruction `index` reads the value that `register` holds there.
+priv fn is_dead_after(u: Unit, s: Symbols, insns: [u16], starts: [u64], index: u64, register: u32) -> bool {
+    for i in index + 1..starts.len() {
+        let at = starts[i]
+        if !names_register(u, s, insns, at, register) { continue }
+        let op = (insns[at] & 0xff).to_u8()
+        let overwrites = is_load(op) || (op >= 0x0a && op <= 0x0c)
+        if !overwrites || !writes_register(insns, at, register) { return false }
+        // A field read may take its object from the register it writes.
+        return !(op >= 0x52 && op <= 0x58 && dex.registers(insns, at).at(1) == register)
+    }
+    true
+}
+
+/// Appends to one builder with only loads between them, which can be delayed together.
+priv fn Outliner.stretches(o: Outliner, u: Unit, s: Symbols, insns: [u16], starts: [u64]) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    let current: Vec<u64> = []
+    let builder = dex.NO_INDEX
+    for i in 0..starts.len() {
+        let at = starts[i]
+        let op = (insns[at] & 0xff).to_u8()
+        let regs = dex.registers(insns, at)
+        // `move-result` needs the builder its append returns, so that append has to stay.
+        let result_used = i + 1 < starts.len() && (insns[starts[i + 1]] & 0xff) == 0x0c
+        // A builder appended to itself would have changed by the time of a later call.
+        if o.appended(u, s, insns, at).is_some() && !result_used && regs.at(0) != regs.at(1) {
+            if regs.at(0) != builder {
+                if current.len() > 0 { out.push(std.mem.take(mut current)) }
+                builder = regs.at(0)
+            }
+            current.push(i)
+        } else if !is_load(op) || (builder != dex.NO_INDEX && writes_register(insns, at, builder)) {
+            if current.len() > 0 { out.push(std.mem.take(mut current)) }
+            builder = dex.NO_INDEX
+        }
+    }
+    if current.len() > 0 { out.push(move current) }
+    out
+}
+
+/// Close seeds give `Random` the same first draws, which decide where the first run starts.
+@overflow(wrap)
+priv fn scrambled(seed: i64, hash: i32) -> i64 { (seed ^ hash.to_i64()) * -7046029254386353131i64 }
+
+priv fn Outliner.runs(o: Outliner, u: Unit, s: Symbols, key: MethodKey, insns: [u16], starts: [u64]) -> Vec<Run> {
+    let out: Vec<Run> = []
+    let random = Random.new(scrambled(o.seed, java_hash(s.method_bytes(key))))
+    for stretch in o.stretches(u, s, insns, starts) {
+        let next = random.below(2)
+        while next < stretch.len() {
+            let wanted = MIN_RUN + random.below(MAX_RUN_WORDS - MIN_RUN + 1)
+            let run = Run { appends: [], types: [] }
+            let words: u64 = 0
+            while run.appends.len() < wanted && next + run.appends.len() < stretch.len() {
+                let index = stretch[next + run.appends.len()]
+                let ty = o.appended(u, s, insns, starts[index]) ?? o.object
+                words = words + width_of(s, ty)
+                if words > MAX_RUN_WORDS { break }
+                run.appends.push(index)
+                run.types.push(ty)
+            }
+            next = next + std.num.max(run.appends.len(), 1) + random.below(2)
+            if run.appends.len() >= MIN_RUN { out.push(move run) }
+        }
+    }
+    out
+}
+
+/// The helper for a run, or none when the DEX cannot name another method.
+priv fn Outliner.helper_for(mut o: Outliner, mut u: Unit, mut s: Symbols, types: [u32]) -> Option<u32> {
+    let params: Vec<u32> = [o.builder]
+    for t in types { params.push(t) }
+    let key = MethodKey { class: o.helper, name: s.of(b"a"), proto: s.proto(o.void, params) }
+    if !u.has_method(key) {
+        let room = MAX_METHOD_REFS - std.num.min(u.methods.len(), MAX_METHOD_REFS)
+        let common = true
+        for t in types { common = common && (t == o.object || t == o.string) }
+        if room == 0 || (room < SCARCE_REFS && !common) { return .None }
+    }
+    if o.known.insert(key) { o.helpers.push(key) }
+    .Some(u.method(s, key))
+}
+
+/// The outlined form of a `toString()` body, or none when nothing can move.
+pub fn Outliner.apply(
+    mut o: Outliner, mut u: Unit, mut s: Symbols, key: MethodKey, flags: u32, code: dex.Code,
+) -> Option<dex.Code> fails { dex.Bad } {
+    if code.tries.len() > 0 { return .None }
+    let before = dex.starts(code.insns)?
+    for at in before {
+        if dex.is_payload(code.insns[at]) || dex.offset(code.insns, at).is_some() { return .None }
+    }
+    let planned = o.runs(u, s, key, code.insns, before)
+    let scratch: u64 = 0
+    for r in planned {
+        let words: u64 = 0
+        for t in r.types { words = words + width_of(s, t) }
+        scratch = std.num.max(scratch, words)
+    }
+    let registers = code.registers.to_u64() + scratch
+    if scratch == 0 || registers > MAX_OUTLINED_REGISTERS { return .None }
+    let first = code.registers.to_u64() - Symbols.incoming(s, key, flags).to_u64()
+    let map = regmap_shift(first, scratch)
+    if !can_remap_code(u, s, code, map, empty_overrides())? { return .None }
+
+    // What becomes of each instruction: its new destination, its helper call, or its argument register.
+    let calls = Map.new<u64, u32>()
+    let targets = Map.new<u64, (u32, u32)>()
+    let runs: Vec<Run> = []
+    for r in move planned {
+        let .Some(target) = o.helper_for(mut u, mut s, r.types) else {
+            o.full = o.full + 1
+            continue
+        }
+        calls.insert(r.appends[r.appends.len() - 1], target)
+        let register = first
+        for i in 0..r.appends.len() {
+            targets.insert(r.appends[i], (register.to_u32(), r.types[i]))
+            register = register + width_of(s, r.types[i])
+        }
+        runs.push(move r)
+    }
+    if runs.len() == 0 { return .None }
+
+    let body = dex.Body.decode(code)?
+    body.registers = registers.to_u16()
+    if !remap_body(mut body, u, s, map, empty_overrides())? { return .None }
+    let shifted = dex.Body.encode(mut body, u.dex)?
+    let insns = shifted.insns.view_of()
+    let starts = dex.starts(insns)?
+    let out: Vec<u16> = []
+    let words: u64 = 0
+    for i in 0..starts.len() {
+        let at = starts[i]
+        let units = dex.insn_units(insns, at)?
+        if targets.get_view(i) is .Some(mine) {
+            let value = dex.registers(insns, at).at(1)
+            // The load before it already filled the argument register, unless it has to stay as it was.
+            if !(i > 0 && loads_for_append(u, s, insns, starts, i, value)) {
+                let moved = pack22x(move_from16_for(s, mine.1), mine.0.to_u64(), value.to_u64())
+                for k in 0..moved.len.to_u64() { out.push(moved.units[k]) }
+            }
+            words = words + width_of(s, mine.1)
+            if calls.get_view(i) is .Some(target) {
+                let builder = dex.registers(insns, at).at(0).to_u64()
+                let r: [u64; 5] = [builder, 0, 0, 0, 0]
+                for k in 0..words { r[k + 1] = first + k }
+                let call = pack35(0x71, words + 1, r[0], r[1], r[2], r[3], r[4], target)
+                for k in 0..call.len.to_u64() { out.push(call.units[k]) }
+                words = 0
+            }
+            continue
+        }
+        let head = insns[at]
+        if targets.get_view(i + 1) is .Some(next) {
+            let value = dex.registers(insns, starts[i + 1]).at(1)
+            if loads_for_append(u, s, insns, starts, i + 1, value) {
+                // R8 loads a value straight into its argument register.
+                let keep: u16 = if (head & 0xff) == 0x1a { 0x00ff } else { 0xf0ff }
+                head = (head & keep) | (next.0.to_u16() << 8)
+            }
+        }
+        out.push(head)
+        for k in 1..units { out.push(insns[at + k]) }
+    }
+    .Some(dex.Code {
+        registers: registers.to_u16(), ins: shifted.ins, outs: std.num.max(shifted.outs, (MAX_RUN_WORDS + 1).to_u16()),
+        insns: move out, tries: [], handlers: [], debug: [],
+    })
+}
+
+/// True when the instruction before append `index` loads `value` and only that append reads it.
+priv fn loads_for_append(u: Unit, s: Symbols, insns: [u16], starts: [u64], index: u64, value: u32) -> bool {
+    let at = starts[index - 1]
+    if !is_movable_load((insns[at] & 0xff).to_u8()) || dex.registers(insns, at).at(0) != value { return false }
+    is_dead_after(u, s, insns, starts, index, value)
+}
+
+/// Adds a DEX with the class that holds the helpers.
+pub fn Outliner.finish(o: Outliner, mut a: App) {
+    if o.helpers.len() == 0 { return }
+    let u = new_unit(a, a.units.len() + 1)
+    let methods: Vec<dex.Method> = []
+    let order = o.helpers.clone()
+    order.sort_by { (x: MethodKey, y: MethodKey) -> std.Ordering => method_key_cmp(a.symbols, x, y) }
+    for key in order {
+        let params = a.symbols.protos[key.proto.to_u64()].params.clone()
+        let insns: Vec<u16> = []
+        let register: u64 = 1
+        for i in 1..params.len() {
+            let proto = a.symbols.proto(o.builder, [params[i]])
+            let target = u.method(a.symbols, MethodKey { class: o.builder, name: o.append, proto })
+            let wide = width_of(a.symbols, params[i])
+            let call = pack35(0x6e, 1 + wide, 0, register, if wide == 2 { register + 1 } else { 0 }, 0, 0, target)
+            for k in 0..call.len.to_u64() { insns.push(call.units[k]) }
+            register = register + wide
+        }
+        insns.push(0x000e)
+        methods.push(dex.Method {
+            id: u.method(a.symbols, key), flags: STATIC_PUBLIC, annotations: [], param_annotations: [],
+            code: .Some(dex.Code {
+                registers: register.to_u16(), ins: register.to_u16(), outs: 3, insns: move insns, tries: [], handlers: [], debug: [],
+            }),
+        })
+    }
+    let ty = u.ty(a.symbols, o.helper)
+    let object = u.ty(a.symbols, o.object)
+    u.dex.classes.push(dex.Class {
+        ty, flags: 0x11, super: object, interfaces: [], source: dex.NO_INDEX, annotations: [],
+        static_fields: [], instance_fields: [], direct_methods: move methods, virtual_methods: [],
+    })
+    a.add(move u)
+}

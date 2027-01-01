@@ -1,0 +1,271 @@
+namespace dexscope
+
+priv fn refuse(code: str, message: str) -> churn.Failure { churn.Failure { code: code.clone(), message: message.clone() } }
+
+/// Runs `churn` or `hook-diff` in this process and shapes the result like a daemon reply.
+priv fn run_local(r: Request) -> Response needs { std.sys.Clock, std.sys.Fs } {
+    let started = std.sys.Clock.now()
+    let args = std.json.Value.parse(r.args.encode()) catch { _ => std.json.Value.Null }
+    let failure = try {
+        let done = if r.cmd == "churn" { churn_apk(r.apk ?? "", args)? } else { diff_hooks(args)? }
+        let ms = (std.sys.Clock.now() - started) / 1000000
+        let body = if r.json {
+            "{\"id\":\"1\",\"ok\":true,\"status\":200,\"result\":${done.json},\"duration_ms\":$ms},\"error\":null}"
+        } else {
+            "${done.text}duration: $ms ms"
+        }
+        return Response { ok: true, body, detail: "" }
+    } catch {
+        churn.Failure { code, message } => refuse(code, message)
+        dex.Bad { at, what } => refuse("DEX_PARSE_FAILED", "Could not process a DEX file: $what at $at.")
+    }
+    let error = Args.new()
+    error.text("code", failure.code)
+    error.text("message", failure.message)
+    error.text("recovery", recovery(failure))
+    error.bool("retryable", false)
+    error.json("diagnostics", "null")
+    Response {
+        ok: false,
+        body: "{\"id\":\"1\",\"ok\":false,\"status\":400,\"result\":null,\"error\":${error.encode()}}",
+        detail: "${failure.code}: ${failure.message}",
+    }
+}
+
+/// `json` lacks `duration_ms` and the closing brace; `text` ends where the duration goes.
+priv struct Done { json: str, text: str }
+
+priv fn recovery(f: churn.Failure) -> str {
+    match f.code {
+        "APK_NOT_FOUND" => if f.message.contains("symlinked") {
+            "Provide a regular APK path without user-controlled symlink components."
+        } else {
+            "Provide an existing readable APK/container path on disk."
+        }
+        "CHURN_FAILED" => "Narrow --scope or run the modes separately."
+        "NOTHING_TOUCHED" => "Pass the same APK version after patching, and check --scope."
+        "APK_PARSE_FAILED" => "Provide a readable APK file."
+        "NO_DEX_FOUND" => "Pass a plain APK. Extract the base APK from .apkm or .xapk containers first."
+        "NO_HOOKS_FOUND" => "Pass the patched baseline APK first and check --hook-prefix and --exclude-hook."
+        "INVALID_CHURN_MAP" => "Pass the file written by 'dexscope churn --map' for this churned APK."
+        "OUTPUT_NOT_WRITABLE" => "Check the directory's permissions and free space."
+        "DEX_PARSE_FAILED" => "Use an APK with valid DEX files of version 035 through 040."
+        _ => "Correct the command arguments and retry."
+    }
+}
+
+priv fn string_arg(args: std.json.Value, key: str) -> Option<str> {
+    if args.get_view(key) is .Some(v) { v.as_str() } else { .None }
+}
+
+priv fn list_arg(args: std.json.Value, key: str) -> Vec<str> fails { churn.Failure } {
+    let out: Vec<str> = []
+    if args.get_view(key) is .Some(list) {
+        for i in 0..list.len() {
+            let text = if list.at_view(i) is .Some(v) { v.as_str() ?? "" } else { "" }
+            if text.trim() == "" { fail refuse("INVALID_ARGUMENT", "$key[$i] must be a non-empty string.") }
+            out.push(text)
+        }
+    }
+    out
+}
+
+priv fn int_arg(args: std.json.Value, key: str, otherwise: i64) -> i64 {
+    if args.get_view(key) is .Some(v) { v.as_i64() ?? otherwise } else { otherwise }
+}
+
+/// Resolves an input to a regular file reached without links, other than top-level system ones.
+priv fn input_file(path: str) -> str needs { std.sys.Fs } fails { churn.Failure } {
+    regular_file(path) catch {
+        Fail { message } => fail refuse("APK_NOT_FOUND", "APK '$path' $message")
+    }
+}
+
+/// An absolute path in an existing directory that is not itself a directory.
+priv fn output_file_path(path: str, name: str) -> str needs { std.sys.Fs } fails { churn.Failure } {
+    let parent = std.path.parent(path) catch { _ => "/" }
+    if !is_directory(parent) { fail refuse("INVALID_ARGUMENT", "The directory for $name '$path' does not exist.") }
+    if is_directory(path) { fail refuse("INVALID_ARGUMENT", "$name '$path' is a directory.") }
+    path.clone()
+}
+
+priv fn is_directory(path: str) -> bool needs { std.sys.Fs } {
+    let real = std.sys.Fs.resolve(path) catch { _ => return false }
+    let st = std.sys.Fs.stat(real) catch { _ => return false }
+    st.kind == .Dir
+}
+
+priv fn same_file(a: str, b: str) -> bool needs { std.sys.Fs } {
+    if a == b { return true }
+    let x = std.sys.Fs.resolve(a) catch { _ => return false }
+    let y = std.sys.Fs.resolve(b) catch { _ => return false }
+    if x == y { return true }
+    let p = std.sys.Fs.stat(x) catch { _ => return false }
+    let q = std.sys.Fs.stat(y) catch { _ => return false }
+    p.dev == q.dev && p.inode == q.inode && p.inode_hi == q.inode_hi
+}
+
+priv fn apk_options_zip() -> zip.Options {
+    zip.Options {
+        max_entry_bytes: 0x40000000, max_archive_bytes: 0x80000000, max_entries: 1000000, max_inflated_bytes: 0x100000000,
+        ..zip.Options.default()
+    }
+}
+
+priv fn open_apk(path: str) -> zip.Archive needs { std.sys.Fs } fails { churn.Failure } {
+    let raw = std.sys.Fs.read(path) catch {
+        std.sys.IoError { kind, .. } => fail unreadable(path, kind.message())
+    }
+    zip.Archive.from_bytes_with(raw, apk_options_zip()) catch { e => fail unreadable(path, "$e") }
+}
+
+/// Loads the DEX files Android would, in class-lookup order.
+priv fn load_apk(apk: ApkDex, move app: churn.App) -> churn.App needs { std.sys.Fs } fails { churn.Failure, dex.Bad } {
+    while apk.read(app.units.len() + 1)? is .Some(raw) {
+        let number = app.units.len() + 1
+        let unit = churn.Unit.read(if number == 1 { "classes.dex" } else { "classes$number.dex" }, move raw, mut app.symbols)?
+        app.add(move unit)
+    }
+    if app.units.len() == 0 { fail refuse("NO_DEX_FOUND", "'${apk.path}' has no top-level classes.dex.") }
+    app
+}
+
+/// Adds the DEX files `load_apk` would load to a hook comparison, holding one at a time.
+priv fn scan_apk(path: str, churned: bool, mut diff: churn.HookDiff) -> () needs { std.sys.Fs } fails { churn.Failure, dex.Bad } {
+    let apk = ApkDex.open(path)?
+    let number: u64 = 1
+    while apk.read(number)? is .Some(raw) {
+        if churned { diff.add_churned(raw)? } else { diff.add_baseline(raw)? }
+        number = number + 1
+    }
+    if number == 1 { fail refuse("NO_DEX_FOUND", "'$path' has no top-level classes.dex.") }
+}
+
+/// `classes.dex`, or `classesN.dex` for N of at least 2 without leading zeros.
+priv fn is_dex_entry(name: str) -> bool {
+    if !name.starts_with("classes") || !name.ends_with(".dex") { return false }
+    let digits = name["classes".len()..name.len() - ".dex".len()].clone()
+    if digits == "" { return true }
+    if digits.starts_with("0") || digits.starts_with("+") || digits == "1" { return false }
+    (parse_int(digits, 10) ?? 0) > 0
+}
+
+/// Writes `source` with `units` in place of its DEX files.
+priv fn write_apk(move source: zip.Archive, move units: Vec<churn.Unit>, path: str) -> () needs { std.sys.Fs } fails { churn.Failure } {
+    let out = zip.Archive.new()
+    try {
+        for e in move source.into_entries() {
+            if !e.path.ends_with("/") && !is_dex_entry(e.path) { out.put_entry(move e)? }
+        }
+        for u in move units {
+            let raw = std.mem.take(mut u.raw)
+            out.put_entry(zip.Entry {
+                path: u.name.clone(), method: .Stored, crc32: std.hash.crc32(raw), uncompressed_size: raw.len(), raw_compressed: move raw,
+            })?
+        }
+    } catch { e => fail refuse("OUTPUT_NOT_WRITABLE", "Could not write '$path': $e") }
+    write_output(path, out.to_bytes())?
+}
+
+priv fn write_output(path: str, bytes: [u8]) -> () needs { std.sys.Fs } fails { churn.Failure } {
+    std.sys.Fs.write_atomic(path, bytes) catch {
+        std.sys.IoError { kind, .. } => fail refuse("OUTPUT_NOT_WRITABLE", "Could not write '$path': ${kind.message()}")
+    }
+}
+
+priv fn churn_apk(apk: str, args: std.json.Value) -> Done needs { std.sys.Fs } fails { churn.Failure, dex.Bad } {
+    let r = churn.ChurnRequest {
+        apk: apk.clone(), output: "", map: string_arg(args, "map"), modes: churn.parse_modes(list_arg(args, "modes")?)?, scopes: list_arg(args, "scopes")?,
+        seed: int_arg(args, "seed", 42), repack_to: string_arg(args, "repack_to"), touched_from: string_arg(args, "touched_from"),
+    }
+    if r.repack_to.is_some() && !listed(r.modes, "repack") { fail churn.invalid("repack_to requires the repack mode.") }
+    r.apk = input_file(apk)?
+    r.output = output_file_path(string_arg(args, "output") ?? "", "output")?
+    if r.map is .Some(m) { r.map = .Some(output_file_path(m, "map")?) }
+    if same_file(r.apk, r.output) { fail churn.invalid("The output must not be the input APK.") }
+    if r.map is .Some(m) {
+        if same_file(r.apk, m) || same_file(r.output, m) { fail churn.invalid("The map must not be the input or output APK.") }
+    }
+    if r.touched_from is .Some(t) {
+        let patched = input_file(t)?
+        if same_file(patched, r.apk) { fail churn.invalid("touched_from must be a patched copy, not the input APK.") }
+        let clash = same_file(patched, r.output)
+        if r.map is .Some(m) { clash = clash || same_file(patched, m) }
+        if clash { fail churn.invalid("The output and map must not be the touched_from APK.") }
+        r.touched_from = .Some(patched)
+    }
+
+    let source = ApkDex.open(r.apk)?
+    let app = load_apk(source, churn.App.new())?
+    let patched: Option<churn.App> = .None
+    if r.touched_from is .Some(t) { patched = .Some(load_apk(ApkDex.open(t)?, churn.App.sharing(app.symbols))?) }
+    let result = churn.run(move app, patched, r)?
+    let dex_files = result.units.len()
+    let rewritten: u64 = 0
+    for u in result.units { if u.changed { rewritten = rewritten + 1 } }
+    write_apk((move source).archive()?, std.mem.take(mut result.units), r.output)?
+    if r.map is .Some(m) { write_output(m, std.bytes.of_str(result.map))? }
+
+    let valid = result.unresolved == 0 && result.invalid_registers == 0
+    let counts = Args.new()
+    for c in result.counts { counts.int(c.name, c.value.to_i64()) }
+    let json = Args.new()
+    json.text("status", if valid { "OK" } else { "INVALID" })
+    json.text("apk", r.apk)
+    json.text("output", r.output)
+    json.json("map", optional_text(r.map))
+    json.int("seed", r.seed)
+    json.list("modes", result.modes)
+    json.list("scopes", result.scopes)
+    json.json("touched_from", optional_text(r.touched_from))
+    json.int("mutated_classes", result.mutated_classes.to_i64())
+    json.int("mutated_methods", result.mutated_methods.to_i64())
+    json.json("counts", counts.encode())
+    json.int("dex_files", dex_files.to_i64())
+    json.int("rewritten_dex_files", rewritten.to_i64())
+    json.int("unresolved_references", result.unresolved.to_i64())
+    json.list("unresolved_samples", result.samples)
+    json.int("invalid_registers", result.invalid_registers.to_i64())
+
+    let text = if valid { "" } else { "FAILED: " }
+    text.push("churned ${result.mutated_classes} class(es), ${result.mutated_methods} method(s) with ${std.text.join(result.modes, "+")}")
+    text.push(" (seed ${r.seed}, scope ${std.text.join(result.scopes, ",")}")
+    if r.touched_from is .Some(t) { text.push(", touched from $t") }
+    text.push(")\n  ")
+    text.push(std.text.join(["${c.name}=${c.value}" for c in result.counts], ", "))
+    text.push("\n  unresolved references: ${result.unresolved}, invalid registers: ${result.invalid_registers}\n")
+    for s in result.samples { text.push("    $s\n") }
+    text.push("  output: ${r.output} ($rewritten of $dex_files dex rewritten, unsigned)\n")
+    if r.map is .Some(m) { text.push("  map: $m\n") }
+    text.push("  ")
+    Done { json: without_suffix(json.encode(), "}"), text }
+}
+
+priv fn optional_text(value: Option<str>) -> str {
+    if value is .Some(v) { std.json.encode<str>(v) } else { "null" }
+}
+
+priv fn diff_hooks(args: std.json.Value) -> Done needs { std.sys.Fs } fails { churn.Failure, dex.Bad } {
+    let baseline = input_file(string_arg(args, "baseline_apk") ?? "")?
+    let churned = input_file(string_arg(args, "churned_apk") ?? "")?
+    let map_path = input_file(string_arg(args, "map") ?? "")?
+    let map_text = std.sys.Fs.read_text(map_path) catch {
+        std.sys.IoError { kind, .. } => fail refuse("INVALID_CHURN_MAP", "Cannot use churn map '$map_path': ${kind.message()}.")
+        std.Malformed { .. } => fail refuse("INVALID_CHURN_MAP", "Cannot use churn map '$map_path': it is not valid JSON.")
+    }
+    // Problems with the APKs are reported before those with the map, and that before the filters.
+    let listed = try list_arg(args, "exclude_hooks")
+    let excluded: Vec<str> = if listed is .Ok(xs) { xs.clone() } else { [] }
+    let diff = churn.HookDiff.new(churn.DiffRequest {
+        baseline_apk: baseline.clone(), churned_apk: churned.clone(), hook_prefix: string_arg(args, "hook_prefix") ?? DEFAULT_HOOK_PREFIX.clone(),
+        excluded, limit: int_arg(args, "limit", 100).to_u64(),
+    }, churn.Symbols.new())
+    scan_apk(baseline, false, mut diff)?
+    let map = try churn.decode_map(map_text, map_path, mut diff.symbols)
+    if map is .Ok(m) { diff.use_map(m) }
+    scan_apk(churned, true, mut diff)?
+    let _ = (move map)?
+    let _ = (move listed)?
+    let result = churn.HookDiff.finish(move diff)?
+    Done { json: result.json.clone(), text: result.text.clone() }
+}

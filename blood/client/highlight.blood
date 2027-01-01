@@ -1,0 +1,276 @@
+namespace dexscope
+
+priv const RESET: str = "\u{1b}[0m"
+priv const DIRECTIVE: str = "\u{1b}[36m"
+priv const OPCODE: str = "\u{1b}[32m"
+priv const STRING: str = "\u{1b}[33m"
+priv const DESCRIPTOR: str = "\u{1b}[35m"
+priv const REGISTER: str = "\u{1b}[34m"
+priv const LABEL: str = "\u{1b}[96m"
+priv const NUMBER: str = "\u{1b}[31m"
+priv const COMMENT: str = "\u{1b}[90m"
+
+// Byte classes. Bytes of non-ASCII characters have none and take the decoding path.
+priv const SPACE: u8 = 1
+priv const IDENT: u8 = 2
+priv const DIGIT: u8 = 4
+priv const HEX: u8 = 8
+/// May start a token. Everything else is copied through in runs.
+priv const START: u8 = 16
+
+priv const CLASSES: [u8; 256] = classes()
+
+priv fn classes() -> [u8; 256] {
+    let t: [u8; 256] = [0u8; 256]
+    for i in 9..14u64 { t[i] = SPACE }
+    t[32] = SPACE
+    for i in 0..26u64 {
+        t[65 + i] = IDENT
+        t[97 + i] = IDENT
+    }
+    for i in 0..6u64 {
+        t[65 + i] = IDENT | HEX
+        t[97 + i] = IDENT | HEX
+    }
+    for i in 48..58u64 { t[i] = IDENT | DIGIT | HEX | START }
+    for c in b"_$" { t[c.to_u64()] = IDENT }
+    for c in b"#\"'.:[-+" { t[c.to_u64()] = START }
+    for c in b"Lvp" { t[c.to_u64()] = IDENT | START }
+    t
+}
+
+priv fn has(b: u8, class: u8) -> bool { (CLASSES[b.to_u64()] & class) != 0 }
+
+/// Length of the character at `i` when it is in `class` (`SPACE` or `IDENT`), else zero.
+@inline
+priv fn char_in(b: [u8], i: u64, class: u8) -> u64 {
+    if b[i] < 0x80 { if has(b[i], class) { 1 } else { 0 } } else { wide_char_in(b, i, class) }
+}
+
+@cold
+priv fn wide_char_in(b: [u8], i: u64, class: u8) -> u64 {
+    let len: u64 = if b[i] >= 0xf0 { 4 } else if b[i] >= 0xe0 { 3 } else { 2 }
+    let c = std.text.decode_char(std.text.from_utf8_lossy(b[i..i + len]), 0).c
+    let found = if class == SPACE { std.text.is_whitespace(c) } else { std.text.is_alphanumeric(c) }
+    if found { len } else { 0 }
+}
+
+priv fn follows_ident(b: [u8], i: u64) -> bool {
+    if i == 0 { return false }
+    let start = i - 1
+    while (b[start] & 0xc0) == 0x80 { start = start - 1 }
+    char_in(b, start, IDENT) > 0
+}
+
+/// Colors a smali listing for a terminal.
+pub fn highlight(source: str) -> std.bytes.Bytes {
+    let b: [u8] = source
+    let out = std.bytes.Bytes.with_capacity(b.len() + b.len() / 2)
+    let in_method = false
+    let start: u64 = 0
+    while start < b.len() {
+        let end = std.bytes.find_byte(b, start, b.len(), '\n')
+        let line = b[start..end]
+        let first = spaces_end(line, 0)
+        let first_end = word_end(line, first)
+        let word = line[first..first_end]
+        let opcode = in_method && word.len() > 0 && word[0] != '.' && word[0] != ':' && word[0] != '#'
+        if opcode {
+            out.push_bytes(line[0..first])
+            put_colored(mut out, line[first..first_end], OPCODE)
+            put_text(mut out, line, first_end)
+        } else {
+            put_text(mut out, line, 0)
+        }
+        if end < b.len() { out.push_byte('\n') }
+        if word.len() > 0 && word[0] == '.' {
+            if std.bytes.eq(word, b".method") { in_method = true }
+            if std.bytes.eq(word, b".end") {
+                let next = spaces_end(line, first_end)
+                if std.bytes.eq(line[next..word_end(line, next)], b"method") { in_method = false }
+            }
+        }
+        start = end + 1
+    }
+    out
+}
+
+priv fn put_colored(mut out: std.bytes.Bytes, text: [u8], color: str) {
+    out.push_str(color)
+    out.push_bytes(text)
+    out.push_str(RESET)
+}
+
+priv fn spaces_end(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len() {
+        let n = char_in(b, i, SPACE)
+        if n == 0 { break }
+        i = i + n
+    }
+    i
+}
+
+/// The next space from `from`, or the end.
+priv fn word_end(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len() && char_in(b, i, SPACE) == 0 { i = i + 1 + continuation(b, i + 1) }
+    i
+}
+
+/// How many UTF-8 continuation bytes start at `i`.
+priv fn continuation(b: [u8], i: u64) -> u64 {
+    let end = i
+    while end < b.len() && (b[end] & 0xc0) == 0x80 { end = end + 1 }
+    end - i
+}
+
+/// Appends `line` from `from` on, coloring its tokens.
+priv fn put_text(mut out: std.bytes.Bytes, line: [u8], from: u64) {
+    // `line[plain..i]` is waiting to be copied.
+    let plain = from
+    let i = from
+    while i < line.len() {
+        let c = line[i]
+        if !has(c, START) {
+            i = i + 1
+            continue
+        }
+        let color = NUMBER
+        let end = i
+        match c {
+            '#' => {
+                color = COMMENT
+                end = line.len()
+            }
+            '"' | '\'' => {
+                color = STRING
+                end = quoted_end(line, i)
+            }
+            ':' => {
+                color = LABEL
+                end = run_end(line, i + 1, '-', '.')
+                if end == i + 1 { end = i }
+            }
+            '[' | 'L' => {
+                color = DESCRIPTOR
+                end = descriptor_end(line, i)
+            }
+            'v' | 'p' => {
+                color = REGISTER
+                if i + 1 < line.len() && has(line[i + 1], DIGIT) && !follows_ident(line, i) { end = register_end(line, i) }
+            }
+            '.' => {
+                if starts_directive(line, i + 1) {
+                    color = DIRECTIVE
+                    end = run_end(line, i + 1, '-', '-')
+                } else if i + 1 < line.len() && has(line[i + 1], DIGIT) {
+                    end = number_end(line, i)
+                }
+            }
+            '-' | '+' => { if i + 1 < line.len() && has(line[i + 1], DIGIT) { end = number_end(line, i) } }
+            _ => end = number_end(line, i)
+        }
+        if end == i {
+            i = i + 1
+        } else {
+            out.push_bytes(line[plain..i])
+            put_colored(mut out, line[i..end], color)
+            i = end
+            plain = end
+        }
+    }
+    out.push_bytes(line[plain..line.len()])
+}
+
+priv fn starts_directive(line: [u8], i: u64) -> bool {
+    if i >= line.len() { return false }
+    if line[i] < 0x80 { return std.text.is_ascii_alpha(line[i]) }
+    let len: u64 = if line[i] >= 0xf0 { 4 } else if line[i] >= 0xe0 { 3 } else { 2 }
+    std.text.is_alphabetic(std.text.decode_char(std.text.from_utf8_lossy(line[i..i + len]), 0).c)
+}
+
+/// The end of a run of identifier characters, `x`, and `y`.
+priv fn run_end(line: [u8], from: u64, x: u8, y: u8) -> u64 {
+    let i = from
+    while i < line.len() {
+        let n = if line[i] == x || line[i] == y { 1 } else { char_in(line, i, IDENT) }
+        if n == 0 { break }
+        i = i + n
+    }
+    i
+}
+
+priv fn quoted_end(line: [u8], start: u64) -> u64 {
+    let i = start + 1
+    while i < line.len() {
+        if line[i] == '\\' { i = i + 2 } else if line[i] == line[start] { return i + 1 } else { i = i + 1 }
+    }
+    line.len()
+}
+
+// The scanners below return `start` when there is no such token.
+
+priv fn descriptor_end(line: [u8], start: u64) -> u64 {
+    let i = start
+    while i < line.len() && line[i] == '[' { i = i + 1 }
+    if i == line.len() { return start }
+    match line[i] {
+        'V' | 'Z' | 'B' | 'S' | 'C' | 'I' | 'J' | 'F' | 'D' => return i + 1
+        'L' => {}
+        _ => return start
+    }
+    let name = i + 1
+    i = name
+    while i < line.len() && line[i] != ';' {
+        if char_in(line, i, SPACE) > 0 { return start }
+        i = i + 1 + continuation(line, i + 1)
+    }
+    if i > name && i < line.len() { i + 1 } else { start }
+}
+
+priv fn digits_end(line: [u8], start: u64) -> u64 {
+    let i = start
+    while i < line.len() && has(line[i], DIGIT) { i = i + 1 }
+    i
+}
+
+/// `end`, unless an identifier continues there.
+priv fn bounded(line: [u8], start: u64, end: u64) -> u64 {
+    if end < line.len() && char_in(line, end, IDENT) > 0 { start } else { end }
+}
+
+priv fn register_end(line: [u8], start: u64) -> u64 { bounded(line, start, digits_end(line, start + 1)) }
+
+priv fn number_end(line: [u8], start: u64) -> u64 {
+    let i = start
+    if line[i] == '-' || line[i] == '+' { i = i + 1 }
+    if i + 1 < line.len() && line[i] == '0' && (line[i + 1] | 0x20) == 'x' {
+        let digits = i + 2
+        i = digits
+        while i < line.len() && has(line[i], HEX) { i = i + 1 }
+        if i == digits { return start }
+        if i < line.len() && (line[i] | 0x20) == 'l' { i = i + 1 }
+        return bounded(line, start, i)
+    }
+    let whole = digits_end(line, i)
+    let found = whole > i
+    i = whole
+    if i < line.len() && line[i] == '.' {
+        let fraction = digits_end(line, i + 1)
+        found = found || fraction > i + 1
+        i = fraction
+    }
+    if !found { return start }
+    if i < line.len() && (line[i] | 0x20) == 'e' {
+        let digits = i + 1
+        if digits < line.len() && (line[digits] == '-' || line[digits] == '+') { digits = digits + 1 }
+        let end = digits_end(line, digits)
+        if end > digits { i = end }
+    }
+    if i < line.len() {
+        let suffix = line[i] | 0x20
+        if suffix == 'f' || suffix == 'd' || suffix == 'l' { i = i + 1 }
+    }
+    bounded(line, start, i)
+}

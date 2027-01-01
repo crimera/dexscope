@@ -1,0 +1,58 @@
+namespace server
+
+/// How sure a pair is. `tests/map_precision.py` measures how often each level is right.
+@derive(Copy, Eq)
+pub enum MapLevel { Certain, Likely, Unsure }
+
+pub fn MapLevel.wire(l: MapLevel) -> str { match l { .Certain => "certain", .Likely => "likely", .Unsure => "not_sure" } }
+pub fn MapLevel.shown(l: MapLevel) -> str { if l == .Unsure { "not sure" } else { l.wire() } }
+
+/// How sure a pair of classes is. The limits come from pairs whose real partner is known. Most wrong pairs are classes
+/// that look like several others, so these need more places that agree.
+pub fn PairFacts.level(f: PairFacts) -> MapLevel {
+    let votes = f.strong + f.weak
+    let support = f.strong * 3 + f.weak
+    let alone = f.family == 1
+    match f.source {
+        .KeptName | .NameAndFields | .Name => {
+            let named = f.source != .KeptName
+            if f.likeness < 25 && votes == 0 && f.weight >= 8 { return if named { .Likely } else { .Unsure } }
+            return if f.against <= votes + 2 && (f.likeness >= 50 || votes > 0 || named) { .Certain } else { .Likely }
+        }
+        _ => {}
+    }
+    if f.renamed && f.source == .Likeness { return .Unsure }
+    if f.moved && !(f.same_shape && alone) { return if support >= 6 && f.source != .Likeness && f.against <= votes { .Likely } else { .Unsure } }
+    if f.wrong > f.right { return .Unsure }
+    if f.source == .Likeness {
+        if f.score < 0.35 || (f.rivals > 0 && votes == 0) || (f.against > votes && f.score < 0.6) { return .Unsure }
+        return if support >= 6 && f.against == 0 && alone && f.rivals == 0 && f.score >= 0.5 && f.wrong == 0 { .Certain } else { .Likely }
+    }
+    if f.against > votes { return if alone && f.likeness >= 70 { .Likely } else { .Unsure } }
+    if f.source == .Shape { return if votes > 0 && f.against == 0 && alone { .Certain } else { .Likely } }
+    if f.likeness < 50 { return if support >= 6 { .Likely } else { .Unsure } }
+    let calm = f.against * 4 <= votes && f.wrong * 4 <= f.right && f.rivals == 0 && !f.renamed
+    if !calm { return if support >= 3 || f.same_shape { .Likely } else { .Unsure } }
+    if f.same_color { return if (f.shape_twins == 1 && (f.weight >= 12 || votes > 0)) || support >= 3 { .Certain } else { .Likely } }
+    if f.likeness < 80 { return if support >= 9 && alone { .Certain } else if support >= 3 { .Likely } else { .Unsure } }
+    if support >= 9 || (alone && support >= 4) || (alone && f.same_shape && votes > 0) { .Certain } else { .Likely }
+}
+
+priv fn plural(n: u64, what: str) -> str { if n == 1 { "1 $what" } else { "$n ${what}${if what.ends_with("s") { "es" } else { "s" }}" } }
+
+/// What speaks for a pair, in a few words.
+pub fn PairFacts.reason(f: PairFacts) -> str {
+    let votes = (f.strong + f.weak).to_u64()
+    let code = if f.same_shape { "same code" } else { "${f.likeness}% same code" }
+    let parts: Vec<str> = match f.source {
+        .KeptName => ["kept its name", code]
+        .NameAndFields => ["same name and fields"]
+        .Name => ["same name", code]
+        .Code | .Shape => [if f.shape_twins == 1 { "same code, found once in both" } else { "same code and references" }]
+        .Place => [code]
+        .Likeness => ["${(f.score * 100.0).to_u32()}% alike, next ${(f.next * 100.0).to_u32()}%"]
+    }
+    if votes > 0 && f.source != .KeptName && f.source != .NameAndFields { parts.push("same place in ${plural(votes, "class")}") }
+    if f.against > 0 && f.level() != .Certain { parts.push("${plural(f.against.to_u64(), "class")} against it") }
+    std.text.join(parts, ", ")
+}

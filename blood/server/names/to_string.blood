@@ -1,0 +1,161 @@
+namespace server
+
+// What the text of a class's own `toString` says: the class's name, and a label for each field it prints.
+
+/// The most pieces one text is taken apart into.
+priv const MAX_TEXT_PIECES: u64 = 4000
+priv const MAX_TEXT_NESTING: u64 = 8
+
+/// The form of a text: `Name(a=..)`, `Name{a=..}` or `Name[a=..]`, or only `Name`.
+@derive(Copy, Eq)
+priv enum Shape { Parens, Braces, Constant }
+
+/// A label in front of the value of a field. `how` is as in `Val`.
+priv struct Labelled { field: Val, label: str }
+
+priv struct Printed { name: Option<(str, Shape)>, labels: Vec<Labelled> }
+
+/// A `toString` text, taken apart. `literal` is what came after the last value.
+priv struct Reader { start: Option<(str, Shape)>, started: bool, literal: std.bytes.Bytes, labels: Vec<Labelled>, pieces: u64 }
+
+/// Where the identifier characters, dots and dollar signs at the start end.
+priv fn name_end(text: [u8]) -> u64 {
+    let n: u64 = 0
+    while n < text.len() && (std.text.is_ascii_alnum(text[n]) || text[n] == '_' || text[n] == '$' || text[n] == '.') { n = n + 1 }
+    n
+}
+
+/// The name at the start of a text. `whole` says that nothing follows the text.
+priv fn name_at_start(text: [u8], whole: bool) -> Option<(str, Shape)> {
+    let end = name_end(text)
+    if end == 0 || text[0] < 'A' || text[0] > 'Z' { return .None }
+    let name = view.text(text[0..end])
+    if end == text.len() { return if whole { .Some((name, .Constant)) } else { .None } }
+    let at = if text[end] == ' ' && end + 1 < text.len() { end + 1 } else { end }
+    match text[at] {
+        '(' => .Some((name, .Parens))
+        '{' | '[' => .Some((name, .Braces))
+        _ => .None
+    }
+}
+
+/// The label that a text ends with: `, label=` or `, label: `, maybe with a quote or bracket that opens the value.
+priv fn label_at_end(text: [u8]) -> Option<str> {
+    let end = text.len()
+    if end > 0 {
+        let b = text[end - 1]
+        if b == '\'' || b == '"' || b == '[' || b == '{' || b == '(' { end = end - 1 }
+    }
+    let colon = false
+    if end > 0 && text[end - 1] == '=' { end = end - 1 } else {
+        colon = true
+        if end > 0 && text[end - 1] == ' ' { end = end - 1 }
+        if end == 0 || text[end - 1] != ':' { return .None }
+        end = end - 1
+    }
+    let from = end
+    while from > 0 && (std.text.is_ascii_alnum(text[from - 1]) || text[from - 1] == '_') { from = from - 1 }
+    if from == end || (text[from] >= '0' && text[from] <= '9') { return .None }
+    if from > 0 {
+        let b = text[from - 1]
+        if !(b == ' ' || b == ',' || b == '(' || b == '{' || b == '[' || b == ';' || b == '|' || b == '\n' || b == '\t') { return .None }
+        // `Number of zeros: ` is a sentence and not a label.
+        if colon && b == ' ' && from > 1 && std.text.is_ascii_alnum(text[from - 2]) { return .None }
+    }
+    .Some(view.text(text[from..end]))
+}
+
+priv fn Reader.value(mut r: Reader, x: Val) {
+    r.start_with(false)
+    if x.kind == .Field { if label_at_end(r.literal) is .Some(label) { r.labels.push(Labelled { field: x, label }) } }
+    r.literal.clear()
+}
+
+priv fn Reader.start_with(mut r: Reader, whole: bool) {
+    if r.started { return }
+    r.started = true
+    r.start = name_at_start(r.literal, whole)
+}
+
+priv fn Reader.read(mut r: Reader, a: Apk, w: Walk, last: u32, nesting: u64) {
+    for x in w.pieces(0, last) {
+        r.pieces = r.pieces + 1
+        if r.pieces > MAX_TEXT_PIECES { return }
+        match x.kind {
+            .Text => r.literal.push_bytes(text_bytes(a, x))
+            .Char => if x.id < 0x80 { r.literal.push_byte(x.id.to_u8()) } else { r.literal.push_byte('?') }
+            .Break => {
+                r.start_with(false)
+                r.literal.clear()
+            }
+            .Done => {
+                let whole_field: Option<Val> = if r.started || r.literal.len() > 0 { printed_object(a, w, x.id) } else { .None }
+                if whole_field is .Some(field) { r.value(field) } else if nesting < MAX_TEXT_NESTING { r.read(a, w, x.id, nesting + 1) } else {
+                    r.value(UNKNOWN)
+                }
+            }
+            _ => r.value(x)
+        }
+    }
+}
+
+/// A text inside another one that is an object of its own, such as `UserId(value=1)`: its labels are not for this class.
+/// Returns the one field it is made from, or an unknown value.
+priv fn printed_object(a: Apk, w: Walk, last: u32) -> Option<Val> {
+    let pieces = w.pieces(0, last)
+    if pieces.len() == 0 { return .None }
+    let named = pieces[0].kind == .Clash || (pieces[0].kind == .Text && name_at_start(text_bytes(a, pieces[0]), false).is_some())
+    let deep = false
+    for p in pieces { if p.kind == .Field && p.how == DEEP { deep = true } }
+    if !named && !deep { return .None }
+    let field = only_field(pieces)
+    .Some(if field.kind == .Field { Val { how: THROUGH, ..field } } else { UNKNOWN })
+}
+
+/// The text that `toString`, the method `m` of class `c`, returns. None when it cannot be followed.
+priv fn read_to_string(a: Apk, c: ClassRef, m: view.Member) -> Option<Printed> {
+    let w = Walk.new(c, false)
+    let .Some(end) = w.body(a, c.entry.to_u64(), m.code, [bare(.This, 0)], [], 0) else { return .None }
+    if w.failed { return .None }
+    let last = w.chain(end.value)
+    let r = Reader { start: .None, started: false, literal: std.bytes.Bytes.new(), labels: [], pieces: 0 }
+    r.read(a, w, last, 0)
+    if r.pieces > MAX_TEXT_PIECES { return .None }
+    r.start_with(true)
+    .Some(Printed { name: r.start.clone(), labels: std.mem.take(mut r.labels) })
+}
+
+/// The last part of a printed or full name.
+priv fn simple_name(name: str) -> str {
+    let from: u64 = 0
+    for i in 0..name.len() {
+        if (name.byte(i) == '.' || name.byte(i) == '$') && i + 1 < name.len() { from = i + 1 }
+    }
+    name[from..name.len()].clone()
+}
+
+priv fn is_upper(b: u8) -> bool { b >= 'A' && b <= 'Z' }
+
+priv fn has_lowercase(text: [u8]) -> bool {
+    for b in text { if b >= 'a' && b <= 'z' { return true } }
+    false
+}
+
+/// What a class is like that prints a name: whether it has fields, prints any or all of them, and has its own `equals`
+/// and `hashCode`.
+@derive(Copy)
+priv struct PrintedClass { fields: bool, some: bool, all: bool, equality: bool }
+
+/// How much a printed name is worth, or none when it is not used.
+priv fn printed_confidence(name: str, shape: Shape, c: PrintedClass) -> Option<Confidence> {
+    if name.len() < 3 || !is_upper(simple_name(name).byte(0)) || name.ends_with(".") { return .None }
+    // Moshi's adapters print the class they are for.
+    if name == "GeneratedJsonAdapter" { return .None }
+    // A data object.
+    if shape == .Constant { return if !c.fields && c.equality && has_lowercase(name) { .Some(.High) } else { .None } }
+    // Free text written by hand. About a third of these names are wrong.
+    if !c.some && !c.equality { return .None }
+    if !c.all { return .Some(.Low) }
+    if shape == .Braces { return .Some(.Medium) }
+    .Some(if c.equality { .High } else { .Low })
+}

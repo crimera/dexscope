@@ -1,0 +1,4 @@
+namespace server
+
+/// What every command can reach. Shared by all connections.
+pub struct Ctx { pub repo: Repository, pub socket: str }

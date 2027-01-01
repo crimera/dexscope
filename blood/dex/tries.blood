@@ -1,0 +1,167 @@
+namespace dex
+
+/// A code range and what it catches, in order. The catch-all has type `NO_INDEX`.
+priv struct Range { start: u32, end: u32, catches: Vec<Catch> }
+
+priv struct TryList { tries: Vec<Try>, handlers: Vec<Handler> }
+
+/// True when two old type indices name one type in the new pool.
+priv fn same_type(types: [u32], a: u32, b: u32) -> bool {
+    if a == b { return true }
+    if a == NO_INDEX || b == NO_INDEX || types.len() == 0 { return false }
+    types[a.to_u64()] == types[b.to_u64()]
+}
+
+priv fn same_catches(types: [u32], a: [Catch], b: [Catch]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i].addr != b[i].addr || !same_type(types, a[i].ty, b[i].ty) { return false } }
+    true
+}
+
+/// True when dexlib2 would write the tries as they are, which holds for most methods.
+priv fn tries_settled(code: Code, types: [u32]) -> bool fails { Bad } {
+    let end: u32 = 0
+    for i in 0..code.tries.len() {
+        let t = code.tries[i]
+        within(t.handler, code.handlers.len())?
+        let h = code.handlers[t.handler.to_u64()]
+        if t.count == 0 || t.start < end || h.catches.len() + (if h.catch_all == NO_INDEX { 0u64 } else { 1 }) == 0 { return false }
+        for k in 1..h.catches.len() {
+            for j in 0..k { if same_type(types, h.catches[j].ty, h.catches[k].ty) { return false } }
+        }
+        if i > 0 && t.start == end {
+            let before = code.handlers[code.tries[i - 1].handler.to_u64()]
+            if before.catch_all == h.catch_all && same_catches(types, before.catches, h.catches) { return false }
+        }
+        end = t.start + t.count.to_u32()
+    }
+    true
+}
+
+/// Rebuilds the tries as dexlib2's `TryListBuilder` does for every method it writes: overlaps are
+/// split, a type is caught once per range, and touching ranges with equal handlers become one.
+priv fn settle_tries(code: Code, types: [u32]) -> TryList fails { Bad } {
+    let ranges: Vec<Range> = []
+    for t in code.tries {
+        within(t.handler, code.handlers.len())?
+        let end = t.start + t.count.to_u32()
+        let h = code.handlers[t.handler.to_u64()]
+        for c in h.catches { add_catch(mut ranges, t.start, end, c, types)? }
+        if h.catch_all != NO_INDEX { add_catch(mut ranges, t.start, end, Catch { ty: NO_INDEX, addr: h.catch_all }, types)? }
+    }
+    let out = TryList { tries: [], handlers: [] }
+    // The range each handler came from, to share equal handlers.
+    let sources: Vec<u64> = []
+    let i: u64 = 0
+    while i < ranges.len() {
+        let end = ranges[i].end
+        let next = i + 1
+        while next < ranges.len() && ranges[next].start == end && same_catches(types, ranges[i].catches, ranges[next].catches) {
+            end = ranges[next].end
+            next = next + 1
+        }
+        let start = ranges[i].start
+        let count = end - start
+        if count > 0xffff { fail Bad { at: start.to_u64(), what: "try range too large" } }
+        let handler: u64 = 0
+        while handler < sources.len() && !same_catches(types, ranges[sources[handler]].catches, ranges[i].catches) { handler = handler + 1 }
+        if handler == sources.len() {
+            sources.push(i)
+            out.handlers.push(handler_of(ranges[i])?)
+        }
+        out.tries.push(Try { start, count: count.to_u16(), handler: handler.to_u32() })
+        i = next
+    }
+    out
+}
+
+priv fn handler_of(r: Range) -> Handler fails { Bad } {
+    let out = Handler { catches: [], catch_all: NO_INDEX }
+    for c in r.catches {
+        // Only overlapping tries get here, and a handler has no place for a type after its catch-all.
+        if out.catch_all != NO_INDEX { fail Bad { at: r.start.to_u64(), what: "overlapping tries catch a type after everything" } }
+        if c.ty == NO_INDEX { out.catch_all = c.addr } else { out.catches.push(c) }
+    }
+    out
+}
+
+/// Catches `c` in `start..end`, adding ranges for the parts that no earlier try covers.
+priv fn add_catch(mut ranges: Vec<Range>, start: u32, end: u32, c: Catch, types: [u32]) -> () fails { Bad } {
+    let at = first_range(mut ranges, start, end)
+    let last = last_range(mut ranges, at, end)?
+    let covered = start
+    while at <= last {
+        let next = ranges[at].start
+        if next > covered {
+            add_range(mut ranges, at, Range { start: covered, end: next, catches: [] })
+            last = last + 1
+        }
+        let known = false
+        for x in ranges[at].catches {
+            if !same_type(types, x.ty, c.ty) { continue }
+            if c.ty == NO_INDEX && x.addr != c.addr {
+                fail Bad { at: start.to_u64(), what: "overlapping tries catch everything in different places" }
+            }
+            known = true
+        }
+        // The first try to catch a type wins.
+        if !known { ranges[at].catches.push(c) }
+        covered = ranges[at].end
+        at = at + 1
+    }
+}
+
+/// The range that starts at `start`, split off or added when there is none.
+priv fn first_range(mut ranges: Vec<Range>, start: u32, end: u32) -> u64 {
+    for i in 0..ranges.len() {
+        let from = ranges[i].start
+        if start == from { return i }
+        if start > from && start < ranges[i].end {
+            split_range(mut ranges, i, start)
+            return i + 1
+        }
+        if start < from {
+            add_range(mut ranges, i, Range { start, end: std.num.min(end, from), catches: [] })
+            return i
+        }
+    }
+    ranges.push(Range { start, end, catches: [] })
+    ranges.len() - 1
+}
+
+/// The range that ends at `end`, looking from `first` on, split off or added when there is none.
+priv fn last_range(mut ranges: Vec<Range>, first: u64, end: u32) -> u64 fails { Bad } {
+    for i in first..ranges.len() {
+        let from = ranges[i].start
+        if end == ranges[i].end { return i }
+        if end > from && end < ranges[i].end {
+            split_range(mut ranges, i, end)
+            return i
+        }
+        if end <= from {
+            // dexlib2 crashes on this one.
+            if i == first { fail Bad { at: end.to_u64(), what: "empty try at the start of another" } }
+            let start = ranges[i - 1].end
+            add_range(mut ranges, i, Range { start, end, catches: [] })
+            return i
+        }
+    }
+    let start = ranges[ranges.len() - 1].end
+    ranges.push(Range { start, end, catches: [] })
+    ranges.len() - 1
+}
+
+priv fn split_range(mut ranges: Vec<Range>, i: u64, at: u32) {
+    let tail = Range { start: at, end: ranges[i].end, catches: ranges[i].catches.clone() }
+    ranges[i].end = at
+    add_range(mut ranges, i + 1, move tail)
+}
+
+priv fn add_range(mut ranges: Vec<Range>, i: u64, move r: Range) {
+    ranges.push(move r)
+    let at = ranges.len() - 1
+    while at > i {
+        ranges.swap(at, at - 1)
+        at = at - 1
+    }
+}

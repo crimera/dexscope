@@ -1,0 +1,95 @@
+namespace server
+
+/// A DEX file with static methods `m0()V`, `m1()V`, and so on, that have these bodies, in each class.
+pub fn dex_bytes(classes: [str], bodies: (u64) -> Vec<Vec<u16>> from { bodies }) -> Vec<u8> fails { dex.Bad } {
+    let d = dex.Dex {
+        version: 35, strings: [dex.mutf8("V")], types: [0], protos: [dex.Proto { shorty: 0, ret: 0, params: [] }], fields: [], methods: [],
+        handles: [], call_sites: [], classes: [],
+    }
+    let names: Vec<u32> = []
+    for i in 0..classes.len() {
+        let ty = d.types.len().to_u32()
+        d.types.push(d.strings.len().to_u32())
+        d.strings.push(dex.mutf8(classes[i]))
+        let class = dex.Class {
+            ty, flags: 1, super: dex.NO_INDEX, interfaces: [], source: dex.NO_INDEX, annotations: [], static_fields: [],
+            instance_fields: [], direct_methods: [], virtual_methods: [],
+        }
+        for insns in bodies(i) {
+            let k = class.direct_methods.len()
+            if k == names.len() {
+                names.push(d.strings.len().to_u32())
+                d.strings.push(dex.mutf8("m$k"))
+            }
+            let id = d.methods.len().to_u32()
+            d.methods.push(dex.MethodId { class: ty, proto: 0, name: names[k] })
+            let code = dex.Code { registers: 1, ins: 0, outs: 0, insns: insns.clone(), tries: [], handlers: [], debug: [] }
+            class.direct_methods.push(dex.Method { id, flags: 8, code: .Some(move code), annotations: [], param_annotations: [] })
+        }
+        d.classes.push(move class)
+    }
+    dex.write(d)?
+}
+
+/// Gives the last instruction of `m0` in class `index` another opcode.
+pub fn damage(mut bytes: Vec<u8>, index: u32, opcode: u8) -> () fails { dex.Bad, Failure } {
+    let v = view.open(bytes.view_of().to_vec())?
+    let code = v.code(class_methods(v, index)?[0].code)?
+    bytes[code.insns + (code.units.to_u64() - 1) * 2] = opcode
+}
+
+/// `Lp/c0000;`, `Lp/c0001;`, and so on.
+pub fn class_names(count: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..count { out.push("Lp/c${10000 + i};") }
+    out
+}
+
+priv fn grep_offsets(r: Repository, path: str, limit: u64) -> (Vec<str>, str, bool)
+needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+    r.with_apk(path) { a => try {
+        let request = GrepRequest {
+            prefix: "p/", class_filter: .None, method_name: .None, limit, pattern: compile_pattern("return-void", "")?,
+        }
+        let items: Vec<str> = []
+        let text = ""
+        let more = grep_classes(a, request, mut items, mut text)?
+        (move items, move text, more)
+    } }?
+}
+
+test "grep keeps the order and the limit whatever runs at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir)?
+        // A lone return at the end of 20 nops, twice in each class, which is several waves of chunks.
+        let body = Vec.filled<u16>(20, 0)
+        body.push(0x000e)
+        let bytes = dex_bytes(class_names(1500)) { _ => [body.clone(), body.clone()] }?
+        let path = dir.join("a.dex")?
+        std.sys.Fs.write(path, bytes)?
+        let repo = Repository.new(2, Limits { entries: 4096, classes: 1000000 })
+        defer Repository.close(move repo)
+        let (all, text, more) = grep_offsets(repo, path, 10000)?
+        assert all.len() == 3000 && !more
+        let lines = text.split("\n")
+        for i in 0..3000u64 {
+            assert lines[i] == "Lp/c${10000 + i / 2};->m${i % 2}()V @ 0x0014 [0014] (20) return-void"
+        }
+        for limit in [1u64, 2, 31, 32, 33, 1000, 2999, 3000] {
+            let (some, text, more) = grep_offsets(repo, path, limit)?
+            assert some.len() == limit && more == (limit < 3000)
+            assert std.text.join(lines[0..limit].to_vec(), "\n") == text
+        }
+        // An unknown opcode counts only when the search gets there.
+        for index in [1300u32, 1200] { damage(mut bytes, index, 0x3e)? }
+        let bad = dir.join("b.dex")?
+        std.sys.Fs.write(bad, bytes)?
+        let (some, _, cut) = grep_offsets(repo, bad, 2399)?
+        assert some.len() == 2399 && cut
+        for limit in [2400u64, 2401, 10000] {
+            let result = try grep_offsets(repo, bad, limit)
+            assert result is .Err(Failure { message, .. }) && message.contains("Lp/c11200;->m0()V")
+        }
+    }
+}

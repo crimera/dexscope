@@ -1,0 +1,395 @@
+namespace server
+
+priv const MAX_CONNECTIONS: u64 = 12
+priv const ANALYSIS_PERMITS: u64 = 4
+priv const MAX_REQUEST_LINE: u64 = 262144
+priv const MAX_RESPONSE_BYTES: u64 = 67108864
+priv const SECOND: u64 = 1000000000
+priv const IO_TIMEOUT: u64 = 30000000000
+
+/// Why the daemon could not start: the exit status and what to print.
+priv struct Refusal { code: u8, message: str }
+
+priv fn refuse(message: str) -> Refusal { Refusal { code: 1, message: message.clone() } }
+
+/// `idle` is in nanoseconds; none means the daemon never stops by itself.
+priv struct Options { socket: str, idle: Option<u64>, max_cached: u64 }
+
+/// What the connections share. `next` hands accepted sockets to the connection tasks.
+priv struct Daemon {
+    crew: Crew,
+    next: std.sync.Channel<std.os.Fd>,
+    connections: std.sync.Atomic<u64>,
+    active: std.sync.Atomic<u64>,
+    last_activity: std.sync.Atomic<u64>,
+    stopping: std.sync.Atomic<bool>,
+    waker: std.sys.Waker,
+}
+
+/// Runs the daemon until it is told to stop and returns the exit status.
+pub fn run(args: [str]) -> u8
+needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals,
+    std.sys.Stdio, std.sys.Unix, std.tasks.Tasks,
+} { run_with(args, { _ => }) }
+
+/// `run`, with a `fault` for the crash tests that sees the name of each command in the worker before it runs.
+pub fn run_with(args: [str], fault: fn(str) -> ()) -> u8
+needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals,
+    std.sys.Stdio, std.sys.Unix, std.tasks.Tasks,
+} {
+    try {
+        if args.len() == 4 && args[0] == WORKER_OPTION { return work(args[1..4], fault)? }
+        let options = parse_options(args)?
+        serve(options)?
+        0
+    } catch {
+        Refusal { code, message } => {
+            std.sys.Stdio.eprintln(message)
+            code
+        }
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("dexscope server: $path: ${kind.message()}")
+            1
+        }
+    }
+}
+
+priv fn parse_options(args: [str]) -> Options needs { std.sys.Env } fails { Refusal } {
+    let out = Options { socket: "", idle: .Some(30 * 60 * SECOND), max_cached: 0 }
+    let i: u64 = 0
+    while i < args.len() {
+        let option = args[i].clone()
+        i = i + 1
+        if option == "--persistent" {
+            out.idle = .None
+            continue
+        }
+        if !(option == "--socket" || option == "--idle-timeout" || option == "--max-cached-apks" || option == "--max-index-bytes") {
+            fail usage_error("unknown server option '$option'")
+        }
+        if i == args.len() { fail usage_error("$option requires a value") }
+        let value = args[i].clone()
+        i = i + 1
+        match option {
+            "--socket" => out.socket = value
+            "--max-cached-apks" => {
+                let count = whole_number(value) ?? 0
+                if count < 1 || count > MAX_CACHED_APKS { fail usage_error("$option must be between 1 and $MAX_CACHED_APKS") }
+                out.max_cached = count
+            }
+            _ => {
+                let count = whole_number(value) ?? 0
+                if count == 0 { fail usage_error("$option must be a positive integer") }
+                // There is no index to limit any more, but scripts still pass the option.
+                if option != "--max-index-bytes" {
+                    if count > std.u64.MAX / 60 { fail usage_error("$option is too large") }
+                    out.idle = .Some(std.num.min(count * 60, std.u64.MAX / SECOND) * SECOND)
+                }
+            }
+        }
+    }
+    if out.socket == "" { out.socket = default_socket() }
+    if out.max_cached == 0 {
+        out.max_cached = whole_number(std.sys.Env.var("DEXSCOPE_MAX_CACHED_APKS") ?? "") ?? 0
+        if out.max_cached < 1 || out.max_cached > MAX_CACHED_APKS { out.max_cached = DEFAULT_CACHED_APKS }
+    }
+    out
+}
+
+priv fn usage_error(message: str) -> Refusal { Refusal { code: 2, message: "dexscope server: $message" } }
+
+/// A decimal `u64`, as the options and environment variables take it.
+pub fn whole_number(text: str) -> Option<u64> {
+    let digits: str = if text.starts_with("+") { text[1..text.len()].clone() } else { text.clone() }
+    if digits == "" { return .None }
+    let total: u64 = 0
+    for i in 0..digits.len() {
+        let b = digits.byte(i)
+        if b < '0' || b > '9' { return .None }
+        let digit = (b - '0').to_u64()
+        if total > (std.u64.MAX - digit) / 10 { return .None }
+        total = total * 10 + digit
+    }
+    .Some(total)
+}
+
+priv fn default_socket() -> str needs { std.sys.Env } {
+    let configured = (std.sys.Env.var("DEXSCOPE_SOCKET") ?? "").trim()
+    if configured != "" { return configured }
+    let user = std.sys.Env.var("USER") ?? ""
+    if user.trim() == "" || user.contains("/") || user.contains("\\") { "/tmp/dexscope.sock" } else { "/tmp/dexscope-$user.sock" }
+}
+
+priv fn serve(options: Options) -> ()
+needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals,
+    std.sys.Stdio, std.sys.Unix, std.tasks.Tasks,
+} fails { Refusal, std.sys.IoError } {
+    let socket = options.socket.clone()
+    let lock = claim(socket)?
+    let listener = std.sys.Unix.listen_with_mode(socket, 128, 0o600) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Fs.close_quiet(move lock)
+            fail refuse("cannot bind $socket: ${kind.message()}")
+        }
+    }
+    defer std.sys.Fs.close_quiet(move lock)
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let bound = std.sys.Fs.lstat(socket)?
+    let signals = std.sys.Signals.open([.Int, .Term, .Hup])?
+    defer std.sys.Signals.close(move signals)?
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller)?
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    if std.sys.Signals.poll_fd(signals) is .Some(fd) {
+        std.sys.Poll.register_fd(mut poller, fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    }
+    let waker = poller.waker(std.sys.Token { raw: 2 })?
+    let d = Daemon {
+        crew: Crew.new(socket, options.max_cached),
+        next: std.sync.Channel.new<std.os.Fd>(MAX_CONNECTIONS),
+        connections: std.sync.Atomic.new(0u64), active: std.sync.Atomic.new(0u64),
+        last_activity: std.sync.Atomic.new(std.sys.Clock.now()), stopping: std.sync.Atomic.new(false),
+        waker: move waker,
+    }
+    std.sys.Stdio.eprintln("Dexscope native daemon listening on $socket")
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        tasks.push_linear(fork { keeper_task(d.crew) })
+        for _ in 0..MAX_CONNECTIONS { tasks.push_linear(fork { connection_task(d) }) }
+        accept_loop(d, listener, signals, mut poller, options.idle)
+        // Requests still running are abandoned: an analysis cannot be interrupted, and the caller asked to stop.
+        if (try std.sys.Fs.lstat(socket)) is .Ok(st) { if st.inode == bound.inode { let _ = try std.sys.Fs.remove(socket) } }
+        d.crew.dismiss()
+        std.sys.Process.exit(0)
+        Vec.drain_with(move tasks) { move t => std.tasks.Task.cancel(move t) }
+    }
+    close_daemon(move d)
+}
+
+priv fn close_daemon(move d: Daemon) needs { std.sys.Net, std.sys.Process } {
+    let Daemon { crew, next, waker, .. } = move d
+    std.sys.Waker.release(move waker)
+    std.sync.Channel.close_drain(move next) { move fd => std.sys.Net.close_quiet(move fd) }
+    Crew.close(move crew)
+}
+
+priv fn accept_loop(d: Daemon, listener: std.os.Fd, signals: std.sys.SignalWatcher, mut poller: std.sys.Poller, idle: Option<u64>)
+needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.Unix } {
+    let events: Vec<std.sys.PollEvent> = []
+    let period = std.num.min(idle ?? 60 * SECOND, 60 * SECOND)
+    while !d.stopping.load(.SeqCst) {
+        events.clear()
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(period)) catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("UNIX socket accept failed: ${kind.message()}")
+                return
+            }
+        }
+        if (try std.sys.Signals.try_recv(signals)) is .Ok(.Some(_)) { return }
+        if idle is .Some(limit) {
+            let quiet = std.sys.Clock.now() - std.num.min(d.last_activity.load(.SeqCst), std.sys.Clock.now())
+            if d.active.load(.SeqCst) == 0 && quiet >= limit {
+                std.sys.Stdio.eprintln("Dexscope native daemon idle timeout reached; shutting down")
+                return
+            }
+        }
+        while !d.stopping.load(.SeqCst) {
+            let client = std.sys.Unix.accept(listener) catch { std.sys.IoError { .. } => break }
+            if d.connections.fetch_add(1, .SeqCst) >= MAX_CONNECTIONS {
+                d.connections.fetch_sub(1, .SeqCst)
+                std.sys.Net.close_quiet(move client)
+                continue
+            }
+            // There is a task per connection slot, so the channel never fills up.
+            match d.next.send(move client) {
+                .Ok(_) => {}
+                .Err(.Closed { item }) | .Err(.Full { item }) => std.sys.Net.close_quiet(move item)
+            }
+        }
+    }
+}
+
+priv fn connection_task(d: Daemon)
+needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio,
+} {
+    let link = Link.new()
+    defer Link.close(move link)
+    while true {
+        let client = d.next.recv() catch { std.sync.ChannelClosed { .. } => return }
+        // A connection that breaks concerns only its client.
+        let _ = try serve_connection(d, mut link, client)
+        // The slot is free before the client sees the end, so one that connects again at once gets in.
+        d.connections.fetch_sub(1, .SeqCst)
+        std.sys.Net.close_quiet(move client)
+    }
+}
+
+/// Waits until `poller`'s only descriptor is ready.
+priv fn ready(mut poller: std.sys.Poller) -> () needs { std.sys.Poll } fails { std.sys.IoError } {
+    let events: Vec<std.sys.PollEvent> = []
+    if std.sys.Poll.wait(mut poller, mut events, .Some(IO_TIMEOUT))? == 0 { fail std.sys.IoError { path: "", kind: .TimedOut } }
+}
+
+/// Serves request lines until the client is done, breaks a limit, or asks for a shutdown.
+priv fn serve_connection(d: Daemon, mut link: Link, client: std.os.Fd) -> ()
+needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio,
+} fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(client, true)?
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller)?
+    std.sys.Poll.register_fd(mut poller, client.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    let pending = std.bytes.Bytes.new()
+    let open = true
+    while true {
+        let scanned: u64 = 0
+        let end = pending.len()
+        while true {
+            end = std.bytes.find_byte(pending, scanned, pending.len(), '\n')
+            if end < pending.len() || !open || pending.len() > MAX_REQUEST_LINE { break }
+            scanned = pending.len()
+            ready(mut poller)?
+            let got = std.sys.Net.recv_upto(client, mut pending, 65536) catch {
+                std.sys.IoError { kind, path } => {
+                    if kind != .WouldBlock { fail std.sys.IoError { kind, path } }
+                    continue
+                }
+            }
+            if got == 0 { open = false }
+        }
+        if end == pending.len() && pending.len() == 0 { return }
+        if end > MAX_REQUEST_LINE {
+            return refuse_line(client, mut poller, Failure {
+                status: 413,
+                ..failure(
+                    "REQUEST_TOO_LARGE", "Request line exceeds the maximum of $MAX_REQUEST_LINE bytes.",
+                    "Send one JSON request no larger than $MAX_REQUEST_LINE bytes.",
+                )
+            })?
+        }
+        let line = std.text.from_utf8_slice(pending.view_of()[0..end]) catch {
+            std.Malformed { .. } => return refuse_line(
+                client, mut poller, failure("INVALID_JSON", "Request is not valid UTF-8.", "Send UTF-8 JSON, one object per line."),
+            )?
+        }
+        pending.consume(std.num.min(end + 1, pending.len()))
+        if line.trim() == "" { continue }
+        d.active.fetch_add(1, .SeqCst)
+        d.last_activity.store(std.sys.Clock.now(), .SeqCst)
+        let (stop, close) = d.crew.answer(mut link, line, client, mut poller)
+        d.last_activity.store(std.sys.Clock.now(), .SeqCst)
+        d.active.fetch_sub(1, .SeqCst)
+        if stop {
+            d.stopping.store(true, .SeqCst)
+            d.waker.wake()
+        }
+        if stop || close { return }
+    }
+}
+
+/// Answers a line that is not worth a worker's time.
+priv fn refuse_line(client: std.os.Fd, mut poller: std.sys.Poller, f: Failure) -> () needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let reply = std.bytes.Bytes.new()
+    reply.push_str("${encode_failure("null", .Compact, f)}\n")
+    send_all(client, mut poller, reply, 0)?
+}
+
+/// Checks the socket's directories, takes the lock file, and removes a dead socket. The lock is held
+/// for as long as the descriptor is open.
+priv fn claim(socket: str) -> std.os.Fd needs { std.sys.Fs, std.sys.Net, std.sys.Unix } fails { Refusal } {
+    if !socket.starts_with("/") { fail refuse("socket path must be absolute: $socket") }
+    check_links(socket)?
+    make_directories(std.path.parent(socket) catch { NotFound {} => "/" })?
+    let lock_path = "$socket.lock"
+    let lock = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock_path), .ReadWriteCreateNoFollow, 0o600) catch {
+        std.sys.IoError { kind, .. } => fail refuse("cannot open lock file $lock_path: ${kind.message()}")
+    }
+    let held = try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)
+    if held is .Err(e) {
+        std.sys.Fs.close_quiet(move lock)
+        fail refuse(
+            if e.kind == .WouldBlock {
+                "Dexscope daemon is already running for socket $socket"
+            } else {
+                "cannot lock $lock_path: ${e.kind.message()}"
+            },
+        )
+    }
+    let cleared = try clear_stale(socket)
+    if cleared is .Err(e) {
+        std.sys.Fs.close_quiet(move lock)
+        fail refuse(e.message)
+    }
+    lock
+}
+
+priv fn check_links(path: str) -> () needs { std.sys.Fs } fails { Refusal } {
+    let current = ""
+    for part in path.split("/") {
+        if part == "" || part == "." || part == ".." { continue }
+        current = "$current/$part"
+        let st = std.sys.Fs.lstat(current) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind != .NotFound { fail refuse("cannot inspect $current: ${kind.message()}") }
+                continue
+            }
+        }
+        if st.kind == .Symlink && !system_alias(current) { fail refuse("refusing socket path through a symlink: $current") }
+    }
+}
+
+priv fn make_directories(path: str) -> () needs { std.sys.Fs } fails { Refusal } {
+    let current = ""
+    for part in path.split("/") {
+        if part == "" || part == "." || part == ".." { continue }
+        current = "$current/$part"
+        if !(std.sys.Fs.exists(current) catch {
+            std.sys.IoError { kind, .. } => fail refuse("cannot inspect $current: ${kind.message()}")
+        }) {
+            std.sys.Fs.create_dir(current) catch {
+                std.sys.IoError { kind, .. } => if kind != .Exists { fail refuse("cannot create $current: ${kind.message()}") }
+            }
+        }
+        if !is_directory(current) { fail refuse("daemon socket path traverses an unsafe directory: $current") }
+    }
+}
+
+priv fn is_directory(path: str) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) is .Ok(st) { st.kind == .Dir } else { false }
+}
+
+/// Removes a socket nothing answers on. Anything else at the path is left alone.
+priv fn clear_stale(socket: str) -> () needs { std.sys.Fs, std.sys.Net, std.sys.Unix } fails { Refusal } {
+    let st = std.sys.Fs.lstat(socket) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind != .NotFound { fail refuse("cannot inspect $socket: ${kind.message()}") }
+            return
+        }
+    }
+    if answers(socket) { fail refuse("Dexscope daemon socket is already in use: $socket") }
+    // Only a socket without a listener refuses the connection.
+    let dead = try {
+        std.sys.Net.close_quiet(std.sys.Unix.connect(socket)?)
+        false
+    } catch {
+        std.sys.IoError { kind, .. } => kind == .Other { code: std.os.ECONNREFUSED }
+    }
+    if st.kind != .Other || !dead { fail refuse("refusing to replace a non-socket daemon path: $socket") }
+    std.sys.Fs.remove(socket) catch {
+        std.sys.IoError { kind, .. } => fail refuse("cannot remove stale socket $socket: ${kind.message()}")
+    }
+}
+
+/// Whether something accepts connections on `socket`.
+pub fn answers(socket: str) -> bool needs { std.sys.Net, std.sys.Unix } {
+    if (try std.sys.Unix.connect(socket)) is .Ok(fd) {
+        std.sys.Net.close_quiet(move fd)
+        return true
+    }
+    false
+}

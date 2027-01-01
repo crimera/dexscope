@@ -1,0 +1,483 @@
+namespace server
+
+/// The groups of occurrences in code, in output order.
+priv const COLOR_GROUPS: [str; 6] = ["narrow_int", "wide_raw", "compose_packed_srgb", "compose_build_pattern", "const_string", "array_payload"]
+priv const NARROW_INT: u64 = 0
+priv const WIDE_RAW: u64 = 1
+priv const COMPOSE_PACKED: u64 = 2
+priv const COMPOSE_BUILD: u64 = 3
+priv const COLOR_STRING: u64 = 4
+priv const COLOR_ARRAY: u64 = 5
+
+priv struct ColorHit {
+    class: str,
+    method: str,
+    offset: u64,
+    opcode: str,
+    literal: str,
+    width: Option<i64> = .None,
+    array_index: Option<i64> = .None,
+    /// The shift that packs the color, and the field the result goes to.
+    related_offset: Option<i64> = .None,
+    related_opcode: Option<str> = .None,
+    store: Option<str> = .None,
+}
+
+pub fn search_color(ctx: Ctx, args: Args) -> Answer needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+    let apk = args.required_string(["apk"])?
+    let color = args.required_string(["color"])?
+    let limit = args.int("limit", 100)?
+    if limit < 1 || limit > 500 {
+        fail failure("INVALID_ARGUMENT", "limit must be between 1 and 500.", "Use a limit within the documented range.")
+    }
+    let argb = parse_color(color)?
+    let groups = ctx.repo.with_apk(apk) { a => try scan_code(a, argb) }?
+    let shown = "#${std.text.ascii_upper_str(hex_text(argb.to_u64(), 8))}"
+    let found = with_arsc(apk) { a, _zip => try color_values(a, shown) } catch {
+        Failure { code, .. } if code == "NO_RESOURCES" => []
+        _ => ?
+    }
+    color_answer(color, shown, groups, found, limit.to_u64())
+}
+
+priv fn color_values(a: Arsc, color: str) -> Vec<ValueMatch> needs { std.tasks.Tasks } fails { Failure } {
+    search_values(a, color, .None, true) catch { ResBad { what } => fail table_failed(what) }
+}
+
+/// Reads `#RRGGBB`, `#AARRGGBB`, or `0xAARRGGBB`.
+priv fn parse_color(raw: str) -> u32 fails { Failure } {
+    let text = trim_space(raw)
+    let from: u64 = if text.starts_with("#") { 1 } else if has_hex_prefix(text) && text.len() == 10 { 2 } else { text.len() }
+    let digits = text[from..].clone()
+    if !all_hex(digits) || (digits.len() != 6 && digits.len() != 8) {
+        fail failure(
+            "INVALID_ARGUMENT", "color '$raw' must be #RRGGBB, #AARRGGBB, or 0xAARRGGBB.",
+            "Provide a six- or eight-digit hexadecimal Android color.",
+        )
+    }
+    color_of_digits(digits)
+}
+
+/// Six or eight hexadecimal digits as ARGB. Six are opaque.
+priv fn color_of_digits(digits: [u8]) -> u32 {
+    let out: u32 = 0
+    for c in digits { out = (out << 4) | hex_digit(c).to_u32() }
+    if digits.len() == 6 { out | 0xff000000 } else { out }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Code.
+
+priv fn undecodable() -> Failure {
+    failure(
+        "DEX_PARSE_FAILED", "Could not scan DEX classes: unsupported or malformed bytecode.",
+        "Replace or re-obtain the APK, then retry the search.",
+    )
+}
+
+/// One method, as its code units and where they came from.
+@derive(Copy)
+priv struct ColorMethod { class: ClassRef, id: u32, offset: u32 }
+
+priv fn color_groups() -> Vec<Vec<ColorHit>> { [[] for _ in 0..COLOR_GROUPS.len()] }
+
+priv fn scan_code(a: Apk, argb: u32) -> Vec<Vec<ColorHit>> needs { std.tasks.Tasks } fails { Failure } {
+    let strings: Vec<Vec<u32>> = []
+    for i in 0..a.entries.len() { strings.push(color_strings(a.entries[i].dex, argb)) }
+    // Every failure is the same one, so it does not matter which class is first to fail.
+    let failed = std.sync.Atomic.new(false)
+    let parts = std.tasks.par_map_dynamic(class_runs(a), 1) { run =>
+        let found = color_groups()
+        if !failed.load(.Relaxed) {
+            scan_color_run(a, run, argb, strings[run.entry], mut found) catch { dex.Bad { .. } => { failed.store(true, .Relaxed) } }
+        }
+        found
+    }
+    if failed.load(.Relaxed) { fail undecodable() }
+    let groups = color_groups()
+    for part in move parts {
+        let g: u64 = 0
+        for hits in move part {
+            for hit in move hits { groups[g].push(move hit) }
+            g = g + 1
+        }
+    }
+    // Definitions of one class stay in file order, which the runs have.
+    for i in 0..groups.len() {
+        groups[i].sort_by { (x: ColorHit, y: ColorHit) -> std.Ordering =>
+            let c = std.bytes.cmp(x.class, y.class)
+            if c != .Equal { return c }
+            let d = std.bytes.cmp(x.method, y.method)
+            if d != .Equal { return d }
+            if x.offset != y.offset { return x.offset.cmp(y.offset) }
+            (x.array_index ?? -1).cmp(y.array_index ?? -1)
+        }
+    }
+    groups
+}
+
+priv fn scan_color_run(a: Apk, run: ClassRun, argb: u32, strings: Vec<u32>, mut groups: Vec<Vec<ColorHit>>) -> () fails { dex.Bad } {
+    let v: view view.Dex = a.entries[run.entry].dex
+    for index in run.from..run.to {
+        let members = v.members(v.class(index))?
+        for methods in [members.direct_methods.view_of(), members.virtual_methods.view_of()] {
+            for m in methods {
+                if m.code == 0 { continue }
+                let class = ClassRef { entry: run.entry.to_u32(), index }
+                scan_body(a, ColorMethod { class, id: m.id, offset: m.code }, argb, strings, mut groups)?
+            }
+        }
+    }
+}
+
+/// The strings of a file that spell the color. They are sorted, so the ones with a `#` are together.
+priv fn color_strings(v: view.Dex, argb: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let lo: u32 = 0
+    let hi = v.string_count
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if sorts_before_hash(v.string_bytes(mid)) { lo = mid + 1 } else { hi = mid }
+    }
+    while lo < v.string_count {
+        let text = v.string_bytes(lo)
+        if !std.bytes.starts_with(text, b"#") { break }
+        if text.len() == 7 || text.len() == 9 {
+            let hex = true
+            for c in text[1..] { if !std.text.is_ascii_hexdigit(c) { hex = false } }
+            if hex { if color_of_digits(text[1..]) == argb { out.push(lo) } }
+        }
+        lo = lo + 1
+    }
+    out
+}
+
+/// Whether a string comes before `#` in a DEX file, whose order is by character: a zero character is
+/// first, though its encoding starts with 0xc0.
+priv fn sorts_before_hash(text: [u8]) -> bool { text.len() == 0 || text[0] < '#' || text[0] == 0xc0 }
+
+/// Whether a literal is the color, sign-extended or not.
+priv fn is_raw_color(value: i64, argb: u32) -> bool { value == argb.to_i64() || value == argb.to_i32().to_i64() }
+
+/// The enum name, except that a slash stays: `CONST_WIDE/HIGH16`.
+priv fn color_opcode(op: u16) -> str { std.text.ascii_upper_str(dexlib2_opcode_smali_name(op) ?? "").replace("-", "_") }
+
+/// The low `width` bits of a literal.
+priv fn color_literal(value: i64, width: u32) -> str {
+    let low = if width == 64 { value.to_u64() } else { value.to_u64() & ((1u64 << width) - 1) }
+    "0x${hex_text(low, width.to_u64() / 4)}"
+}
+
+priv fn color_hit(a: Apk, m: ColorMethod, at: u64, op: u16, literal: str) -> ColorHit {
+    ColorHit { class: a.descriptor(m.class), method: a.dex(m.class).signature(m.id), offset: at, opcode: color_opcode(op), literal: literal.clone() }
+}
+
+/// Reads the code where it is in the file. Offsets of hits are in code units from the start of the body.
+priv fn scan_body(a: Apk, m: ColorMethod, argb: u32, strings: Vec<u32>, mut groups: Vec<Vec<ColorHit>>) -> () fails { dex.Bad } {
+    let v = a.dex(m.class)
+    let code = v.code(m.offset)?
+    let d = v.data.view_of()
+    // Few methods have a wide constant with the color, so only those get their blocks worked out.
+    let wide = false
+    let at = code.insns
+    let left = code.units.to_u64()
+    while left > 0 {
+        let units = units_at(d, at, left)
+        if units == 0 { fail dex.Bad { at, what: "truncated instruction" } }
+        let op = d[at].to_u16()
+        let offset = (at - code.insns) / 2
+        if op == 0 {
+            if d[at + 1] == 3 { scan_array(a, m, argb, d, at, offset, mut groups[COLOR_ARRAY])? }
+        } else if op >= 0x12 && op <= 0x15 {
+            let value = literal_at(d, at)
+            if value.to_u32() == argb {
+                groups[NARROW_INT].push(ColorHit { width: .Some(32), ..color_hit(a, m, offset, op, color_literal(value, 32)) })
+            }
+        } else if op >= 0x16 && op <= 0x19 {
+            let value = literal_at(d, at)
+            let raw = is_raw_color(value, argb)
+            let packed = value.to_u64() == argb.to_u64() << 32
+            wide = wide || raw
+            if raw || packed {
+                let hit = ColorHit { width: .Some(64), ..color_hit(a, m, offset, op, color_literal(value, 64)) }
+                if raw { groups[WIDE_RAW].push(hit.clone()) }
+                if packed { groups[COMPOSE_PACKED].push(move hit) }
+            }
+        } else if op == 0x1a || op == 0x1b {
+            if strings.len() > 0 {
+                let index = if op == 0x1a { std.bytes.load_u16_le(d, at + 2).to_u32() } else { std.bytes.load_u32_le(d, at + 2) }
+                if strings.contains(index) { groups[COLOR_STRING].push(color_hit(a, m, offset, op, v.string(index))) }
+            }
+        } else if op >= 0xe3 {
+            // Optimized code is not decoded, and neither are the later invoke forms.
+            fail dex.Bad { at, what: "unsupported opcode" }
+        } else if op_is_odd(d[at]) && dexlib2_opcode_info(op).is_none() {
+            fail dex.Bad { at, what: "unknown opcode" }
+        }
+        at = at + units * 2
+        left = left - units
+    }
+    if wide {
+        let insns: Vec<u16> = []
+        v.insns_into(code, mut insns)
+        scan_shifts(a, m, argb, insns, mut groups[COMPOSE_BUILD])?
+    }
+}
+
+/// The elements of the array payload at `at` that are the color.
+priv fn scan_array(a: Apk, m: ColorMethod, argb: u32, d: [u8], at: u64, offset: u64, mut out: Vec<ColorHit>) -> () fails { dex.Bad } {
+    let width = std.bytes.load_u16_le(d, at + 2).to_u64()
+    if width != 1 && width != 2 && width != 4 && width != 8 { fail dex.Bad { at, what: "bad element width" } }
+    let bits = (width * 8).to_u32()
+    for i in 0..std.bytes.load_u32_le(d, at + 4).to_u64() {
+        let p = at + 8 + i * width
+        let value: i64 = match width {
+            1 => d[p].to_i8().to_i64()
+            2 => std.bytes.load_u16_le(d, p).to_i16().to_i64()
+            4 => std.bytes.load_u32_le(d, p).to_i32().to_i64()
+            _ => std.bytes.load_u64_le(d, p).to_i64()
+        }
+        if !is_raw_color(value, argb) { continue }
+        out.push(ColorHit {
+            width: .Some(bits.to_i64()), array_index: .Some(i.to_i64()), ..color_hit(a, m, offset, 0x0300, color_literal(value, bits)),
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Compose packs a color by shifting it left by 32. Constants are followed within a basic block.
+
+/// A wide constant, where it was loaded, and into which register.
+@derive(Copy)
+priv struct WideOrigin { value: i64, register: i64, offset: u64, op: u16 }
+
+priv struct KnownRegisters { ints: Map<i64, i64>, wides: Map<i64, WideOrigin> }
+
+priv fn KnownRegisters.forget(mut k: KnownRegisters, register: i64) {
+    let _ = k.ints.remove(register)
+    let _ = k.wides.remove(register)
+    let _ = k.wides.remove(register - 1)
+}
+
+priv fn scan_shifts(a: Apk, m: ColorMethod, argb: u32, insns: [u16], mut out: Vec<ColorHit>) -> () fails { dex.Bad } {
+    let starts = dex.starts(insns)?
+    let blocks = color_blocks(a.dex(m.class).tries(a.dex(m.class).code(m.offset)?)?, insns, starts)
+    let known = KnownRegisters { ints: Map.new<i64, i64>(), wides: Map.new<i64, WideOrigin>() }
+    for i in 0..starts.len() {
+        let at = starts[i]
+        if i > 0 && blocks.contains(at.to_i64()) {
+            known.ints.clear()
+            known.wides.clear()
+        }
+        if dex.is_payload(insns[at]) { continue }
+        let op = insns[at] & 0xff
+        let regs = dex.registers(insns, at)
+        if (op == 0xa3 && regs.len() >= 3) || (op == 0xc3 && regs.len() >= 2) {
+            let target = regs.at(0).to_i64()
+            let source = if op == 0xa3 { regs.at(1).to_i64() } else { target }
+            let shift = regs.at(if op == 0xa3 { 2 } else { 1 }).to_i64()
+            if known.ints.lookup(shift) is .Some(amount) { if known.wides.lookup(source) is .Some(origin) {
+                if amount == 32 && origin.register == source && is_raw_color(origin.value, argb) {
+                    out.push(ColorHit {
+                        width: .Some(64), related_offset: .Some(at.to_i64()), related_opcode: .Some(color_opcode(op)),
+                        store: next_wide_store(a.dex(m.class), insns, starts, blocks, i, target),
+                        ..color_hit(a, m, origin.offset, origin.op, color_literal(origin.value, 64)),
+                    })
+                }
+            } }
+        }
+        track_registers(mut known, insns, at, op, regs)
+    }
+}
+
+/// Where basic blocks start: after branches and at their targets, and around try blocks.
+priv fn color_blocks(tries: dex.Tries, insns: [u16], starts: Vec<u64>) -> Set<i64> {
+    let out = Set.new<i64>()
+    for at in starts {
+        if dex.is_payload(insns[at]) { continue }
+        let op = insns[at] & 0xff
+        if dex.offset(insns, at) is .Some(delta) {
+            let target = at.to_i64() + delta
+            out.insert(target)
+            if (op == 0x2b || op == 0x2c) && target >= 0 { push_switch_targets(insns, starts, at, target.to_u64(), mut out) }
+        }
+        if (op >= 0x32 && op <= 0x3d) || (op >= 0x28 && op <= 0x2c) || (op >= 0x0e && op <= 0x11) || op == 0x27 {
+            out.insert((at + dex.op_units(op.to_u8())).to_i64())
+        }
+    }
+    for t in tries.tries {
+        out.insert(t.start.to_i64())
+        out.insert(t.start.to_i64() + t.count.to_i64())
+        if t.handler.to_u64() >= tries.handlers.len() { continue }
+        for c in tries.handlers[t.handler.to_u64()].catches { out.insert(c.addr.to_i64()) }
+        let rest = tries.handlers[t.handler.to_u64()].catch_all
+        if rest != dex.NO_INDEX { out.insert(rest.to_i64()) }
+    }
+    out
+}
+
+priv fn push_switch_targets(insns: [u16], starts: Vec<u64>, at: u64, payload: u64, mut out: Set<i64>) {
+    if !starts.contains(payload) { return }
+    let kind = insns[payload]
+    if kind != 0x0100 && kind != 0x0200 { return }
+    let count = insns[payload + 1].to_u64()
+    // A packed table has one first key, a sparse one a key for each target.
+    let from = payload + 2 + (if kind == 0x0100 { 2 } else { count * 2 })
+    for i in 0..count {
+        let delta = (insns[from + i * 2].to_u32() | (insns[from + i * 2 + 1].to_u32() << 16)).to_i32()
+        out.insert(at.to_i64() + delta.to_i64())
+    }
+}
+
+priv fn color_op_in(op: u16, from: u16, to: u16) -> bool { op >= from && op <= to }
+
+/// Whether an instruction writes its first register.
+priv fn color_sets(op: u16) -> bool {
+    color_op_in(op, 0x01, 0x0d) || color_op_in(op, 0x12, 0x1c) || color_op_in(op, 0x1f, 0x23) || color_op_in(op, 0x2d, 0x31) || color_op_in(op, 0x44, 0x4a)
+        || color_op_in(op, 0x52, 0x58) || color_op_in(op, 0x60, 0x66) || color_op_in(op, 0x7b, 0xe2)
+}
+
+/// Whether it writes a pair of registers.
+priv fn color_sets_pair(op: u16) -> bool {
+    color_op_in(op, 0x04, 0x06) || op == 0x0b || color_op_in(op, 0x16, 0x19) || op == 0x45 || op == 0x53 || op == 0x61 || op == 0x7d || op == 0x7e
+        || op == 0x80 || op == 0x81 || op == 0x83 || op == 0x86 || op == 0x88 || op == 0x89 || op == 0x8b || color_op_in(op, 0x9b, 0xa5)
+        || color_op_in(op, 0xab, 0xaf) || color_op_in(op, 0xbb, 0xc5) || color_op_in(op, 0xcb, 0xcf)
+}
+
+priv fn track_registers(mut known: KnownRegisters, insns: [u16], at: u64, op: u16, regs: dex.Registers) {
+    if regs.len() == 0 || !color_sets(op) { return }
+    let target = regs.at(0).to_i64()
+    // Copies are followed only through the short forms of the moves.
+    let number: Option<i64> = if op == 0x01 { known.ints.lookup(regs.at(1).to_i64()) } else { .None }
+    let origin: Option<WideOrigin> = if op == 0x04 { known.wides.lookup(regs.at(1).to_i64()) } else { .None }
+    if color_op_in(op, 0x12, 0x15) { number = .Some((dex.literal(insns, at) ?? 0).to_i32().to_i64()) }
+    if color_op_in(op, 0x16, 0x19) { origin = .Some(WideOrigin { value: dex.literal(insns, at) ?? 0, register: target, offset: at, op }) }
+    known.forget(target)
+    if color_sets_pair(op) { known.forget(target + 1) }
+    if number is .Some(n) { known.ints.insert(target, n) }
+    if origin is .Some(w) { known.wides.insert(target, w) }
+}
+
+/// The field that the pair at `register` is stored to later in the block, if nothing else uses it first.
+priv fn next_wide_store(v: view.Dex, insns: [u16], starts: Vec<u64>, blocks: Set<i64>, shift: u64, register: i64) -> Option<str> {
+    for i in shift + 1..starts.len() {
+        let at = starts[i]
+        if blocks.contains(at.to_i64()) { return .None }
+        if dex.is_payload(insns[at]) { continue }
+        let op = insns[at] & 0xff
+        let regs = dex.registers(insns, at)
+        if (op == 0x68 || op == 0x5a) && regs.len() > 0 && regs.at(0).to_i64() == register {
+            let .Some(field) = dex.index_of(insns, at) else { return .None }
+            return .Some(v.field_text(field))
+        }
+        for k in 0..regs.len() {
+            let used = regs.at(k).to_i64()
+            if used == register || used == register + 1 { return .None }
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------------------------
+// Output.
+
+priv fn color_hit_json(h: ColorHit) -> str {
+    let o = Obj.new()
+    o.text("class", h.class)
+    o.text("method", h.method)
+    o.int("code_offset", h.offset.to_i64())
+    o.text("opcode", h.opcode)
+    o.text("literal", h.literal)
+    o.opt_int("width_bits", h.width)
+    if h.array_index is .Some(i) { o.int("array_index", i) }
+    if h.related_offset is .Some(at) { o.int("related_offset", at) }
+    if h.related_opcode is .Some(name) { o.text("related_opcode", name) }
+    if h.store is .Some(field) { o.text("store_target", field) }
+    o.done()
+}
+
+/// A configuration label without its parentheses.
+priv fn plain_label(label: str) -> str { if label == "()" { "default" } else { label[1..label.len() - 1].clone() } }
+
+priv fn color_answer(color: str, argb: str, groups: [Vec<ColorHit>], found: [ValueMatch], limit: u64) -> Answer {
+    let lines: Vec<str> = []
+    let occurrences = Obj.new()
+    let truncated = Obj.new()
+    for g in 0..groups.len() {
+        let name = COLOR_GROUPS[g].clone()
+        let items: Vec<str> = []
+        for i in 0..std.num.min(groups[g].len(), limit) {
+            let h = groups[g][i]
+            items.push(color_hit_json(h))
+            let store = if h.store is .Some(field) { " -> $field" } else { "" }
+            lines.push("$name: ${h.class}->${h.method} @ 0x${hex_text(h.offset, 1)} ${h.opcode} ${h.literal}$store")
+        }
+        occurrences.json(name, array(items))
+        truncated.bool(name, groups[g].len() > limit)
+        if groups[g].len() > limit { lines.push("$name: truncated") }
+    }
+    let colors: Vec<u64> = []
+    let styles: Vec<u64> = []
+    for i in 0..found.len() {
+        if found[i].kind == "color" { colors.push(i) }
+        if found[i].kind == "style" && found[i].attribute.is_some() { styles.push(i) }
+    }
+    colors.sort_by { (x: u64, y: u64) -> std.Ordering => compare_matches(found[x], found[y]) }
+    styles.sort_by { (x: u64, y: u64) -> std.Ordering => compare_matches(found[x], found[y]) }
+    let color_items: Vec<str> = []
+    for k in 0..std.num.min(colors.len(), limit) {
+        let m = found[colors[k]]
+        let value = m.value.resolved ?? m.value.text
+        let config = plain_label(m.configuration)
+        let o = Obj.new()
+        o.text("id", hex_id(m.id))
+        o.text("package", m.package)
+        o.text("name", m.name)
+        o.text("config", config)
+        o.text("value", value)
+        color_items.push(o.done())
+        lines.push("resource: ${hex_id(m.id)} ${m.package}:color/${m.name} ($config) = $value")
+    }
+    let style_items: Vec<str> = []
+    for k in 0..std.num.min(styles.len(), limit) {
+        let m = found[styles[k]]
+        let value = m.value.resolved ?? m.value.text
+        let config = plain_label(m.configuration)
+        let attribute = m.attribute ?? ""
+        let o = Obj.new()
+        o.text("package", m.package)
+        o.text("style", m.name)
+        o.text("attribute", attribute)
+        o.text("config", config)
+        o.text("value", value)
+        style_items.push(o.done())
+        lines.push("style: ${m.package}:style/${m.name} $attribute ($config) = $value")
+    }
+    if colors.len() > limit { lines.push("resource: color entries truncated") }
+    if styles.len() > limit { lines.push("style: entries truncated") }
+    let resources = Obj.new()
+    resources.json("colors", array(color_items))
+    resources.json("styles", array(style_items))
+    let resources_truncated = Obj.new()
+    resources_truncated.bool("colors", colors.len() > limit)
+    resources_truncated.bool("styles", styles.len() > limit)
+    let o = Obj.new()
+    o.text("query", color)
+    o.text("argb", argb)
+    o.json("occurrences", occurrences.done())
+    o.json("truncated", truncated.done())
+    o.json("resources", resources.done())
+    o.json("resources_truncated", resources_truncated.done())
+    Answer { json: o.done(), text: if lines.len() == 0 { "NO_MATCH" } else { std.text.join(lines, "\n") } }
+}
+
+/// By package, name, attribute, and configuration.
+priv fn compare_matches(x: ValueMatch, y: ValueMatch) -> std.Ordering {
+    let c = cmp_utf16(x.package, y.package)
+    if c != .Equal { return c }
+    let d = cmp_utf16(x.name, y.name)
+    if d != .Equal { return d }
+    let e = cmp_utf16(x.attribute ?? "", y.attribute ?? "")
+    if e != .Equal { return e }
+    cmp_utf16(plain_label(x.configuration), plain_label(y.configuration))
+}

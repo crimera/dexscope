@@ -1,0 +1,247 @@
+namespace server
+
+// `~Name` hints: the original names of renamed classes and fields in compact output, see `names.blood`. A class that a
+// line is about gets its name after the descriptor, and the others are listed in a `names:` line. Only APKs that the
+// command left open are read, and a name that is costly or unclear is left out.
+
+/// The most names one `names:` line has.
+priv const MAX_HINT_LISTED: u64 = 12
+/// What one command may spend on names.
+priv const MAX_HINT_LOOKUPS: u64 = 400
+priv const MAX_HINT_NANOS: u64 = 12000000
+
+/// The APKs a part of the output is about. Lines of a comparison can be about one of two.
+priv struct Section { from: u64, to: u64, apks: Vec<str> }
+
+priv struct Budget { limits: HintLimits, lookups: u64, until: u64, inspect: bool }
+
+/// Bits of the APKs a line is about.
+priv const ON_FIRST: u32 = 1
+priv const ON_SECOND: u32 = 2
+
+pub fn add_names(repo: Repository, text: str, command: str, args: Args) -> str needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    // A table has the whole result of an APK in one cell.
+    if (args.get("table") ?? .Null) is .Bool { value: true } { return text.clone() }
+    let budget = Budget {
+        limits: HintLimits.new(), lookups: MAX_HINT_LOOKUPS, until: std.sys.Clock.now() + MAX_HINT_NANOS, inspect: command == "inspect_class",
+    }
+    let out = ""
+    let at: u64 = 0
+    for s in sections(text, command, args) {
+        out.push(text[at..s.from])
+        at = s.to
+        let part = text[s.from..s.to].clone()
+        let named: Option<str> = .None
+        if s.apks.len() == 1 {
+            named = repo.if_open(s.apks[0]) { a => name_part(a, a, false, part, mut budget) }
+        } else if s.apks.len() == 2 {
+            let both = repo.if_open(s.apks[0]) { a => repo.if_open(s.apks[1]) { b => name_part(a, b, true, part, mut budget) } }
+            if both is .Some(inner) { named = move inner }
+        }
+        out.push(named ?? part)
+    }
+    out.push(text[at..text.len()])
+    out
+}
+
+priv fn apk_arg(args: Args, name: str) -> Option<str> { if (args.get(name) ?? .Null).as_str() is .Some(s) { .Some(s.clone()) } else { .None } }
+
+priv fn sections(text: str, command: str, args: Args) -> Vec<Section> needs { std.sys.Fs } {
+    if command == "diff_methods" || command == "verify_diff" {
+        let .Some(a) = apk_arg(args, "source_apk") else { return [] }
+        let .Some(b) = apk_arg(args, "target_apk") else { return [] }
+        let pair: Vec<str> = if a == b { [a.clone()] } else { [a.clone(), b.clone()] }
+        return [Section { from: 0, to: text.len(), apks: move pair }]
+    }
+    let apks: Vec<str> = []
+    if args.has("apks") {
+        if (try args.string_list("apks")) is .Ok(list) { apks = move list }
+    } else if apk_arg(args, "apk") is .Some(one) {
+        apks.push(one.clone())
+    }
+    if apks.len() == 0 { return [] }
+    if apks.len() == 1 { return [Section { from: 0, to: text.len(), apks: move apks }] }
+    // Each part starts with a line that names its APK: `# apk: PATH`, or `PATH result`.
+    let headers: Vec<(str, str)> = []
+    for apk in apks {
+        headers.push((apk.clone(), apk.clone()))
+        if (try normalize(apk)) is .Ok(full) { if full != apk { headers.push((full.clone(), apk.clone())) } }
+    }
+    let out: Vec<Section> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.bytes.find_byte(text, at, text.len(), '\n')
+        let line = text[at..end]
+        for (shown, apk) in headers {
+            let marked = line.starts_with("# apk: ") && line[7..line.len()] == shown
+            if marked || (line.starts_with(shown) && line.len() > shown.len() && line.byte(shown.len()) == ' ') {
+                if out.len() > 0 { out[out.len() - 1].to = at }
+                out.push(Section { from: at, to: text.len(), apks: [apk.clone()] })
+                break
+            }
+        }
+        at = end + 1
+    }
+    out
+}
+
+/// The sides of a comparison that a line is about.
+priv fn side(line: str, two: bool) -> u32 {
+    if !two { return ON_FIRST }
+    if line.starts_with("# source: ") || line.starts_with("- ") { return ON_FIRST }
+    if line.starts_with("# target: ") || line.starts_with("+ ") { return ON_SECOND }
+    ON_FIRST | ON_SECOND
+}
+
+/// The part with its names. `b` is `a` unless `two`.
+priv fn name_part(a: Apk, b: Apk, two: bool, part: str, mut budget: Budget) -> str needs { std.sys.Clock, std.tasks.Tasks } {
+    let lines: Vec<str> = []
+    let at: u64 = 0
+    while at <= part.len() {
+        let end = std.bytes.find_byte(part, at, part.len(), '\n')
+        lines.push(part[at..end].clone())
+        at = end + 1
+    }
+    let inline: Set<str> = Set.new<str>()
+    // The field labels of the class that `inspect_class` shows, by `name:type`.
+    let labels: Map<str, str> = Map.new()
+    let in_fields = false
+    let order: Vec<str> = []
+    let sides: Map<str, u32> = Map.new()
+    for i in 0..lines.len() {
+        let mask = side(lines[i], two)
+        collect(lines[i], mask, mut order, mut sides)
+        if in_fields && lines[i].starts_with("  ") {
+            if field_line(lines[i], labels) is .Some(changed) { lines[i] = move changed }
+            continue
+        }
+        in_fields = budget.inspect && lines[i] == "[fields]"
+        let .Some((from, to)) = class_span(lines[i]) else { continue }
+        let descriptor = lines[i][from..to].clone()
+        // A search by name prints it itself.
+        if lines[i][to..lines[i].len()].starts_with(" ~") {
+            inline.insert(descriptor)
+            continue
+        }
+        if budget.inspect && lines[i].starts_with("# class ") { labels = field_labels(a, descriptor, mut budget) }
+        if class_label(a, b, descriptor, mask, mut budget) is .Some(label) {
+            lines[i] = "${lines[i][0..to]} $label${lines[i][to..lines[i].len()]}"
+            inline.insert(descriptor)
+        }
+    }
+
+    let listed: Vec<str> = []
+    let more = false
+    for descriptor in order {
+        if inline.contains(descriptor) { continue }
+        let .Some(label) = class_label(a, b, descriptor, sides.lookup(descriptor) ?? ON_FIRST, mut budget) else { continue }
+        if listed.len() == MAX_HINT_LISTED {
+            more = true
+            break
+        }
+        listed.push("$descriptor $label")
+    }
+    if listed.len() > 0 {
+        let line = "names: ${std.text.join(listed, " | ")}"
+        if more { line.push(" | ...") }
+        // Before the `next:` line and the blank lines and rule that end a part.
+        let end = lines.len()
+        while end > 0 && (lines[end - 1] == "" || lines[end - 1] == "---" || lines[end - 1].starts_with("next:")) { end = end - 1 }
+        let after: Vec<str> = []
+        while lines.len() > end { after.push(lines.pop() ?? "") }
+        lines.push(move line)
+        while after.len() > 0 { lines.push(after.pop() ?? "") }
+    }
+    std.text.join(lines, "\n")
+}
+
+priv const DESCRIPTOR_ENDS: str = ";().:<>[\"' ,=|"
+
+/// Adds the renamed classes whose descriptors a line has.
+priv fn collect(line: str, mask: u32, mut order: Vec<str>, mut sides: Map<str, u32>) {
+    let i: u64 = 0
+    while i < line.len() {
+        if line.byte(i) != 'L' {
+            i = i + 1
+            continue
+        }
+        let end = i + 1
+        while end < line.len() && std.bytes.find_byte(DESCRIPTOR_ENDS, 0, DESCRIPTOR_ENDS.len(), line.byte(end)) == DESCRIPTOR_ENDS.len() { end = end + 1 }
+        if end >= line.len() || line.byte(end) != ';' || !is_renamed(line[i..end + 1]) {
+            i = i + 1
+            continue
+        }
+        let descriptor = line[i..end + 1].clone()
+        let known = sides.lookup(descriptor)
+        if known.is_none() { order.push(descriptor.clone()) }
+        sides.insert(descriptor, (known ?? 0) | mask)
+        i = end + 1
+    }
+}
+
+priv fn Budget.spend(mut b: Budget) -> bool needs { std.sys.Clock } {
+    if b.lookups == 0 || std.sys.Clock.now() >= b.until { return false }
+    b.lookups = b.lookups - 1
+    true
+}
+
+priv fn names_of(a: Apk, app: u64, descriptor: str, mut budget: Budget) -> Option<ClassNames> needs { std.sys.Clock, std.tasks.Tasks } {
+    let found = a.find(descriptor)
+    if found.len() == 0 || !budget.spend() { return .None }
+    a.hint_names(app, found[0], mut budget.limits)
+}
+
+/// `~Name`, or `~?Name` when the name is less sure.
+priv fn name_of(a: Apk, app: u64, descriptor: str, mut budget: Budget) -> Option<str> needs { std.sys.Clock, std.tasks.Tasks } {
+    let .Some(names) = names_of(a, app, descriptor, mut budget) else { return .None }
+    let .Some(real) = names.name else { return .None }
+    .Some("${if real.confidence == .High { "~" } else { "~?" }}${short_name(descriptor, real)}")
+}
+
+/// The full name without the package when it is the class's own, else the name.
+priv fn short_name(descriptor: str, real: RealName) -> str {
+    let .Some(full) = real.full else { return real.name.clone() }
+    let slash: u64 = 0
+    for i in 0..descriptor.len() { if descriptor.byte(i) == '/' { slash = i } }
+    if slash == 0 { return full.clone() }
+    let package = "${descriptor[1..slash].clone().replace("/", ".")}."
+    // A class starts with a capital, so what follows is not a deeper package.
+    if full.starts_with(package) && full.len() > package.len() && full.byte(package.len()) >= 'A' && full.byte(package.len()) <= 'Z' {
+        return full[package.len()..full.len()].clone()
+    }
+    full.clone()
+}
+
+/// The name of a class on the sides in `mask`. Two sides must agree.
+priv fn class_label(a: Apk, b: Apk, descriptor: str, mask: u32, mut budget: Budget) -> Option<str>
+needs { std.sys.Clock, std.tasks.Tasks } {
+    if !is_renamed(descriptor) { return .None }
+    if mask == ON_SECOND { return name_of(b, 1, descriptor, mut budget) }
+    let first = name_of(a, 0, descriptor, mut budget)
+    if mask == ON_FIRST || first.is_none() { return first }
+    if name_of(b, 1, descriptor, mut budget) == first { first } else { .None }
+}
+
+/// The original names of a class's fields that differ from the ones they have, by `name:type`.
+priv fn field_labels(a: Apk, descriptor: str, mut budget: Budget) -> Map<str, str> needs { std.sys.Clock, std.tasks.Tasks } {
+    let out: Map<str, str> = Map.new()
+    let found = a.find(descriptor)
+    if found.len() != 1 { return out }
+    let .Some(names) = names_of(a, 0, descriptor, mut budget) else { return out }
+    if names.fields.len() == 0 { return out }
+    for f in a.class_facts(found[0], .Some(move names)).fields {
+        if f.label is .Some(label) { out.insert("${f.name}:${f.ty}", label.clone()) }
+    }
+    out
+}
+
+/// A field line of `inspect_class` with its label after `name:type`.
+priv fn field_line(line: str, labels: Map<str, str>) -> Option<str> {
+    let colon = std.bytes.find_byte(line, 0, line.len(), ':')
+    if colon == line.len() { return .None }
+    let from = colon
+    while from > 0 && line.byte(from - 1) != ' ' { from = from - 1 }
+    let to = std.bytes.find_byte(line, colon, line.len(), ' ')
+    let .Some(label) = labels.get_view(line[from..to]) else { return .None }
+    .Some("${line[0..to]} ~$label${line[to..line.len()]}")
+}

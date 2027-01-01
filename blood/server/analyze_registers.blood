@@ -1,0 +1,286 @@
+namespace server
+
+/// How many registers, parameters, or lines the text of a report lists.
+const MAX_LISTED_REGISTERS: u64 = 64
+
+/// `analyze_registers`: the register frame of a method, with either the liveness at every
+/// instruction or a prediction of the patcher's register provider. A request with only override
+/// arguments gets the injection report instead.
+pub fn analyze_registers(ctx: Ctx, args: Args) -> Answer needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+    let (class, signature) = split_method_arguments(args, .None, ["method_signature", "method"])?
+    let analysis = has_any(args, [
+        "mode", "at_index", "at_offset_code_units", "exclude_registers", "exclude_registers_raw", "simulate_alloc", "liveness",
+    ])
+    if !analysis && has_any(args, ["target_param_index", "override_value", "override"]) {
+        return injection_report(ctx, args, class, signature)?
+    }
+    let provider = register_mode(args)?
+    let at_index = register_int(args, "at_index")?
+    let at_offset = register_int(args, "at_offset_code_units")?
+    if (at_index ?? 0) < 0 { fail bad_registers("at_index must be non-negative.") }
+    if (at_offset ?? 0) < 0 { fail bad_registers("at_offset_code_units must be non-negative.") }
+    let excluded = exclusions(args)?
+    let wanted = register_int(args, "simulate_alloc")?
+    if (wanted ?? 1) <= 0 { fail bad_registers("simulate_alloc must be greater than zero.") }
+    if wanted.is_some() && !provider { fail bad_registers("simulate_alloc requires mode register_provider.") }
+    let _ = args.bool("liveness", false)?
+    let apk = args.required_string(["apk"])?
+    let request = RegisterRequest { apk, class, signature, provider, at_index, at_offset, excluded, wanted: wanted ?? 1 }
+    ctx.repo.with_apk(request.apk) { a => try register_answer(a, request) }?
+}
+
+priv struct RegisterRequest {
+    apk: str, class: str, signature: str, provider: bool, at_index: Option<i32>, at_offset: Option<i32>, excluded: Vec<u32>, wanted: i32,
+}
+
+priv fn has_any(args: Args, names: [str]) -> bool {
+    for name in names { if args.has(name) { return true } }
+    false
+}
+
+/// An integer argument. Whole decimals such as `3.0` do not count here.
+pub fn register_int(args: Args, name: str) -> Option<i32> fails { Failure } {
+    if args.get(name) is .Some(value) {
+        if value is .Number { .. } { if value.as_i64().is_none() { fail invalid_argument("$name must be an integer.") } }
+    }
+    args.optional_int(name)?
+}
+
+priv fn bad_registers(message: str) -> Failure {
+    failure("INVALID_ARGUMENT", message, "Correct the register-analysis arguments and retry.")
+}
+
+priv fn focus_conflict(message: str) -> Failure {
+    failure(
+        "INVALID_ARGUMENT", "focus-conflict: $message",
+        "Use an instruction index and code-unit offset that identify the same original instruction.",
+    )
+}
+
+/// Whether the mode is `register_provider`, or else `sound`.
+priv fn register_mode(args: Args) -> bool fails { Failure } {
+    let mode = std.text.lower(args.optional_string(["mode"])? ?? "sound")
+    if mode != "register_provider" && mode != "sound" { fail bad_registers("mode must be register_provider or sound.") }
+    mode == "register_provider"
+}
+
+priv fn exclusions(args: Args) -> Vec<u32> fails { Failure } {
+    let parsed = if args.has("exclude_registers") {
+        parse_registers(args.list("exclude_registers", true)?, "exclude_registers", true)?
+    } else {
+        []
+    }
+    if !args.has("exclude_registers_raw") { return parsed }
+    let raw = parse_registers(args.list("exclude_registers_raw", true)?, "exclude_registers_raw", false)?
+    if args.has("exclude_registers") && parsed != raw {
+        fail bad_registers("exclude_registers and exclude_registers_raw must describe the same list.")
+    }
+    raw
+}
+
+/// Registers from numbers and from texts such as `v1, v2`. `bare` accepts `1` in a text too.
+priv fn parse_registers(values: [std.json.Value], name: str, bare: bool) -> Vec<u32> fails { Failure } {
+    let out: Vec<u32> = []
+    for i in 0..values.len() {
+        if values[i] is .Str { value } {
+            let tokens = value.split(",")
+            for k in 0..tokens.len() {
+                out.push(parse_register(kotlin_trimmed(tokens[k]), if tokens.len() > 1 { "$name[$i][$k]" } else { "$name[$i]" }, bare)?)
+            }
+            continue
+        }
+        if values[i] is .Number { value } {
+            if values[i].as_i64().is_some() || values[i].as_u64().is_some() {
+                out.push(parse_register(value.text, "$name[$i]", true)?)
+                continue
+            }
+        }
+        fail bad_registers("$name[$i] must be a physical register.")
+    }
+    out
+}
+
+priv fn parse_register(token: str, name: str, bare: bool) -> u32 fails { Failure } {
+    let from: u64 = if token.starts_with("v") && token.len() > 1 { 1 } else { 0 }
+    let good = token != "" && (from == 1 || bare)
+    let total: u64 = 0
+    for i in from..token.len() {
+        let b = token.byte(i)
+        if b < '0' || b > '9' {
+            good = false
+            break
+        }
+        total = std.num.min(total * 10 + (b - '0').to_u64(), 0x80000000)
+    }
+    if !good { fail bad_registers("$name must be a physical register in vN form.") }
+    if total > 0x7fffffff { fail bad_registers("$name register '$token' is out of range.") }
+    total.to_u32()
+}
+
+priv fn register_answer(a: Apk, q: RegisterRequest) -> Answer fails { Failure } {
+    let (class, signature) = (q.class.clone(), q.signature.clone())
+    let found = a.find(class)
+    if found.len() == 0 { fail bad_registers("Class '$class' was not found in APK '${q.apk}'.") }
+    if found.len() > 1 { fail bad_registers("Class '$class' appears in multiple DEX entries in APK '${q.apk}'.") }
+    let v = a.dex(found[0])
+    let slots = slots_named(a, found[0], signature)?
+    if slots.len() == 0 { fail bad_registers("Method '$signature' was not found in class '$class'.") }
+    if slots.len() > 1 { fail bad_registers("Multiple methods with signature '$signature' were found in class '$class'.") }
+    if slots[0].code == 0 {
+        fail bad_registers("Method '$signature' in class '$class' has no inspectable bytecode implementation.")
+    }
+    let body = Body.read(v, slots[0].code)?
+    let method = "$class->$signature"
+    let frame = frame_json(v, body, method_facts(v, slots[0], body.registers))?
+    let focus = find_focus(body, q)?
+    let provider = "null"
+    let sound = "null"
+    if q.provider {
+        let insns = provider_insns(body)
+        provider = provider_json(body.registers, insns, (focus ?? (0, 0)).0, q.wanted.to_i64(), q.excluded, method)?
+    } else {
+        let insns = to_sound_insns(body, v) catch { BadFlow { what } => fail internal_error(what) }
+        let live = live_sets(insns) catch { BadFlow { what } => fail internal_error(what) }
+        sound = sound_json(body, live, q.excluded)
+    }
+
+    let at = Obj.new()
+    let shown = "index=null offset=null"
+    if focus is .Some(f) {
+        at.int("at_index", f.0.to_i64())
+        at.int("at_offset_code_units", f.1)
+        shown = "index=${f.0} offset=${f.1}"
+    } else {
+        at.null("at_index")
+        at.null("at_offset_code_units")
+    }
+    at.text("edge", "before_instruction")
+    let mode = if q.provider { "register_provider" } else { "sound" }
+    let o = Obj.new()
+    o.text("method", method)
+    o.text("mode", mode)
+    o.json("registers", frame)
+    o.json("focus", at.done())
+    o.json("exclude_registers", numbers_json(q.excluded))
+    o.json("register_provider", provider)
+    o.json("sound", sound)
+    let sizes = "registers=${body.registers} ins=${body.ins} outs=${body.outs} locals=${body.registers - body.ins}"
+    let names: Vec<str> = []
+    for r in q.excluded { names.push("$r") }
+    let text = "# method $method mode=$mode $sizes\n# focus: $shown edge=before_instruction\n# exclude_registers: [${std.text.join(names, ", ")}]"
+    answer(o.done(), text)
+}
+
+/// The methods of a class with exactly this signature.
+pub fn slots_named(a: Apk, c: ClassRef, signature: str) -> Vec<MethodSlot> fails { Failure } {
+    let out: Vec<MethodSlot> = []
+    for slot in method_slots(a, c)? { if a.dex(c).signature(slot.method) == signature { out.push(slot) } }
+    out
+}
+
+/// The sizes of the frame, where its parameters are, and which register pairs hold wide values.
+priv fn frame_json(v: view.Dex, b: Body, f: MethodFacts) -> str fails { Failure } {
+    if b.ins > b.registers { fail bad_registers("code_item ins_size ${b.ins} exceeds registers_size ${b.registers}.") }
+    let count = f.parameter_registers()
+    if count != b.ins {
+        fail bad_registers("code_item ins_size ${b.ins} does not match dexlib2 parameter register count $count.")
+    }
+    let locals = b.registers - b.ins
+    let spans: Vec<u32> = []
+    let parameters = Obj.new()
+    let next = locals
+    if !f.is_static {
+        parameters.json("p0", "[$next]")
+        next = next + 1
+    }
+    for p in f.parameters {
+        let name = "p${next - locals}"
+        if type_words(p) == 2 {
+            parameters.json(name, "[$next,${next + 1}]")
+            spans.push(next)
+            next = next + 2
+        } else {
+            parameters.json(name, "[$next]")
+            next = next + 1
+        }
+    }
+    add_wide_spans(v, b, mut spans)
+    let pairs: Vec<str> = []
+    for r in spans { pairs.push("[$r,${r + 1}]") }
+    let o = Obj.new()
+    o.int("registers_size", b.registers.to_i64())
+    o.int("ins_size", b.ins.to_i64())
+    o.int("outs_size", b.outs.to_i64())
+    o.int("locals", locals.to_i64())
+    o.json("p_to_v", parameters.done())
+    o.json("wide_spans", array(pairs))
+    o.done()
+}
+
+/// Adds the first register of every wide operand. The two-address forms and the longer encodings of
+/// `move-wide` are left out, as they always were.
+priv fn add_wide_spans(v: view.Dex, b: Body, mut spans: Vec<u32>) {
+    let known = Vec.filled<bool>(b.registers.to_u64(), false)
+    for r in spans { known[r.to_u64()] = true }
+    for i in 0..b.len() {
+        let op = b.op(i)
+        if b.is_payload(i) { continue }
+        let registers = b.registers_of(i)
+        let wide: Vec<u32> = []
+        let n = registers.len()
+        if n > 0 && (op_sets_wide_register(op) || op == 0x10 || op == 0x68 || op == 0x4c || op == 0x5a) { wide.push(registers[0]) }
+        let pair = op_in(op, 0x2f, 0x31) || op_in(op, 0x9b, 0xa2) || op_in(op, 0xab, 0xaf)
+        let second = pair || op == 0x04 || op == 0x7d || op == 0x7e || op == 0x80 || op_in(op, 0x84, 0x86) || op_in(op, 0x8a, 0x8c)
+            || op_in(op, 0xa3, 0xa5)
+        if n > 1 && second { wide.push(registers[1]) }
+        if n > 2 && pair { wide.push(registers[2]) }
+        if op == 0x24 || op_is_invoke(op) { for r in wide_value_starts(b, v, i) { wide.push(r) } }
+        for r in wide {
+            if r + 2 > b.registers || known[r.to_u64()] { continue }
+            known[r.to_u64()] = true
+            spans.push(r)
+        }
+    }
+}
+
+/// The index and code offset of the instruction a request points at, if any. Offsets here do not
+/// count payloads.
+priv fn find_focus(b: Body, q: RegisterRequest) -> Option<(u64, i64)> fails { Failure } {
+    let offsets: Vec<i64> = []
+    let next: i64 = 0
+    for i in 0..b.len() {
+        if b.is_payload(i) {
+            offsets.push(-1)
+        } else {
+            offsets.push(next)
+            next = next + b.insns[i].units.to_i64()
+        }
+    }
+    let selected: Option<u64> = .None
+    if q.at_index is .Some(index) {
+        let i = index.to_u64()
+        if i >= b.len() { fail bad_registers("at_index $i is outside the original instruction range 0..${b.len().to_i64() - 1}.") }
+        if b.is_payload(i) {
+            fail bad_registers("at_index $i selects a payload instruction; focus requires a non-payload instruction.")
+        }
+        selected = .Some(i)
+    }
+    if q.at_offset is .Some(offset) {
+        let hit: Option<u64> = .None
+        for i in 0..b.len() { if hit.is_none() && offsets[i] == offset.to_i64() { hit = .Some(i) } }
+        let .Some(at) = hit else {
+            let message = "$offset does not resolve to an exact non-payload instruction."
+            if selected.is_some() { fail focus_conflict("--at-offset $message") }
+            fail bad_registers("at_offset_code_units $message")
+        }
+        if selected is .Some(i) {
+            if i != at {
+                fail focus_conflict(
+                    "--at-index $i resolves to offset ${offsets[i]}, but --at-offset $offset resolves to instruction $at.",
+                )
+            }
+        }
+        selected = .Some(at)
+    }
+    if selected is .Some(i) { .Some((i, offsets[i])) } else { .None }
+}

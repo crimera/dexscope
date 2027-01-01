@@ -1,0 +1,1077 @@
+namespace churn
+
+pub const NO_SOURCE: u64 = 0xffffffff
+
+/// One planned prototype change. `key` is the method in the input APK.
+pub struct ProtoEdit {
+    pub key: MethodKey,
+    /// The method's new key, with its new proto in the symbol table.
+    pub new_key: MethodKey,
+    pub original_params: Vec<u32>,
+    /// New parameter type symbols, including added `Z` and `I`.
+    pub parameters: Vec<u32>,
+    /// Original parameter index for each entry of `parameters`, or NO_SOURCE for added ones.
+    pub sources: Vec<u64>,
+    pub order: Option<Vec<u64>>,
+    pub appended: bool,
+    pub append_at: u64,
+    pub prepended: bool,
+    pub appended_index: Option<u64>,
+    pub added: u64,
+    pub moves_parameters: bool,
+    pub is_constructor: bool,
+}
+
+pub struct ProtoPlan {
+    pub edits: Map<MethodKey, ProtoEdit>,
+    pub skipped: u64,
+}
+
+/// Pool entries for edited callees in one file.
+///
+/// An instruction names a method with 16 bits, and some files are almost full. There, an edited method
+/// takes over its old entry once every call to it is rewritten. Entries that anything else still names
+/// are kept, as those references must not follow the edit.
+pub struct ProtoSlots {
+    priv by_old: Map<MethodKey, u32>,
+    priv by_new: Map<MethodKey, u32>,
+    priv pending: Vec<(u32, MethodKey)>,
+}
+
+pub fn ProtoSlots.of(a: App, unit: u64, plan: ProtoPlan) -> ProtoSlots fails { dex.Bad } {
+    let u = a.units[unit]
+    let slots = ProtoSlots { by_old: Map.new<MethodKey, u32>(), by_new: Map.new<MethodKey, u32>(), pending: [] }
+    if u.methods.len() + plan.edits.len() <= 0x10000 { return slots }
+    let kept = dex.methods_named_outside_code(u.dex)?
+    for class in 0..u.dex.classes.len() {
+        // Code of a shadowed class is left alone.
+        if a.is_loaded(Home { unit, class }) { continue }
+        let c = u.dex.classes[class]
+        for at in 0..method_count(c) {
+            let m = method_at(c, at)
+            kept[m.id.to_u64()] = true
+            if m.code is .Some(code) {
+                for start in dex.starts(code.insns)? {
+                    let kind = dex.ref_of((code.insns[start] & 0xff).to_u8())
+                    if !dex.is_payload(code.insns[start]) && (kind == .Method || kind == .MethodAndProto) {
+                        kept[code.insns[start + 1].to_u64()] = true
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..u.methods.len() {
+        if !kept[i] && plan.edits.contains(u.methods[i]) { slots.by_old.insert(u.methods[i], i.to_u32()) }
+    }
+    slots
+}
+
+pub fn ProtoSlots.slot_for(
+    mut slots: ProtoSlots, mut u: Unit, s: Symbols, old_key: MethodKey, new_key: MethodKey,
+) -> u32 fails { dex.Bad } {
+    if slots.by_new.get_view(new_key) is .Some(slot) { return slot }
+    if slots.by_old.get_view(old_key) is .Some(slot) {
+        slots.by_new.insert(new_key, slot)
+        slots.pending.push((slot, new_key))
+        return slot
+    }
+    let slot = u.method(s, new_key)
+    if slot > 0xffff { fail dex.Bad { at: slot.to_u64(), what: "${u.name} has no room for another edited method" } }
+    slots.by_new.insert(new_key, slot)
+    slot
+}
+
+/// Renames the taken-over entries. Until this runs, they still read as the old methods.
+pub fn ProtoSlots.finish(mut slots: ProtoSlots, mut u: Unit, s: Symbols) {
+    for pair in slots.pending { u.replace_method(s, pair.0, pair.1) }
+}
+
+/// A register mapping: either a shift at and above a threshold or a sparse table.
+priv struct RegMap {
+    shift: bool,
+    shift_from: u64,
+    shift_by: u64,
+    table: Map<u64, u64>,
+}
+
+priv fn regmap_identity() -> RegMap {
+    RegMap { shift: false, shift_from: 0, shift_by: 0, table: Map.new<u64, u64>() }
+}
+
+priv fn regmap_shift(from: u64, by: u64) -> RegMap {
+    RegMap { shift: true, shift_from: from, shift_by: by, table: Map.new<u64, u64>() }
+}
+
+priv fn regmap_table(move table: Map<u64, u64>) -> RegMap {
+    RegMap { shift: false, shift_from: 0, shift_by: 0, table }
+}
+
+priv fn regmap_get(m: RegMap, r: u64) -> u64 {
+    if m.shift {
+        if r >= m.shift_from { return r + m.shift_by }
+        return r
+    }
+    if m.table.get_view(r) is .Some(v) { v } else { r }
+}
+
+priv struct Rebuilt { units: [u16; 5], len: u8 }
+
+priv fn blank5() -> [u16; 5] { [0u16, 0u16, 0u16, 0u16, 0u16] }
+
+priv fn rebuilt_of(units: [u16; 5], len: u64) -> Rebuilt {
+    Rebuilt { units, len: len.to_u8() }
+}
+
+priv fn is_short_move_op(op: u8) -> bool { op == 0x01 || op == 0x04 || op == 0x07 }
+
+priv fn is_rebuilt_format(fmt: dex.Format) -> bool {
+    fmt == .F11n || fmt == .F11x || fmt == .F21c || fmt == .F21ih || fmt == .F21lh || fmt == .F21s
+        || fmt == .F21t || fmt == .F22b || fmt == .F23x || fmt == .F31c || fmt == .F31i || fmt == .F31t
+        || fmt == .F51l
+}
+
+priv fn width_of(s: Symbols, sym: u32) -> u64 { width(s.bytes(sym)).to_u64() }
+
+priv fn param_offsets(s: Symbols, params: [u32]) -> Vec<u64> {
+    let out: Vec<u64> = [0]
+    let off: u64 = 0
+    for p in params {
+        off = off + width_of(s, p)
+        out.push(off)
+    }
+    out
+}
+
+priv fn empty_overrides() -> Map<u32, MethodKey> { Map.new<u32, MethodKey>() }
+
+priv fn touches_regs(regs: dex.Registers, map: RegMap) -> bool {
+    for k in 0..regs.len() {
+        let r = regs.at(k).to_u64()
+        if regmap_get(map, r) != r || regmap_get(map, r + 1) != r + 1 { return true }
+    }
+    false
+}
+
+priv fn editable_invoke(op: u8, prepend: bool) -> bool {
+    is_static_invoke(op) || (prepend && is_direct_invoke(op))
+}
+
+priv fn pairs_follow_at(u: Unit, s: Symbols, insns: [u16], at: u64, map: RegMap, overrides: Map<u32, MethodKey>) -> bool {
+    let op = (insns[at] & 0xff).to_u8()
+    let pairs: Vec<u32> = []
+    let mut_overridden = false
+    if dex.ref_of(op) == .Method && at + 1 < insns.len() {
+        let ref_idx = insns[at + 1].to_u32()
+        if overrides.get_view(ref_idx) is .Some(key) {
+            mut_overridden = true
+            let regs = dex.registers(insns, at)
+            let cursor: u64 = if is_static_invoke(op) { 0 } else { 1 }
+            for ty in s.protos[key.proto.to_u64()].params {
+                let desc = s.bytes(ty)
+                let w = width(desc).to_u64()
+                if w == 2 && cursor < regs.len() { pairs.push(regs.at(cursor)) }
+                cursor = cursor + w
+            }
+        }
+    }
+    if !mut_overridden {
+        for p in u.wide_starts(s, insns, at) { pairs.push(p) }
+    }
+    if sets_wide(op) {
+        let regs = dex.registers(insns, at)
+        if regs.len() > 0 { pairs.push(regs.at(0)) }
+    }
+    for p in pairs {
+        let r = p.to_u64()
+        if regmap_get(map, r + 1) != regmap_get(map, r) + 1 { return false }
+    }
+    true
+}
+
+priv fn encodes_at(u: Unit, s: Symbols, insns: [u16], at: u64, map: RegMap, overrides: Map<u32, MethodKey>) -> bool {
+    if !pairs_follow_at(u, s, insns, at, map, overrides) { return false }
+    let op = (insns[at] & 0xff).to_u8()
+    let fmt = dex.format_of(op)
+    let regs = dex.registers(insns, at)
+    let n = regs.len()
+    let all4 = true
+    let all8 = true
+    let consecutive = true
+    let first: u64 = if n > 0 { regmap_get(map, regs.at(0).to_u64()) } else { 0 }
+    let prev: u64 = first
+    for k in 0..n {
+        let v = regmap_get(map, regs.at(k).to_u64())
+        if v > 15 { all4 = false }
+        if v > 255 { all8 = false }
+        if k > 0 && v != prev + 1 { consecutive = false }
+        prev = v
+    }
+    if fmt == .F35c || fmt == .F45cc { return all4 }
+    if fmt == .F3rc || fmt == .F4rcc { return consecutive }
+    if fmt == .F12x { return all4 || (is_short_move_op(op) && n > 0 && first <= 255) }
+    if fmt == .F22c || fmt == .F22s || fmt == .F22t { return all4 }
+    if fmt == .F22x { return n > 0 && first <= 255 }
+    if fmt == .F32x { return true }
+    if is_rebuilt_format(fmt) { return all8 }
+    false
+}
+
+priv fn can_remap_code(u: Unit, s: Symbols, code: dex.Code, map: RegMap, overrides: Map<u32, MethodKey>) -> bool fails { dex.Bad } {
+    let at: u64 = 0
+    while at < code.insns.len() {
+        let units = dex.insn_units(code.insns, at)?
+        if !dex.is_payload(code.insns[at]) {
+            let regs = dex.registers(code.insns, at)
+            if touches_regs(regs, map) {
+                if !pairs_follow_at(u, s, code.insns, at, map, overrides) { return false }
+                if !encodes_at(u, s, code.insns, at, map, overrides) { return false }
+            }
+        }
+        at = at + units
+    }
+    true
+}
+
+priv fn can_remap_body(u: Unit, s: Symbols, mut body: dex.Body, map: RegMap, overrides: Map<u32, MethodKey>) -> bool fails { dex.Bad } {
+    let total = body.len()?
+    for i in 0..total {
+        let units5 = body.units5(i)?
+        if !dex.is_payload(units5[0]) {
+            let regs = dex.registers(units5, 0)
+            if touches_regs(regs, map) {
+                if !pairs_follow_at(u, s, units5, 0, map, overrides) { return false }
+                if !encodes_at(u, s, units5, 0, map, overrides) { return false }
+            }
+        }
+    }
+    true
+}
+
+priv fn rebuild_units(units5: [u16; 5], regs: dex.Registers, map: RegMap) -> Option<Rebuilt> {
+    let op = (units5[0] & 0xff).to_u8()
+    let fmt = dex.format_of(op)
+    let n = regs.len()
+    if fmt == .F35c || fmt == .F45cc {
+        let out = blank5()
+        let r0: u64 = if n > 0 { regmap_get(map, regs.at(0).to_u64()) } else { 0 }
+        let r1: u64 = if n > 1 { regmap_get(map, regs.at(1).to_u64()) } else { 0 }
+        let r2: u64 = if n > 2 { regmap_get(map, regs.at(2).to_u64()) } else { 0 }
+        let r3: u64 = if n > 3 { regmap_get(map, regs.at(3).to_u64()) } else { 0 }
+        let r4: u64 = if n > 4 { regmap_get(map, regs.at(4).to_u64()) } else { 0 }
+        out[0] = op.to_u16() | (((n & 0xf).to_u16()) << 12) | (((r4 & 0xf).to_u16()) << 8)
+        out[1] = units5[1]
+        out[2] = ((r0 & 0xf).to_u16()) | (((r1 & 0xf).to_u16()) << 4)
+            | (((r2 & 0xf).to_u16()) << 8) | (((r3 & 0xf).to_u16()) << 12)
+        if fmt == .F45cc {
+            out[3] = units5[3]
+            return .Some(rebuilt_of(out, 4))
+        }
+        return .Some(rebuilt_of(out, 3))
+    }
+    if fmt == .F3rc || fmt == .F4rcc {
+        let out = blank5()
+        let start = regmap_get(map, regs.at(0).to_u64())
+        out[0] = op.to_u16() | (((n & 0xff).to_u16()) << 8)
+        out[1] = units5[1]
+        out[2] = (start & 0xffff).to_u16()
+        if fmt == .F4rcc {
+            out[3] = units5[3]
+            return .Some(rebuilt_of(out, 4))
+        }
+        return .Some(rebuilt_of(out, 3))
+    }
+    if fmt == .F12x {
+        let a = regmap_get(map, regs.at(0).to_u64())
+        let b = regmap_get(map, regs.at(1).to_u64())
+        let out = blank5()
+        if a <= 15 && b <= 15 {
+            out[0] = op.to_u16() | (((a & 0xf).to_u16()) << 8) | (((b & 0xf).to_u16()) << 12)
+            return .Some(rebuilt_of(out, 1))
+        }
+        let new_op: u8 = if op == 0x01 { 0x02 } else if op == 0x07 { 0x08 } else if op == 0x04 { 0x05 } else { return .None }
+        out[0] = new_op.to_u16() | (((a & 0xff).to_u16()) << 8)
+        out[1] = (b & 0xffff).to_u16()
+        return .Some(rebuilt_of(out, 2))
+    }
+    if fmt == .F22c || fmt == .F22s || fmt == .F22t {
+        let a = regmap_get(map, regs.at(0).to_u64())
+        let b = regmap_get(map, regs.at(1).to_u64())
+        let out = blank5()
+        out[0] = op.to_u16() | (((a & 0xf).to_u16()) << 8) | (((b & 0xf).to_u16()) << 12)
+        out[1] = units5[1]
+        return .Some(rebuilt_of(out, 2))
+    }
+    if fmt == .F22x {
+        let a = regmap_get(map, regs.at(0).to_u64())
+        let b = regmap_get(map, regs.at(1).to_u64())
+        let out = blank5()
+        out[0] = op.to_u16() | (((a & 0xff).to_u16()) << 8)
+        out[1] = (b & 0xffff).to_u16()
+        return .Some(rebuilt_of(out, 2))
+    }
+    if fmt == .F32x {
+        let a = regmap_get(map, regs.at(0).to_u64())
+        let b = regmap_get(map, regs.at(1).to_u64())
+        let out = blank5()
+        out[0] = op.to_u16()
+        out[1] = (a & 0xffff).to_u16()
+        out[2] = (b & 0xffff).to_u16()
+        return .Some(rebuilt_of(out, 3))
+    }
+    if fmt == .F11n {
+        let a = regmap_get(map, regs.at(0).to_u64())
+        let out = blank5()
+        if a <= 15 {
+            out[0] = op.to_u16() | (((a & 0xf).to_u16()) << 8) | (units5[0] & 0xf000)
+            return .Some(rebuilt_of(out, 1))
+        }
+        let nib = ((units5[0] >> 12) & 0xf).to_i64()
+        let lit = if nib >= 8 { nib - 16 } else { nib }
+        out[0] = 0x13 | (((a & 0xff).to_u16()) << 8)
+        out[1] = (lit.to_i32().to_u32() & 0xffff).to_u16()
+        return .Some(rebuilt_of(out, 2))
+    }
+    if fmt == .F11x {
+        let a = regmap_get(map, regs.at(0).to_u64())
+        let out = blank5()
+        out[0] = op.to_u16() | (((a & 0xff).to_u16()) << 8)
+        return .Some(rebuilt_of(out, 1))
+    }
+    if fmt == .F21c || fmt == .F21ih || fmt == .F21lh || fmt == .F21s || fmt == .F21t {
+        let a = regmap_get(map, regs.at(0).to_u64())
+        let out = blank5()
+        out[0] = op.to_u16() | (((a & 0xff).to_u16()) << 8)
+        out[1] = units5[1]
+        return .Some(rebuilt_of(out, 2))
+    }
+    if fmt == .F22b {
+        let a = regmap_get(map, regs.at(0).to_u64())
+        let b = regmap_get(map, regs.at(1).to_u64())
+        let out = blank5()
+        out[0] = op.to_u16() | (((a & 0xff).to_u16()) << 8)
+        out[1] = ((b & 0xff).to_u16()) | (units5[1] & 0xff00)
+        return .Some(rebuilt_of(out, 2))
+    }
+    if fmt == .F23x {
+        let a = regmap_get(map, regs.at(0).to_u64())
+        let b = regmap_get(map, regs.at(1).to_u64())
+        let c = regmap_get(map, regs.at(2).to_u64())
+        let out = blank5()
+        out[0] = op.to_u16() | (((a & 0xff).to_u16()) << 8)
+        out[1] = ((b & 0xff).to_u16()) | (((c & 0xff).to_u16()) << 8)
+        return .Some(rebuilt_of(out, 2))
+    }
+    if fmt == .F31c || fmt == .F31i || fmt == .F31t {
+        let a = regmap_get(map, regs.at(0).to_u64())
+        let out = blank5()
+        out[0] = op.to_u16() | (((a & 0xff).to_u16()) << 8)
+        out[1] = units5[1]
+        out[2] = units5[2]
+        return .Some(rebuilt_of(out, 3))
+    }
+    if fmt == .F51l {
+        let a = regmap_get(map, regs.at(0).to_u64())
+        let out = blank5()
+        out[0] = op.to_u16() | (((a & 0xff).to_u16()) << 8)
+        out[1] = units5[1]
+        out[2] = units5[2]
+        out[3] = units5[3]
+        out[4] = units5[4]
+        return .Some(rebuilt_of(out, 5))
+    }
+    .None
+}
+
+/// Applies `map` to every instruction in place. Returns false when an instruction cannot encode it.
+priv fn remap_body(mut body: dex.Body, u: Unit, s: Symbols, map: RegMap, overrides: Map<u32, MethodKey>) -> bool fails { dex.Bad } {
+    let index: u64 = 0
+    while index < body.len()? {
+        let units5 = body.units5(index)?
+        if !dex.is_payload(units5[0]) {
+            let regs = dex.registers(units5, 0)
+            if touches_regs(regs, map) {
+                if !pairs_follow_at(u, s, units5, 0, map, overrides) { return false }
+                if !encodes_at(u, s, units5, 0, map, overrides) { return false }
+                if rebuild_units(units5, regs, map) is .Some(rebuilt) {
+                    body.replace_array(index, rebuilt.units, rebuilt.len.to_u64())?
+                } else {
+                    return false
+                }
+            }
+        }
+        index = index + 1
+    }
+    true
+}
+
+pub struct ProtoApply {
+    pub code: dex.Code,
+    pub new_key: MethodKey,
+    pub changed_params: bool,
+}
+
+priv fn build_param_map(s: Symbols, edit: ProtoEdit, old_registers: u64, flags: u32) -> RegMap {
+    let receiver: u64 = if edit.is_constructor { 1 } else { 0 }
+    let incoming = Symbols.incoming(s, edit.key, flags).to_u64()
+    let first = old_registers - incoming + receiver
+    let offsets = param_offsets(s, edit.original_params)
+    let table = Map.new<u64, u64>()
+    let next = first
+    for index in 0..edit.parameters.len() {
+        let w = width_of(s, edit.parameters[index])
+        let source = edit.sources[index]
+        for it in 0..w {
+            if source != NO_SOURCE {
+                table.insert(first + offsets[source] + it, next)
+            }
+            next = next + 1
+        }
+    }
+    regmap_table(move table)
+}
+
+priv fn pack35(opcode: u8, count: u64, r0: u64, r1: u64, r2: u64, r3: u64, r4: u64, target: u32) -> Rebuilt {
+    let out = blank5()
+    out[0] = opcode.to_u16() | (((count & 0xf).to_u16()) << 12) | (((r4 & 0xf).to_u16()) << 8)
+    out[1] = (target & 0xffff).to_u16()
+    out[2] = ((r0 & 0xf).to_u16()) | (((r1 & 0xf).to_u16()) << 4)
+        | (((r2 & 0xf).to_u16()) << 8) | (((r3 & 0xf).to_u16()) << 12)
+    rebuilt_of(out, 3)
+}
+
+priv fn pack3rc(opcode: u8, start: u64, count: u64, target: u32) -> Rebuilt {
+    let out = blank5()
+    out[0] = opcode.to_u16() | (((count & 0xff).to_u16()) << 8)
+    out[1] = (target & 0xffff).to_u16()
+    out[2] = (start & 0xffff).to_u16()
+    rebuilt_of(out, 3)
+}
+
+priv fn pack_zero_const16(reg: u64) -> Rebuilt {
+    let out = blank5()
+    out[0] = 0x13 | (((reg & 0xff).to_u16()) << 8)
+    out[1] = 0
+    rebuilt_of(out, 2)
+}
+
+priv fn pack_const4(reg: u64, literal: u64) -> Rebuilt {
+    let out = blank5()
+    out[0] = 0x12 | (((reg & 0xf).to_u16()) << 8) | (((literal & 0xf).to_u16()) << 12)
+    rebuilt_of(out, 1)
+}
+
+priv fn pack22x(opcode: u8, a: u64, b: u64) -> Rebuilt {
+    let out = blank5()
+    out[0] = opcode.to_u16() | (((a & 0xff).to_u16()) << 8)
+    out[1] = (b & 0xffff).to_u16()
+    rebuilt_of(out, 2)
+}
+
+priv fn move_from16_for(s: Symbols, ty: u32) -> u8 {
+    let desc = s.bytes(ty)
+    let first = desc[0]
+    if first == 'L' || first == '[' { 0x08 } else if width(desc) == 2 { 0x05 } else { 0x02 }
+}
+
+priv fn can_extend_range(regs: dex.Registers, is_range: bool, edit: ProtoEdit, locals: u64) -> bool {
+    if !is_range || edit.moves_parameters { return false }
+    if regs.len() == 0 || locals == 0 { return false }
+    regs.at(regs.len() - 1).to_u64() == locals - 1
+}
+
+priv fn scratch_for(regs: dex.Registers, op: u8, edit: ProtoEdit, locals: u64) -> u64 {
+    let fmt = dex.format_of(op)
+    let five = fmt == .F35c || fmt == .F45cc
+    let range = fmt == .F3rc || fmt == .F4rcc
+    let total = regs.len() + edit.added
+    if five && total <= 5 {
+        if !edit.prepended { return 0 }
+        if locals <= 15 { return 1 }
+        return total
+    }
+    if can_extend_range(regs, range, edit, locals) { return edit.added }
+    total
+}
+
+priv fn new_arguments(s: Symbols, regs: dex.Registers, edit: ProtoEdit) -> Vec<u64> {
+    let receiver: u64 = if edit.is_constructor { 1 } else { 0 }
+    let out: Vec<u64> = []
+    for i in 0..receiver {
+        if i < regs.len() { out.push(regs.at(i).to_u64()) } else { out.push(NO_SOURCE) }
+    }
+    let offsets = param_offsets(s, edit.original_params)
+    for index in 0..edit.parameters.len() {
+        let w = width_of(s, edit.parameters[index])
+        let source = edit.sources[index]
+        for it in 0..w {
+            if source != NO_SOURCE {
+                let at = receiver + offsets[source] + it
+                if at < regs.len() { out.push(regs.at(at).to_u64()) } else { out.push(NO_SOURCE) }
+            } else {
+                out.push(NO_SOURCE)
+            }
+        }
+    }
+    out
+}
+
+priv fn rebuild_call(s: Symbols, op: u8, regs: dex.Registers, edit: ProtoEdit, locals: u64, target: u32) -> Vec<Rebuilt> {
+    let fmt = dex.format_of(op)
+    let five = fmt == .F35c || fmt == .F45cc
+    let range = fmt == .F3rc || fmt == .F4rcc
+    let short_op: u8 = if edit.is_constructor { 0x70 } else { 0x71 }
+    let range_op: u8 = if edit.is_constructor { 0x76 } else { 0x77 }
+    let original = new_arguments(s, regs, edit)
+    let out: Vec<Rebuilt> = []
+    if five && original.len() <= 5 && (!edit.prepended || locals <= 15) {
+        let v = original.clone()
+        if edit.appended_index is .Some(added) {
+            let offsets = param_offsets(s, edit.parameters)
+            let i_pos: Option<u64> = .None
+            for k in 0..edit.parameters.len() {
+                if std.bytes.eq(s.bytes(edit.parameters[k]), b"I") { i_pos = .Some(k); break }
+            }
+            if i_pos is .Some(ip) { v[offsets[added]] = v[offsets[ip]] }
+        }
+        let at0: u64 = if 0 < v.len() { if v[0] == NO_SOURCE { locals } else { v[0] } } else { 0 }
+        let at1: u64 = if 1 < v.len() { if v[1] == NO_SOURCE { locals } else { v[1] } } else { 0 }
+        let at2: u64 = if 2 < v.len() { if v[2] == NO_SOURCE { locals } else { v[2] } } else { 0 }
+        let at3: u64 = if 3 < v.len() { if v[3] == NO_SOURCE { locals } else { v[3] } } else { 0 }
+        let at4: u64 = if 4 < v.len() { if v[4] == NO_SOURCE { locals } else { v[4] } } else { 0 }
+        let call = pack35(short_op, v.len(), at0, at1, at2, at3, at4, target)
+        if edit.prepended {
+            out.push(pack_const4(locals, 0))
+            out.push(call)
+        } else {
+            out.push(call)
+        }
+        return out
+    }
+    if can_extend_range(regs, range, edit, locals) {
+        out.push(pack_zero_const16(locals))
+        out.push(pack3rc(range_op, regs.at(0).to_u64(), original.len(), target))
+        return out
+    }
+    let types: Vec<u32> = []
+    if edit.is_constructor { types.push(edit.key.class) }
+    for p in edit.parameters { types.push(p) }
+    let word: u64 = 0
+    for ty in types {
+        let source = if word < original.len() { original[word] } else { NO_SOURCE }
+        if source == NO_SOURCE {
+            out.push(pack_zero_const16(locals + word))
+        } else {
+            out.push(pack22x(move_from16_for(s, ty), locals + word, source))
+        }
+        word = word + width_of(s, ty)
+    }
+    out.push(pack3rc(range_op, locals, original.len(), target))
+    out
+}
+
+priv fn edit_calls_body(
+    u: Unit, s: Symbols, code: dex.Code, key: MethodKey, flags: u32, edits: Map<MethodKey, ProtoEdit>,
+    prepend_mode: bool, targets: Map<MethodKey, u32>,
+) -> Option<dex.Body> fails { dex.Bad } {
+    let incoming = Symbols.incoming(s, key, flags).to_u64()
+    let regs_total = code.registers.to_u64()
+    let locals = if regs_total >= incoming { regs_total - incoming } else { 0 }
+    let found = false
+    let best: u64 = 0
+    let at: u64 = 0
+    while at < code.insns.len() {
+        let units = dex.insn_units(code.insns, at)?
+        let head = code.insns[at]
+        if !dex.is_payload(head) {
+            let op = (head & 0xff).to_u8()
+            if editable_invoke(op, prepend_mode) {
+                let ref_idx = code.insns[at + 1].to_u32()
+                if ref_idx.to_u64() < u.methods.len() {
+                    let callee = u.methods[ref_idx.to_u64()]
+                    if edits.get_view(callee) is .Some(edit) {
+                        let regs = dex.registers(code.insns, at)
+                        let needed = scratch_for(regs, op, edit, locals)
+                        found = true
+                        if needed > best { best = needed }
+                    }
+                }
+            }
+        }
+        at = at + units
+    }
+    if !found { return .None }
+    let body = dex.Body.decode(code)?
+    if best > 0 {
+        body.registers = (regs_total + best).to_u16()
+        if !remap_body(mut body, u, s, regmap_shift(locals, best), empty_overrides())? {
+            fail dex.Bad { at: 0, what: "cannot add scratch registers" }
+        }
+    }
+    let initial = body.len()?
+    let pos = initial
+    while pos > 0 {
+        pos = pos - 1
+        let first = body.unit0(pos)?
+        if dex.is_payload(first) { continue }
+        let op = (first & 0xff).to_u8()
+        if !editable_invoke(op, prepend_mode) { continue }
+        let ref_idx = body.ref_index(pos)?
+        if ref_idx.to_u64() >= u.methods.len() { continue }
+        let callee = u.methods[ref_idx.to_u64()]
+        if edits.get_view(callee) is .Some(edit) {
+            let units5 = body.units5(pos)?
+            let regs = dex.registers(units5, 0)
+            let target = if targets.get_view(edit.new_key) is .Some(t) { t } else { ref_idx }
+            let reps = rebuild_call(s, op, regs, edit, locals, target)
+            for offi in 0..reps.len() {
+                let rep = reps[offi]
+                if offi == 0 {
+                    body.replace_array(pos, rep.units, rep.len.to_u64())?
+                } else {
+                    body.insert_array(pos + offi, rep.units, rep.len.to_u64())?
+                }
+            }
+        }
+    }
+    .Some(body)
+}
+
+/// Whether this method's calls or its own prototype are affected by `plan`.
+pub fn ProtoPlan.affected(plan: ProtoPlan, u: Unit, s: Symbols, key: MethodKey, code: dex.Code, prepend_mode: bool) -> bool fails { dex.Bad } {
+    if plan.edits.get_view(key) is .Some(_) { return true }
+    let at: u64 = 0
+    while at < code.insns.len() {
+        let units = dex.insn_units(code.insns, at)?
+        let head = code.insns[at]
+        if !dex.is_payload(head) {
+            let op = (head & 0xff).to_u8()
+            if editable_invoke(op, prepend_mode) && at + 1 < code.insns.len() {
+                let ref_idx = code.insns[at + 1].to_u32()
+                if ref_idx.to_u64() < u.methods.len() {
+                    if plan.edits.get_view(u.methods[ref_idx.to_u64()]) is .Some(_) { return true }
+                }
+            }
+        }
+        at = at + units
+    }
+    false
+}
+
+/// Applies call-site and prototype edits to one method. Returns none when unaffected.
+pub fn ProtoPlan.apply(
+    plan: ProtoPlan, mut u: Unit, s: Symbols, code: dex.Code, key: MethodKey, flags: u32, prepend_mode: bool,
+    mut slots: ProtoSlots,
+) -> Option<ProtoApply> fails { dex.Bad } {
+    let own: Option<ProtoEdit> = .None
+    if plan.edits.get_view(key) is .Some(edit) { own = .Some(edit.to_owned()) }
+    // Gather edited callees used by this method, then add their pool entries.
+    let targets = Map.new<MethodKey, u32>()
+    let overrides = Map.new<u32, MethodKey>()
+    let at: u64 = 0
+    while at < code.insns.len() {
+        let units = dex.insn_units(code.insns, at)?
+        let head = code.insns[at]
+        if !dex.is_payload(head) {
+            let op = (head & 0xff).to_u8()
+            if editable_invoke(op, prepend_mode) {
+                let ref_idx = code.insns[at + 1].to_u32()
+                if ref_idx.to_u64() < u.methods.len() {
+                    let callee = u.methods[ref_idx.to_u64()]
+                    if plan.edits.get_view(callee) is .Some(edit) {
+                        let idx = slots.slot_for(mut u, s, edit.key, edit.new_key)?
+                        targets.insert(edit.new_key, idx)
+                        overrides.insert(idx, edit.new_key)
+                    }
+                }
+            }
+        }
+        at = at + units
+    }
+    let call_body = edit_calls_body(u, s, code, key, flags, plan.edits, prepend_mode, targets)?
+    let body_opt: Option<dex.Body> = match call_body {
+        .Some(b) => .Some(b),
+        .None => {
+            if own is .None { return .None }
+            .Some(dex.Body.decode(code)?)
+        },
+    }
+    if own is .Some(edit) {
+        let body = match body_opt { .Some(b) => b, .None => fail dex.Bad { at: 0, what: "missing body" } }
+        let old_regs = body.registers.to_u64()
+        let movers = edit.moves_parameters
+        let param_map = if movers { build_param_map(s, edit, old_regs, flags) } else { regmap_identity() }
+        body.registers = (old_regs + edit.added).to_u16()
+        if movers {
+            if !remap_body(mut body, u, s, param_map, overrides)? {
+                fail dex.Bad { at: 0, what: "cannot move parameters" }
+            }
+        }
+        body.ins = Symbols.incoming(s, edit.new_key, flags).to_u16()
+        let new_code = dex.Body.encode(mut body, u.dex)?
+        .Some(ProtoApply { code: new_code, new_key: edit.new_key, changed_params: true })
+    } else {
+        let body = match body_opt { .Some(b) => b, .None => return .None }
+        let new_code = dex.Body.encode(mut body, u.dex)?
+        .Some(ProtoApply { code: new_code, new_key: key, changed_params: false })
+    }
+}
+
+// Planning.
+
+priv fn swap_order(s: Symbols, key: MethodKey, seed: i64) -> Option<Vec<u64>> {
+    let params = s.protos[key.proto.to_u64()].params
+    let pairs: Vec<u64> = []
+    for i in 0..params.len() {
+        if i + 1 >= params.len() { break }
+        let a = s.bytes(params[i])
+        let b = s.bytes(params[i + 1])
+        if a.len() > 0 && b.len() > 0 && a[0] == 'L' && b[0] == 'L' && !std.bytes.eq(a, b) {
+            pairs.push(i)
+        }
+    }
+    if pairs.len() == 0 { return .None }
+    let text = s.method_bytes(key)
+    let hash = java_hash(text).to_i64()
+    let random = Random.new(seed ^ hash)
+    let first = pairs[random.below(pairs.len())]
+    let order: Vec<u64> = []
+    for i in 0..params.len() { order.push(i) }
+    order[first] = first + 1
+    order[first + 1] = first
+    .Some(move order)
+}
+
+priv fn append_position(s: Symbols, params: [u32]) -> u64 {
+    let last: i64 = -1
+    for i in 0..params.len() {
+        if std.bytes.eq(s.bytes(params[i]), b"Landroidx/compose/runtime/Composer;") { last = i.to_i64() }
+    }
+    let start = (last + 1).to_u64()
+    let masks = params.len() - start
+    let ok = last >= 0 && masks < params.len() && masks >= 2
+    if ok {
+        for i in start..params.len() {
+            if !std.bytes.eq(s.bytes(params[i]), b"I") { return params.len() }
+        }
+        return params.len() - 1
+    }
+    params.len()
+}
+
+priv fn vec_insert_u64(mut v: Vec<u64>, i: u64, x: u64) {
+    let n = v.len()
+    v.push(x)
+    let j = n
+    while j > i {
+        v[j] = v[j - 1]
+        j = j - 1
+    }
+    v[i] = x
+}
+
+priv fn make_edit(
+    s: Symbols, key: MethodKey, move order: Option<Vec<u64>>, appended: bool, append_at: u64, prepended: bool,
+    sym_i: u32, sym_z: u32, is_constructor: bool,
+) -> ProtoEdit {
+    let original: Vec<u32> = []
+    for p in s.protos[key.proto.to_u64()].params { original.push(p) }
+    let sources: Vec<u64> = []
+    let has_order = order is .Some(_)
+    if order is .Some(o) {
+        for x in o { sources.push(x) }
+    } else {
+        for i in 0..original.len() { sources.push(i) }
+    }
+    if appended { vec_insert_u64(mut sources, append_at, NO_SOURCE) }
+    if prepended { vec_insert_u64(mut sources, 0, NO_SOURCE) }
+    let appended_index: Option<u64> = if appended {
+        .Some(if prepended { append_at + 1 } else { append_at })
+    } else { .None }
+    let parameters: Vec<u32> = []
+    let added: u64 = 0
+    for index in 0..sources.len() {
+        let source = sources[index]
+        if source != NO_SOURCE {
+            parameters.push(original[source])
+        } else {
+            if appended_index is .Some(idx) && idx == index {
+                parameters.push(sym_i)
+            } else {
+                parameters.push(sym_z)
+            }
+            added = added + 1
+        }
+    }
+    let last_index = if sources.len() > 0 { sources.len() - 1 } else { 0 }
+    let app_last = if appended_index is .Some(idx) { idx == last_index } else { false }
+    let moves = has_order || prepended || (appended && !app_last)
+    let new_key = MethodKey { class: key.class, name: key.name, proto: key.proto }
+    ProtoEdit {
+        key, new_key, original_params: original, parameters, sources, order: move order,
+        appended, append_at, prepended, appended_index, added, moves_parameters: moves, is_constructor,
+    }
+}
+
+priv fn static_edit(
+    s: Symbols, key: MethodKey, swap: bool, append: bool, prepend: bool, seed: i64, sym_i: u32, sym_z: u32,
+) -> Option<ProtoEdit> {
+    let order: Option<Vec<u64>> = if swap { swap_order(s, key, seed) } else { .None }
+    let params = s.protos[key.proto.to_u64()].params
+    let has_i = false
+    for p in params { if std.bytes.eq(s.bytes(p), b"I") { has_i = true } }
+    let appended = append && has_i
+    if !prepend && ((swap && order is .None) || (append && !appended)) { return .None }
+    let append_at = if appended { append_position(s, params) } else { 0 }
+    .Some(make_edit(s, key, move order, appended, append_at, prepend, sym_i, sym_z, false))
+}
+
+priv fn has_lambda_constructor(a: App, home: Home, s: Symbols) -> bool {
+    let unit = a.units[home.unit]
+    let c = a.class(home)
+    if (c.flags & 0x1000) == 0 {
+        let any = false
+        for itf in c.interfaces {
+            if std.bytes.starts_with(s.bytes(unit.types[itf.to_u64()]), b"Lkotlin/jvm/functions/Function") { any = true }
+        }
+        if !any { return false }
+    }
+    let constructors: Vec<MethodKey> = []
+    for at in 0..method_count(c) {
+        let mid = method_at(c, at).id
+        let key = unit.methods[mid.to_u64()]
+        if std.bytes.eq(s.bytes(key.name), b"<init>") { constructors.push(key) }
+    }
+    if constructors.len() != 1 { return false }
+    let key = constructors[0]
+    let params = s.protos[key.proto.to_u64()].params
+    if params.len() != 1 { return true }
+    let desc = s.bytes(params[0])
+    !(std.bytes.eq(desc, b"I") || std.bytes.eq(desc, b"B"))
+}
+
+priv fn method_signature(s: Symbols, key: MethodKey) -> Vec<u32> {
+    let shape = s.protos[key.proto.to_u64()]
+    let out: Vec<u32> = [key.name, shape.ret]
+    for p in shape.params { out.push(p) }
+    out
+}
+
+priv fn edit_signature(s: Symbols, edit: ProtoEdit) -> Vec<u32> {
+    let ret = s.protos[edit.key.proto.to_u64()].ret
+    let out: Vec<u32> = [edit.key.name, ret]
+    for p in edit.parameters { out.push(p) }
+    out
+}
+
+priv fn can_move_parameters(u: Unit, s: Symbols, code: dex.Code, flags: u32, edit: ProtoEdit) -> bool fails { dex.Bad } {
+    if !edit.moves_parameters { return true }
+    let map = build_param_map(s, edit, code.registers.to_u64(), flags)
+    can_remap_code(u, s, code, map, empty_overrides())?
+}
+
+priv fn drop_rejected(mut edits: Map<MethodKey, ProtoEdit>, rejected: Set<MethodKey>, mut skipped: u64) -> u64 {
+    for k in rejected.items_view() {
+        if edits.remove(k) is .Some(_) { skipped = skipped + 1 }
+    }
+    skipped
+}
+
+priv fn call_overrides(
+    u: Unit, s: Symbols, code: dex.Code, edits: Map<MethodKey, ProtoEdit>, prepend_mode: bool,
+) -> Map<u32, MethodKey> fails { dex.Bad } {
+    let out = Map.new<u32, MethodKey>()
+    let at: u64 = 0
+    while at < code.insns.len() {
+        let units = dex.insn_units(code.insns, at)?
+        let head = code.insns[at]
+        if !dex.is_payload(head) {
+            let op = (head & 0xff).to_u8()
+            if editable_invoke(op, prepend_mode) {
+                let ref_idx = code.insns[at + 1].to_u32()
+                if ref_idx.to_u64() < u.methods.len() {
+                    let callee = u.methods[ref_idx.to_u64()]
+                    if edits.get_view(callee) is .Some(edit) { out.insert(ref_idx, edit.new_key) }
+                }
+            }
+        }
+        at = at + units
+    }
+    out
+}
+
+priv fn reject_inherited(a: App, s: Symbols, ref_key: MethodKey, edits: Map<MethodKey, ProtoEdit>, mut rejected: Set<MethodKey>) {
+    let home = match a.home(ref_key.class) { .Some(h) => h, .None => return }
+    let c = a.class(home)
+    if c.super == dex.NO_INDEX { return }
+    let super_sym = a.units[home.unit].types[c.super.to_u64()]
+    if std.bytes.eq(s.bytes(super_sym), b"Ljava/lang/Object;") { return }
+    if a.resolve_method(ref_key) is .Found(found) {
+        let owner_ty = a.units[found.home.unit].types[a.class(found.home).ty.to_u64()]
+        if owner_ty != ref_key.class {
+            let member_key = a.method_key(found)
+            if edits.get_view(member_key) is .Some(edit) { let _ = rejected.insert(edit.key) }
+        }
+    }
+}
+
+priv fn reject_calls(
+    a: App, s: Symbols, prepend_mode: bool, edits: Map<MethodKey, ProtoEdit>, mut rejected: Set<MethodKey>,
+) fails { dex.Bad } {
+    for ui in 0..a.units.len() {
+        let class_count = a.units[ui].dex.classes.len()
+        for ci in 0..class_count {
+            let home = Home { unit: ui, class: ci }
+            if !a.is_loaded(home) { continue }
+            let c = a.class(home)
+            let unit = a.units[ui]
+            for at in 0..method_count(c) {
+                let m = method_at(c, at)
+                let key = unit.methods[m.id.to_u64()]
+                let flags = m.flags
+                if m.code is .Some(code) {
+                    let incoming = Symbols.incoming(s, key, flags).to_u64()
+                    let regs_total = code.registers.to_u64()
+                    let locals = if regs_total >= incoming { regs_total - incoming } else { 0 }
+                    let users: Vec<MethodKey> = []
+                    let scratch: u64 = 0
+                    let pos: u64 = 0
+                    while pos < code.insns.len() {
+                        let units = dex.insn_units(code.insns, pos)?
+                        let head = code.insns[pos]
+                        if !dex.is_payload(head) {
+                            let op = (head & 0xff).to_u8()
+                            if editable_invoke(op, prepend_mode) {
+                                let ref_idx = code.insns[pos + 1].to_u32()
+                                if ref_idx.to_u64() < unit.methods.len() {
+                                    let callee = unit.methods[ref_idx.to_u64()]
+                                    if edits.get_view(callee) is .Some(edit) {
+                                        let regs = dex.registers(code.insns, pos)
+                                        let needed = scratch_for(regs, op, edit, locals)
+                                        if needed != 0 {
+                                            if needed > scratch { scratch = needed }
+                                            users.push(edit.key)
+                                        }
+                                    } else if is_static_invoke(op) {
+                                        reject_inherited(a, s, callee, edits, mut rejected)
+                                    }
+                                }
+                            }
+                        }
+                        pos = pos + units
+                    }
+                    if scratch > 0 {
+                        let fits = locals + scratch <= 255 && can_remap_code(unit, s, code, regmap_shift(locals, scratch), empty_overrides())?
+                        if !fits {
+                            for ukey in users { rejected.insert(ukey) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Plans all prototype edits, dropping those that cannot be encoded.
+pub fn plan_prototypes(mut a: App, scope: Scope, swap: bool, append: bool, prepend: bool, seed: i64) -> ProtoPlan fails { dex.Bad } {
+    let sym_i = a.symbols.of(b"I")
+    let sym_z = a.symbols.of(b"Z")
+    let pending: Vec<ProtoEdit> = []
+    let skipped: u64 = 0
+    for ui in 0..a.units.len() {
+        let class_count = a.units[ui].dex.classes.len()
+        for ci in 0..class_count {
+            let home = Home { unit: ui, class: ci }
+            if !a.is_loaded(home) { continue }
+            let c = a.class(home)
+            let unit = a.units[ui]
+            let edit_ctor = prepend && has_lambda_constructor(a, home, a.symbols)
+            let signatures = Map.new<Vec<u32>, bool>()
+            let have_signatures = false
+            for at in 0..method_count(c) {
+                let m = method_at(c, at)
+                let key = unit.methods[m.id.to_u64()]
+                let flags = m.flags
+                if m.code is .None { continue }
+                if !scope.has_method(a.symbols, key) { continue }
+                let is_ctor = std.bytes.eq(a.symbols.bytes(key.name), b"<init>")
+                let edit_opt: Option<ProtoEdit> = if is_static(flags) && is_short(a.symbols.bytes(key.name)) {
+                    static_edit(a.symbols, key, swap, append, prepend, seed, sym_i, sym_z)
+                } else if edit_ctor && is_ctor {
+                    .Some(make_edit(a.symbols, key, .None, false, 0, true, sym_i, sym_z, true))
+                } else {
+                    .None
+                }
+                if edit_opt is .None { continue }
+                let edit = match edit_opt { .Some(e) => e, .None => continue }
+                let code = match m.code { .Some(cd) => cd, .None => continue }
+                if !can_move_parameters(unit, a.symbols, code, flags, edit)? {
+                    skipped = skipped + 1
+                    continue
+                }
+                if !have_signatures {
+                    have_signatures = true
+                    for a2 in 0..method_count(c) {
+                        let k2 = unit.methods[method_at(c, a2).id.to_u64()]
+                        signatures.insert(method_signature(a.symbols, k2), true)
+                    }
+                }
+                let sig = edit_signature(a.symbols, edit)
+                if signatures.get_view(sig) is .Some(_) {
+                    skipped = skipped + 1
+                    continue
+                }
+                signatures.insert(move sig, true)
+                pending.push(edit)
+            }
+        }
+    }
+    // Give each pending edit its new prototype symbol.
+    for i in 0..pending.len() {
+        let ret = a.symbols.protos[pending[i].key.proto.to_u64()].ret
+        let proto = a.symbols.proto(ret, pending[i].parameters.view_of())
+        pending[i].new_key = MethodKey { class: pending[i].key.class, name: pending[i].key.name, proto }
+    }
+    let edits = Map.new<MethodKey, ProtoEdit>()
+    for e in move pending { edits.insert(e.key, e) }
+    // Drop edits whose calls cannot be encoded.
+    let rejected = Set.new<MethodKey>()
+    reject_calls(a, a.symbols, prepend, edits, mut rejected)?
+    skipped = drop_rejected(mut edits, rejected, mut skipped)
+    rejected.clear()
+    let class_types: Vec<u32> = []
+    for k in edits.keys_view() {
+        let mut_found = false
+        for t in class_types { if t == k.class { mut_found = true } }
+        if !mut_found { class_types.push(k.class) }
+    }
+    for ty in class_types {
+        let home = match a.home(ty) { .Some(h) => h, .None => continue }
+        let c = a.class(home)
+        let unit = a.units[home.unit]
+        for at in 0..method_count(c) {
+            let m = method_at(c, at)
+            let key = unit.methods[m.id.to_u64()]
+            if edits.get_view(key) is .Some(edit) {
+                if edit.moves_parameters {
+                    if m.code is .Some(code) {
+                        let flags = m.flags
+                        let empty_targets = Map.new<MethodKey, u32>()
+                        let called_opt = edit_calls_body(unit, a.symbols, code, key, flags, edits, prepend, empty_targets)?
+                        match called_opt {
+                            .Some(called) => {
+                                let overrides = call_overrides(unit, a.symbols, code, edits, prepend)?
+                                let old_regs = called.registers.to_u64()
+                                let map = build_param_map(a.symbols, edit, old_regs, flags)
+                                let mut_called = called
+                                if !can_remap_body(unit, a.symbols, mut mut_called, map, overrides)? { rejected.insert(edit.key) }
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+    skipped = drop_rejected(mut edits, rejected, mut skipped)
+    ProtoPlan { edits, skipped }
+}

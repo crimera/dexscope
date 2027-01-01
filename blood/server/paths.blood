@@ -1,0 +1,63 @@
+namespace server
+
+/// An APK path made absolute and folded, without following links.
+pub fn normalize(apk: str) -> str needs { std.sys.Fs } fails { Failure } {
+    let trimmed = apk.trim()
+    if trimmed == "" || trimmed == "." || trimmed == ".." {
+        let shown = Obj.new()
+        shown.text("apk", if apk == "" { "" } else { safe_message(apk) })
+        fail failure(
+            "INVALID_ARGUMENT", "apk must be a non-empty absolute or relative path; '.' and '..' are not valid APK identities.",
+            "Provide a path such as /data/sample.apk or ./sample.apk.",
+        ).with_diagnostics(shown.done())
+    }
+    if apk.starts_with("/") { return std.path.normalize(apk) }
+    let cwd = std.sys.Fs.resolve(".") catch { std.sys.IoError { .. } => "/" }
+    std.path.normalize("$cwd/$apk")
+}
+
+pub fn not_found(apk: str) -> Failure {
+    failure("APK_NOT_FOUND", "APK '$apk' was not found or is not a regular file.", "Provide an existing readable APK/container path on disk.")
+}
+
+/// The path of a readable regular file, reached without links other than root's top-level aliases
+/// such as macOS `/tmp`.
+pub fn resolve(apk: str) -> str needs { std.sys.Fs } fails { Failure } {
+    let path = normalize(apk)?
+    let current = ""
+    for part in path.split("/") {
+        if part == "" { continue }
+        current = "$current/$part"
+        let st = std.sys.Fs.lstat(current) catch { std.sys.IoError { .. } => fail not_found(apk) }
+        if st.kind == .Symlink {
+            if !system_alias(current) {
+                fail failure(
+                    "APK_NOT_FOUND", "APK '$apk' uses a symlinked path component and was rejected.",
+                    "Provide a regular APK path without user-controlled symlink components.",
+                )
+            }
+            current = std.sys.Fs.resolve(current) catch {
+                std.sys.IoError { .. } => fail failure(
+                    "APK_NOT_FOUND", "APK '$apk' could not resolve its system path alias.",
+                    "Provide an existing readable APK/container path on disk.",
+                )
+            }
+        }
+    }
+    let st = std.sys.Fs.lstat(current) catch { std.sys.IoError { .. } => fail not_found(apk) }
+    if st.kind != .File { fail not_found(apk) }
+    let fd = std.sys.Fs.open(current, .Read) catch {
+        std.sys.IoError { .. } => fail failure(
+            "APK_NOT_READABLE", "APK '$apk' is not readable.", "Check permissions or replace the APK at the supplied path.",
+        )
+    }
+    std.sys.Fs.close_quiet(move fd)
+    current
+}
+
+/// Whether `path` is a link that belongs to the system, such as macOS `/tmp`: only root can create
+/// an entry in the root directory.
+pub fn system_alias(path: str) -> bool needs { std.sys.Fs } {
+    if !path.starts_with("/") || path[1..path.len()].contains("/") { return false }
+    if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) is .Ok(st) { st.kind == .Dir } else { false }
+}

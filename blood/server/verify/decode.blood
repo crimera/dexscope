@@ -1,0 +1,268 @@
+namespace server
+
+/// How an instruction names its registers. `Five` lists `count` of them, and `Range` has the first
+/// in `regs[0]`.
+@derive(Copy, Eq)
+pub enum VShape { None, One, Two, Three, Five, Range }
+
+/// One instruction as dexlib2 reads it from a DEX file, without any check on widths or registers:
+/// those are for the verifier to report.
+@derive(Copy, Eq)
+pub struct VInsn {
+    /// The opcode byte, or the identifier of a payload. Zero for an unknown opcode.
+    pub op: u16,
+    pub info: OpcodeInfo,
+    pub units: i32,
+    pub shape: VShape = .None,
+    pub count: u32 = 0,
+    pub regs: [u32; 5] = [0, 0, 0, 0, 0],
+    pub literal: Option<i64> = .None,
+    pub branch: Option<i32> = .None,
+    /// The pool of `index`, or none without a reference.
+    pub reference: ReferenceKind = .None,
+    pub index: u32 = 0,
+    /// The element width of an array payload, or the size of a switch payload.
+    pub size: u32 = 0,
+    pub position: u64,
+    pub unknown: bool = false,
+    /// Where a pool index above `i32.MAX` is, which dexlib2 refuses to look up.
+    pub bad_index: Option<u64> = .None,
+    /// Where an array payload has an element count above `i32.MAX`.
+    pub bad_count: Option<u64> = .None,
+    pub array_overflow: bool = false,
+}
+
+/// dexlib2 cannot read past such an instruction. The message it gives, if so.
+pub fn VInsn.walk_error(i: VInsn) -> Option<str> {
+    if i.bad_count is .Some(at) { return .Some(small_uint_message(at)) }
+    if i.array_overflow { return .Some("Invalid array-payload instruction: element width*count overflows") }
+    .None
+}
+
+pub fn VInsn.is_payload(i: VInsn) -> bool { i.op >= 0x100 }
+
+/// The registers an instruction names, in operand order.
+pub fn VInsn.registers(i: VInsn) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for k in 0..i.register_count() { out.push(i.register(k)) }
+    out
+}
+
+pub fn VInsn.register_count(i: VInsn) -> u64 {
+    match i.shape {
+        .None => 0
+        .One => 1
+        .Two => 2
+        .Three => 3
+        .Five => std.num.min(i.count, 5).to_u64()
+        .Range => i.count.to_u64()
+    }
+}
+
+pub fn VInsn.register(i: VInsn, k: u64) -> u32 { if i.shape == .Range { i.regs[0] + k.to_u32() } else { i.regs[k] } }
+
+priv fn small_uint_message(at: u64) -> str { "Encountered small uint that is out of range at offset 0x${flow_hex(at)}" }
+pub fn small_uint_failure(at: u64) -> Failure { internal_error(small_uint_message(at)) }
+
+pub fn flow_hex(n: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let digits: u64 = 1
+    while digits < 16 && (n >> (digits * 4)) != 0 { digits = digits + 1 }
+    out.push_hex(n, digits, .Lower)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn need_bytes(d: [u8], at: u64, n: u64) -> () fails { Failure } {
+    if at > d.len() || d.len() - at < n {
+        fail internal_error("Index ${std.num.max(at, d.len())} out of bounds for length ${d.len()}")
+    }
+}
+
+pub fn read_u8(d: [u8], at: u64) -> u8 fails { Failure } {
+    need_bytes(d, at, 1)?
+    d[at]
+}
+
+pub fn read_u16(d: [u8], at: u64) -> u16 fails { Failure } {
+    need_bytes(d, at, 2)?
+    std.bytes.load_u16_le(d, at)
+}
+
+pub fn read_u32(d: [u8], at: u64) -> u32 fails { Failure } {
+    need_bytes(d, at, 4)?
+    std.bytes.load_u32_le(d, at)
+}
+
+priv fn read_i16(d: [u8], at: u64) -> i32 fails { Failure } { sign16(read_u16(d, at)?) }
+priv fn sign16(v: u16) -> i32 { if v < 0x8000 { v.to_i32() } else { v.to_i32() - 0x10000 } }
+priv fn sign8(v: u8) -> i32 { if v < 0x80 { v.to_i32() } else { v.to_i32() - 0x100 } }
+
+/// Reads the instruction at byte `at`. Only a read past the end of the file fails.
+pub fn decode_one(d: [u8], at: u64) -> VInsn fails { Failure } {
+    let unit = read_u16(d, at)?
+    let op = if (unit & 0xff) == 0 { unit } else { unit & 0xff }
+    let .Some(info) = dexlib2_opcode_info(op) else {
+        return VInsn { op: 0, info: opcode_at(0), units: 1, position: at, unknown: true }
+    }
+    let i = VInsn { op, info, units: info.format.width().to_i32(), position: at }
+    let aa = (unit >> 8).to_u32()
+    let a = aa & 0xf
+    let b = aa >> 4
+    match info.format {
+        .F10x => {}
+        .F10t => i.branch = .Some(sign8(aa.to_u8()))
+        .F11n => {
+            one(mut i, a)
+            i.literal = .Some((if b < 8 { b.to_i32() } else { b.to_i32() - 16 }).to_i64())
+        }
+        .F11x => one(mut i, aa)
+        .F12x | .F22cs => two(mut i, a, b)
+        .F20bc => {
+            // The pool is in the top two bits of the kind byte.
+            i.reference = match aa >> 6 { 0 => .Type, 1 => .Field, 2 => .Method, _ => .MethodProto }
+            i.index = read_u16(d, at + 2)?.to_u32()
+        }
+        .F20t => i.branch = .Some(read_i16(d, at + 2)?)
+        .F21c => {
+            one(mut i, aa)
+            refer(mut i, read_u16(d, at + 2)?)
+        }
+        .F21ih => {
+            one(mut i, aa)
+            i.literal = .Some(read_i16(d, at + 2)?.to_i64() * 0x10000)
+        }
+        .F21lh => {
+            one(mut i, aa)
+            i.literal = .Some((read_u16(d, at + 2)?.to_u64() << 48).to_i64())
+        }
+        .F21s => {
+            one(mut i, aa)
+            i.literal = .Some(read_i16(d, at + 2)?.to_i64())
+        }
+        .F21t => {
+            one(mut i, aa)
+            i.branch = .Some(read_i16(d, at + 2)?)
+        }
+        .F22b => {
+            two(mut i, aa, read_u8(d, at + 2)?.to_u32())
+            i.literal = .Some(sign8(read_u8(d, at + 3)?).to_i64())
+        }
+        .F22c => {
+            two(mut i, a, b)
+            refer(mut i, read_u16(d, at + 2)?)
+        }
+        .F22s => {
+            two(mut i, a, b)
+            i.literal = .Some(read_i16(d, at + 2)?.to_i64())
+        }
+        .F22t => {
+            two(mut i, a, b)
+            i.branch = .Some(read_i16(d, at + 2)?)
+        }
+        .F22x => two(mut i, aa, read_u16(d, at + 2)?.to_u32())
+        .F23x => {
+            let next = read_u16(d, at + 2)?.to_u32()
+            i.shape = .Three
+            i.regs = [aa, next & 0xff, next >> 8, 0, 0]
+        }
+        .F30t => i.branch = .Some(read_u32(d, at + 2)?.to_i32())
+        .F31c => {
+            one(mut i, aa)
+            let index = read_u32(d, at + 2)?
+            if index > 0x7fffffff {
+                i.bad_index = .Some(at + 2)
+            } else {
+                i.reference = info.reference
+                i.index = index
+            }
+        }
+        .F31i => {
+            one(mut i, aa)
+            i.literal = .Some(read_u32(d, at + 2)?.to_i32().to_i64())
+        }
+        .F31t => {
+            one(mut i, aa)
+            i.branch = .Some(read_u32(d, at + 2)?.to_i32())
+        }
+        .F32x => two(mut i, read_u16(d, at + 2)?.to_u32(), read_u16(d, at + 4)?.to_u32())
+        .F35c | .F35mi | .F35ms | .F45cc => {
+            let r = read_u16(d, at + 4)?.to_u32()
+            let index = read_u16(d, at + 2)?
+            if info.format == .F45cc { need_bytes(d, at + 6, 2)? }
+            i.shape = .Five
+            i.count = b
+            i.regs = [r & 0xf, (r >> 4) & 0xf, (r >> 8) & 0xf, r >> 12, a]
+            if info.reference != .None { refer(mut i, index) }
+        }
+        .F3rc | .F3rmi | .F3rms | .F4rcc => {
+            let start = read_u16(d, at + 4)?.to_u32()
+            let index = read_u16(d, at + 2)?
+            if info.format == .F4rcc { need_bytes(d, at + 6, 2)? }
+            i.shape = .Range
+            i.count = aa
+            i.regs = [start, 0, 0, 0, 0]
+            if info.reference != .None { refer(mut i, index) }
+        }
+        .F51l => {
+            one(mut i, aa)
+            need_bytes(d, at + 2, 8)?
+            i.literal = .Some(std.bytes.load_u64_le(d, at + 2).to_i64())
+        }
+        .PackedSwitchPayload => {
+            i.size = read_u16(d, at + 2)?.to_u32()
+            i.units = 4 + i.size.to_i32() * 2
+        }
+        .SparseSwitchPayload => {
+            i.size = read_u16(d, at + 2)?.to_u32()
+            i.units = 2 + i.size.to_i32() * 4
+        }
+        .ArrayPayload => {
+            i.units = 0
+            // Element width 0 reads as width 1 without elements.
+            i.size = read_u16(d, at + 2)?.to_u32()
+            let count: u64 = 0
+            if i.size == 0 {
+                i.size = 1
+            } else {
+                count = read_u32(d, at + 4)?.to_u64()
+                if count > 0x7fffffff {
+                    i.bad_count = .Some(at + 4)
+                    return i
+                }
+            }
+            let bytes = count * i.size.to_u64()
+            if bytes > 0x7fffffff {
+                i.array_overflow = true
+                return i
+            }
+            // `int` arithmetic, so the largest payload rounds down to a negative size.
+            let half = if bytes == 0x7fffffff { -0x40000000i64 } else { ((bytes + 1) / 2).to_i64() }
+            i.units = (4 + half).to_i32()
+        }
+    }
+    i
+}
+
+priv fn one(mut i: VInsn, a: u32) {
+    i.shape = .One
+    i.regs = [a, 0, 0, 0, 0]
+}
+
+priv fn two(mut i: VInsn, a: u32, b: u32) {
+    i.shape = .Two
+    i.regs = [a, b, 0, 0, 0]
+}
+
+priv fn refer(mut i: VInsn, index: u16) {
+    i.reference = i.info.reference
+    i.index = index.to_u32()
+}
+
+/// The targets a switch payload lists, relative to its switch.
+pub fn switch_offsets(d: [u8], payload: VInsn) -> Vec<i32> fails { Failure } {
+    let base = if payload.op == 0x100 { payload.position + 8 } else { payload.position + 4 + payload.size.to_u64() * 4 }
+    let out: Vec<i32> = []
+    if payload.op != 0x100 && payload.op != 0x200 { return out }
+    for k in 0..payload.size.to_u64() { out.push(read_u32(d, base + k * 4)?.to_i32()) }
+    out
+}

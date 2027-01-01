@@ -1,0 +1,465 @@
+namespace server
+
+// Finds which classes of two versions belong together. It starts from names and from code that exists once in each
+// version, and goes on from every pair to the classes that stand in the same places of both.
+
+/// How a pair was first found.
+@derive(Copy, Eq)
+pub enum PairSource { KeptName, NameAndFields, Name, Code, Shape, Place, Likeness }
+
+/// What speaks for and against a pair in the end.
+@derive(Copy)
+pub struct PairFacts {
+    pub new: u32,
+    pub source: PairSource,
+    /// The same code, and the same with all classes it refers to.
+    pub same_shape: bool,
+    pub same_color: bool,
+    /// How many classes look just like this one, in both versions.
+    pub twins: u32,
+    /// How many have the same code without the classes it refers to, and the same but for texts and numbers.
+    pub shape_twins: u32,
+    pub family: u32,
+    pub weight: u32,
+    /// How many others look just like one of the two when these two do not look like each other.
+    pub rivals: u32,
+    pub moved: bool,
+    /// Only one of the two has a name that it keeps.
+    pub renamed: bool,
+    /// How much of the code is the same, in percent.
+    pub likeness: u32,
+    /// Pairs in which these classes stand in the same place, in the same code and elsewhere, and pairs in which one of
+    /// them stands for another class.
+    pub strong: u32,
+    pub weak: u32,
+    pub against: u32,
+    /// How many of the classes it refers to are the right ones, and how many are not.
+    pub right: u32,
+    pub wrong: u32,
+    /// For `Likeness`, how much the two have in common, and the next best.
+    pub score: f32,
+    pub next: f32,
+}
+
+priv const SOLVE_CHUNK: u64 = 256
+priv const MAX_ROUNDS: u64 = 12
+/// The most votes one pair gives. Only damaged files have more.
+priv const MAX_PAIR_VOTES: u64 = 200000
+
+/// The keys of the names of an app, by kind. The first is the most telling.
+priv fn name_keys(a: Apk, s: Side, blind: Blind) -> Vec<Vec<Keyed>> needs { std.tasks.Tasks } {
+    a.with_names { t =>
+        let out: Vec<Vec<Keyed>> = [[], [], [], []]
+        for i in 0..t.len() {
+            let .Some(c) = s.number(a, a.descriptor_bytes(t.class(i))) else { continue }
+            let r = t.row(i)
+            let package = s.packages[c.to_u64()]
+            if r.name is .Some(n) { if n.full is .Some(full) { if blind.percent == 0 { out[0].push(Keyed { key: hash_of(full), at: c }) } } }
+            let .Some(printed) = r.printed else { continue }
+            if blind.hides(printed) { continue }
+            let name = hash_of(printed)
+            let labels: u64 = 0
+            let count: u64 = 0
+            for f in r.fields {
+                if f.source != .ToString { continue }
+                labels = mix(labels, hash_of(f.label))
+                count = count + 1
+            }
+            out[1].push(Keyed { key: mix(mix(package, name), labels), at: c })
+            out[2].push(Keyed { key: mix(package, name), at: c })
+            if count > 1 { out[3].push(Keyed { key: mix(name, labels), at: c }) }
+        }
+        out
+    }
+}
+
+/// Calls `f` with the two items of each key that occurs once in both lists.
+priv fn each_unique(mut xs: Vec<Keyed>, mut ys: Vec<Keyed>, mut out: Vec<(u32, u32)>) {
+    sort_keyed(mut xs)
+    sort_keyed(mut ys)
+    let k: u64 = 0
+    for i in 0..xs.len() {
+        if (i > 0 && xs[i - 1].key == xs[i].key) || (i + 1 < xs.len() && xs[i + 1].key == xs[i].key) { continue }
+        while k < ys.len() && ys[k].key < xs[i].key { k = k + 1 }
+        if k >= ys.len() { return }
+        if ys[k].key == xs[i].key && !(k + 1 < ys.len() && ys[k + 1].key == xs[i].key) { out.push((xs[i].at, ys[k].at)) }
+    }
+}
+
+pub struct Solver { p: Pairing, alike: Map<u32, Vec<Candidate>>, source: Vec<PairSource>, scores: Vec<(f32, f32)>, fresh: Vec<u32>, votes: Vec<Vote> }
+
+pub fn Solver.add(mut s: Solver, x: u32, y: u32, source: PairSource) -> bool {
+    if s.p.forth[x.to_u64()] != NONE || s.p.back[y.to_u64()] != NONE { return false }
+    s.p.forth[x.to_u64()] = y
+    s.p.back[y.to_u64()] = x
+    s.source[x.to_u64()] = source
+    s.fresh.push(x)
+    true
+}
+
+/// Whether two classes can be the same at all: both interfaces, or both enums, and so on. Two that kept different names
+/// are not.
+pub fn Pairing.same_kind(p: Pairing, a: Apk, b: Apk, x: u32, y: u32) -> bool {
+    if p.old.stable[x.to_u64()] && p.new.stable[y.to_u64()] && !std.bytes.eq(a.descriptor_bytes(p.old.classes[x.to_u64()]), b.descriptor_bytes(p.new.classes[y.to_u64()])) { return false }
+    a.class(p.old.classes[x.to_u64()]).flags & 0x6200 == b.class(p.new.classes[y.to_u64()]).flags & 0x6200
+}
+
+/// Pairs the classes whose code is there once in both versions, with the classes it refers to.
+pub fn Solver.by_code(mut s: Solver, a: Apk, b: Apk, least: u32) -> u64 needs { std.sys.Clock, std.tasks.Tasks } {
+    let (xs, ys) = all { open_colors(s.p, a, false, least, false), open_colors(s.p, b, true, least, false) }
+    let found: Vec<(u32, u32)> = []
+    each_unique(mut xs, mut ys, mut found)
+    let n: u64 = 0
+    for (x, y) in found { if s.add(x, y, .Code) { n = n + 1 } }
+    n
+}
+
+/// Pairs the classes of the same package whose own code is there once among all classes of both versions, whatever it
+/// refers to.
+pub fn Solver.by_shape(mut s: Solver, a: Apk, b: Apk) -> u64 {
+    let (xs, ys) = (shape_keys(s.p.old), shape_keys(s.p.new))
+    let found: Vec<(u32, u32)> = []
+    each_unique(mut xs, mut ys, mut found)
+    let n: u64 = 0
+    for (x, y) in found {
+        if s.p.old.weights[x.to_u64()] >= 20 && s.p.old.packages[x.to_u64()] == s.p.new.packages[y.to_u64()] { if s.add(x, y, .Shape) { n = n + 1 } }
+    }
+    n
+}
+
+priv fn shape_keys(s: Side) -> Vec<Keyed> {
+    let out: Vec<Keyed> = Vec.with_capacity<Keyed>(s.len())
+    for i in 0..s.len() { out.push(Keyed { key: s.shapes[i], at: i.to_u32() }) }
+    out
+}
+
+/// The colors of the classes without a partner, or of all.
+priv fn open_colors(p: Pairing, a: Apk, new: bool, least: u32, all: bool) -> Vec<Keyed> needs { std.sys.Clock, std.tasks.Tasks } {
+    let s: view Side = if new { p.new } else { p.old }
+    let taken: view Vec<u32> = if new { p.back } else { p.forth }
+    let open: Vec<u32> = []
+    for i in 0..s.len() { if all || (taken[i] == NONE && s.weights[i] >= least) { open.push(i.to_u32()) } }
+    let parts = std.tasks.for_n_bounded((open.len() + SOLVE_CHUNK - 1) / SOLVE_CHUNK, LOAD_WORKERS) { k =>
+        let out: Vec<Keyed> = []
+        let body = MapBody.new()
+        for i in k * SOLVE_CHUNK..std.num.min((k + 1) * SOLVE_CHUNK, open.len()) {
+            if p.late() { break }
+            out.push(Keyed { key: p.color(a, open[i], new, mut body), at: open[i] })
+        }
+        out
+    }
+    let out: Vec<Keyed> = Vec.with_capacity<Keyed>(open.len())
+    for part in parts { for k in part { out.push(k) } }
+    out
+}
+
+/// The votes of some pairs. `tallies` has how many of each pair's own votes are for a pair, and how many against one.
+priv struct Ballot { votes: Vec<Vote>, tallies: Vec<(u32, u32)> }
+
+/// The votes of some pairs, each place once per pair.
+priv fn votes_of(p: Pairing, a: Apk, b: Apk, from: [u32], open_only: bool) -> Vec<Ballot> needs { std.sys.Clock, std.tasks.Tasks } {
+    std.tasks.for_n_bounded((from.len() + SOLVE_CHUNK - 1) / SOLVE_CHUNK, LOAD_WORKERS) { k =>
+        let out = Ballot { votes: [], tallies: [] }
+        let s = Scratch.new()
+        for i in k * SOLVE_CHUNK..std.num.min((k + 1) * SOLVE_CHUNK, from.len()) {
+            s.votes.clear()
+            if p.late() { break }
+            p.collect(a, b, from[i], p.forth[from[i].to_u64()], mut s)
+            sort_votes(mut s.votes)
+            let right: u32 = 0
+            let wrong: u32 = 0
+            for j in 0..s.votes.len() {
+                let v = s.votes[j]
+                // Strong ones come first.
+                if j > 0 && s.votes[j - 1].from == v.from && s.votes[j - 1].to == v.to { continue }
+                if v.from == from[i] && v.to == p.forth[from[i].to_u64()] { continue }
+                if open_only && (p.forth[v.from.to_u64()] != NONE || p.back[v.to.to_u64()] != NONE) { continue }
+                if p.forth[v.from.to_u64()] == v.to { right = right + 1 } else if p.forth[v.from.to_u64()] != NONE || p.back[v.to.to_u64()] != NONE { wrong = wrong + 1 }
+                out.votes.push(Vote { by: from[i], ..v })
+            }
+            out.tallies.push((right, wrong))
+        }
+        out
+    }
+}
+
+priv fn sort_votes(mut votes: Vec<Vote>) {
+    votes.sort_by { (a: Vote, b: Vote) -> std.Ordering =>
+        if a.from != b.from { a.from.cmp(b.from) } else if a.to != b.to { a.to.cmp(b.to) } else if a.strong == b.strong { .Equal } else if a.strong { .Less } else { .Greater }
+    }
+}
+
+/// The votes for one pair.
+@derive(Copy)
+pub struct Count { from: u32, to: u32, strong: u32, weak: u32 }
+
+pub fn Count.sum(c: Count) -> u64 { c.strong.to_u64() * 3 + c.weak.to_u64() }
+
+/// Adds up sorted votes.
+priv fn count_votes(votes: [Vote]) -> Vec<Count> {
+    let out: Vec<Count> = []
+    for v in votes {
+        let last = out.len()
+        if last == 0 || out[last - 1].from != v.from || out[last - 1].to != v.to {
+            out.push(Count { from: v.from, to: v.to, strong: 0, weak: 0 })
+            last = last + 1
+        }
+        if v.strong { out[last - 1].strong = out[last - 1].strong + 1 } else { out[last - 1].weak = out[last - 1].weak + 1 }
+    }
+    out
+}
+
+/// Pairs the classes that nearly all votes of both put together.
+pub fn Solver.by_place(mut s: Solver, a: Apk, b: Apk) -> u64 needs { std.sys.Clock, std.tasks.Tasks } {
+    let fresh = std.mem.take(mut s.fresh)
+    let kept: Vec<Vote> = []
+    for v in s.votes { if s.p.forth[v.from.to_u64()] == NONE && s.p.back[v.to.to_u64()] == NONE { kept.push(v) } }
+    for part in votes_of(s.p, a, b, fresh, true) { for v in part.votes { kept.push(v) } }
+    sort_votes(mut kept)
+    let counts = count_votes(kept)
+    s.votes = move kept
+    let (xs, ys) = (Vec.filled<u64>(s.p.old.len(), 0), Vec.filled<u64>(s.p.new.len(), 0))
+    for c in counts {
+        xs[c.from.to_u64()] = xs[c.from.to_u64()] + c.sum()
+        ys[c.to.to_u64()] = ys[c.to.to_u64()] + c.sum()
+    }
+    let good: Vec<Count> = []
+    for c in counts {
+        let sum = c.sum()
+        if sum * 100 >= xs[c.from.to_u64()] * 85 && sum * 100 >= ys[c.to.to_u64()] * 85 { good.push(c) }
+    }
+    let p: view Pairing = s.p
+    let fine = std.tasks.for_n_bounded((good.len() + SOLVE_CHUNK - 1) / SOLVE_CHUNK, LOAD_WORKERS) { k =>
+        let out: Vec<bool> = []
+        let scratch = Scratch.new()
+        for i in k * SOLVE_CHUNK..std.num.min((k + 1) * SOLVE_CHUNK, good.len()) { out.push(p.fits(a, b, good[i], mut scratch)) }
+        out
+    }
+    let n: u64 = 0
+    let i: u64 = 0
+    for part in fine {
+        for ok in part {
+            if ok && s.add(good[i].from, good[i].to, .Place) { n = n + 1 }
+            i = i + 1
+        }
+    }
+    n
+}
+
+/// Whether the votes for two classes are enough for how much they look alike.
+pub fn Pairing.fits(p: Pairing, a: Apk, b: Apk, c: Count, mut s: Scratch) -> bool needs { std.sys.Clock } {
+    if !p.same_kind(a, b, c.from, c.to) { return false }
+    let like = p.likeness(a, b, c.from, c.to, mut s)
+    if like >= 0.6 { return c.sum() >= 2 }
+    if like >= 0.3 { return c.sum() >= 5 }
+    c.sum() >= 12
+}
+
+/// Everything the matching found: for each old class what speaks for its partner.
+pub struct Matched {
+    pub p: Pairing,
+    pub facts: Vec<Option<PairFacts>>,
+    pub users: Users,
+    /// Votes for classes that are not partners, by old class.
+    pub stray: Vec<Count>,
+    /// The most similar classes of those whose partner was looked for by likeness.
+    pub alike: Map<u32, Vec<Candidate>>,
+    pub log: str,
+}
+
+/// The old classes of the pairs that refer to each old class where the new version refers to some class too.
+pub struct Users { first: Vec<u32>, pairs: Vec<u32> }
+
+pub fn Users.of(u: Users, class: u32) -> [u32] { u.pairs.view_of()[u.first[class.to_u64()].to_u64()..u.first[class.to_u64() + 1].to_u64()] }
+
+priv fn since(mut log: str, what: str, mut from: u64) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    log.push("$what: ${(now - from) / 1000000} ms\n")
+    from = now
+}
+
+pub fn match_versions(a: Apk, b: Apk, move resources: (ResourceNames, ResourceNames), blind: Blind, deadline: Deadline) -> Matched
+needs { std.sys.Clock, std.tasks.Tasks } fails { TimedOut } {
+    let log = ""
+    let at = std.sys.Clock.now()
+    // Each step leaves some threads idle at times, so both versions are read at once.
+    let (old, new) = all { scan_side(a, blind, resources.0, deadline), scan_side(b, blind, resources.1, deadline) }
+    since(mut log, "scan ${old.len()} ${new.len()} methods ${old.methods.len()} ${new.methods.len()}", mut at)
+    deadline.check("reading the classes")?
+    let (n, m) = (old.len(), new.len())
+    let s = Solver {
+        p: Pairing { old: move old, new: move new, forth: Vec.filled<u32>(n, NONE), back: Vec.filled<u32>(m, NONE), resources: move resources, blind: blind.percent > 0, deadline },
+        alike: Map.new<u32, Vec<Candidate>>(), source: Vec.filled<PairSource>(n, .Code), scores: Vec.filled<(f32, f32)>(n, (0.0, 0.0)), fresh: [], votes: [],
+    }
+    // Kept names.
+    for x in 0..n {
+        if !s.p.old.stable[x] { continue }
+        let .Some(y) = s.p.new.number(b, a.descriptor_bytes(s.p.old.classes[x])) else { continue }
+        if s.p.new.stable[y.to_u64()] && s.p.same_kind(a, b, x.to_u32(), y) { let _ = s.add(x.to_u32(), y, .KeptName) }
+    }
+    since(mut log, "kept ${s.fresh.len()}", mut at)
+    let (kx, ky) = all { name_keys(a, s.p.old, blind), name_keys(b, s.p.new, blind) }
+    for i in 0..kx.len() {
+        let found: Vec<(u32, u32)> = []
+        each_unique(mut kx[i], mut ky[i], mut found)
+        let n: u64 = 0
+        for (x, y) in found { if s.p.same_kind(a, b, x, y) { if s.add(x, y, if i < 2 { .NameAndFields } else { .Name }) { n = n + 1 } } }
+        since(mut log, "names $i: $n", mut at)
+    }
+    deadline.check("comparing names")?
+    for round in 0..MAX_ROUNDS {
+        let n = s.by_code(a, b, if round < 2 { 12 } else { 4 })
+        since(mut log, "round $round code $n", mut at)
+        deadline.check("comparing code")?
+        if round > 0 {
+            let more = s.by_shape(a, b)
+            if round == 2 || round == 3 { more = more + s.by_likeness(a, b, 0.3) }
+            since(mut log, "round $round alike $more", mut at)
+            deadline.check("comparing similar classes")?
+            n = n + more
+        }
+        for _ in 0..MAX_ROUNDS {
+            let more = s.by_place(a, b)
+            n = n + more
+            deadline.check("comparing places")?
+            if more < 20 { break }
+        }
+        since(mut log, "round $round all $n, votes ${s.votes.len()}", mut at)
+        if round > 2 && n < 200 { break }
+    }
+    let (facts, users, stray) = s.judge(a, b)
+    since(mut log, "facts", mut at)
+    deadline.check("checking the pairs")?
+    let Solver { p, alike, .. } = move s
+    // Later requests that use the result bring limits of their own.
+    p.deadline = Deadline { at: std.u64.MAX }
+    Matched { p: move p, facts: move facts, users: move users, stray: move stray, alike: move alike, log }
+}
+
+/// Weighs every pair with all others in place.
+pub fn Solver.judge(s: Solver, a: Apk, b: Apk) -> (Vec<Option<PairFacts>>, Users, Vec<Count>) needs { std.sys.Clock, std.tasks.Tasks } {
+    let p: view Pairing = s.p
+    let (n, m) = (p.old.len(), p.new.len())
+    let pairs: Vec<u32> = []
+    for x in 0..n { if p.forth[x] != NONE { pairs.push(x.to_u32()) } }
+    let (cx, cy) = all { open_colors(p, a, false, 0, true), open_colors(p, b, true, 0, true) }
+    let color = (Vec.filled<u64>(n, 0), Vec.filled<u64>(m, 0))
+    for k in cx { color.0[k.at.to_u64()] = k.key }
+    for k in cy { color.1[k.at.to_u64()] = k.key }
+    let counts = std.tasks.for_n_bounded(6, LOAD_WORKERS) { i =>
+        match i {
+            0 => hash_twins(p.old.shapes)
+            1 => hash_twins(p.new.shapes)
+            2 => hash_twins(p.old.families)
+            3 => hash_twins(p.new.families)
+            4 => hash_twins(color.0)
+            _ => hash_twins(color.1)
+        }
+    }
+    let (shapes, families, twins): ((view Vec<u32>, view Vec<u32>), (view Vec<u32>, view Vec<u32>), (view Vec<u32>, view Vec<u32>)) = ((counts[0], counts[1]), (counts[2], counts[3]), (counts[4], counts[5]))
+    let sorted = std.tasks.for_n_bounded(2, 2) { i =>
+        let list = if i == 0 { p.old.shapes.clone() } else { p.new.shapes.clone() }
+        list.sort()
+        list
+    }
+    let out = Vec.filled<Option<PairFacts>>(n, .None)
+    for x in pairs {
+        let i = x.to_u64()
+        let y = p.forth[i]
+        let same_shape = p.old.shapes[i] == p.new.shapes[y.to_u64()]
+        out[i] = .Some(PairFacts {
+            new: y, source: s.source[i], same_shape, same_color: color.0[i] == color.1[y.to_u64()],
+            twins: std.num.max(twins.0[i], twins.1[y.to_u64()]),
+            shape_twins: std.num.max(shapes.0[i], shapes.1[y.to_u64()]), family: std.num.max(families.0[i], families.1[y.to_u64()]),
+            weight: std.num.min(p.old.weights[i], p.new.weights[y.to_u64()]),
+            rivals: if same_shape { 0 } else { occurrences(sorted[1], p.old.shapes[i]) + occurrences(sorted[0], p.new.shapes[y.to_u64()]) },
+            renamed: p.old.stable[i] != p.new.stable[y.to_u64()],
+            moved: p.old.packages[i] != p.new.packages[y.to_u64()],
+            likeness: 100, strong: 0, weak: 0, against: 0, right: 0, wrong: 0, score: s.scores[i].0, next: s.scores[i].1,
+        })
+    }
+    let like = std.tasks.for_n_bounded((pairs.len() + SOLVE_CHUNK - 1) / SOLVE_CHUNK, LOAD_WORKERS) { k =>
+        let out: Vec<u32> = []
+        let scratch = Scratch.new()
+        for i in k * SOLVE_CHUNK..std.num.min((k + 1) * SOLVE_CHUNK, pairs.len()) {
+            out.push((p.likeness(a, b, pairs[i], p.forth[pairs[i].to_u64()], mut scratch) * 100.0).to_u32())
+        }
+        out
+    }
+    let at: u64 = 0
+    for part in like {
+        for l in part {
+            if out[pairs[at].to_u64()] is .Some(f) { out[pairs[at].to_u64()] = .Some(PairFacts { likeness: l, ..f }) }
+            at = at + 1
+        }
+    }
+    // Votes come in the order of the pairs, each pair's by the class they are from.
+    let against = Vec.filled<u32>(n, 0)
+    let stray: Vec<Vote> = []
+    let uses: Vec<(u32, u32)> = []
+    at = 0
+    for part in votes_of(p, a, b, pairs, false) {
+        for (right, wrong) in part.tallies {
+            if out[pairs[at].to_u64()] is .Some(f) { out[pairs[at].to_u64()] = .Some(PairFacts { right, wrong, ..f }) }
+            at = at + 1
+        }
+        for v in part.votes {
+            let (x, y) = (v.from.to_u64(), v.to.to_u64())
+            uses.push((v.from, v.by))
+            if p.forth[x] == v.to {
+                if out[x] is .Some(f) { out[x] = .Some(if v.strong { PairFacts { strong: f.strong + 1, ..f } } else { PairFacts { weak: f.weak + 1, ..f } }) }
+                continue
+            }
+            stray.push(v)
+            if p.forth[x] != NONE { against[x] = against[x] + 1 }
+            if p.back[y] != NONE { against[p.back[y].to_u64()] = against[p.back[y].to_u64()] + 1 }
+        }
+    }
+    for x in pairs { if out[x.to_u64()] is .Some(f) { out[x.to_u64()] = .Some(PairFacts { against: against[x.to_u64()], ..f }) } }
+    let users = Users { first: Vec.filled<u32>(n + 1, 0), pairs: Vec.filled<u32>(uses.len(), 0) }
+    for (x, _) in uses { users.first[x.to_u64() + 1] = users.first[x.to_u64() + 1] + 1 }
+    for i in 0..n { users.first[i + 1] = users.first[i + 1] + users.first[i] }
+    let next = users.first.clone()
+    for (x, by) in uses {
+        users.pairs[next[x.to_u64()].to_u64()] = by
+        next[x.to_u64()] = next[x.to_u64()] + 1
+    }
+    sort_votes(mut stray)
+    (out, users, count_votes(stray))
+}
+
+/// How many classes have the color of each.
+priv fn twin_counts(mut colors: Vec<Keyed>, n: u64) -> Vec<u32> {
+    sort_keyed(mut colors)
+    let out = Vec.filled<u32>(n, 0)
+    let i: u64 = 0
+    while i < colors.len() {
+        let k: u64 = 1
+        while i + k < colors.len() && colors[i + k].key == colors[i].key { k = k + 1 }
+        for j in i..i + k { out[colors[j].at.to_u64()] = k.to_u32() }
+        i = i + k
+    }
+    out
+}
+
+priv fn hash_twins(hashes: [u64]) -> Vec<u32> {
+    let keys: Vec<Keyed> = []
+    for i in 0..hashes.len() { keys.push(Keyed { key: hashes[i], at: i.to_u32() }) }
+    twin_counts(mut keys, hashes.len())
+}
+
+/// How often a sorted list has `x`.
+priv fn occurrences(sorted: [u64], x: u64) -> u32 {
+    let lo: u64 = 0
+    let hi = sorted.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if sorted[mid] < x { lo = mid + 1 } else { hi = mid }
+    }
+    let n: u32 = 0
+    while lo < sorted.len() && sorted[lo] == x {
+        lo = lo + 1
+        n = n + 1
+    }
+    n
+}

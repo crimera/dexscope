@@ -1,0 +1,147 @@
+namespace server
+
+/// A ZIP archive read in place through a memory map, so opening a large APK reads only its directory.
+pub linear struct ZipFile { priv map: std.ReadMap, pub entries: Vec<ZipEntry> }
+
+/// `at` is the offset of the local header. `method` is 0 for stored and 8 for deflated.
+pub struct ZipEntry { pub name: str, pub method: u16, pub packed: u64, pub size: u64, priv at: u64, priv crc: u32 }
+
+/// Why an archive or entry cannot be read.
+@derive(Eq, Show)
+pub struct ZipBad { pub what: str }
+
+priv const EOCD: u32 = 0x06054b50
+priv const EOCD64_LOCATOR: u32 = 0x07064b50
+priv const CENTRAL: u32 = 0x02014b50
+priv const LOCAL: u32 = 0x04034b50
+
+priv fn u16_of(d: [u8], at: u64) -> u64 { std.bytes.load_u16_le(d, at).to_u64() }
+priv fn u32_of(d: [u8], at: u64) -> u64 { std.bytes.load_u32_le(d, at).to_u64() }
+priv fn u64_of(d: [u8], at: u64) -> u64 { u32_of(d, at) | (u32_of(d, at + 4) << 32) }
+priv fn fits(d: [u8], at: u64, n: u64) -> bool { at <= d.len() && d.len() - at >= n }
+
+pub fn open_zip(path: str) -> ZipFile needs { std.sys.Fs } fails { ZipBad } {
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { kind, .. } => fail ZipBad { what: kind.message() }
+    }
+    match (try directory(map.view_of())) {
+        .Ok(entries) => ZipFile { map: move map, entries }
+        .Err(bad) => {
+            close_map(move map)
+            fail ZipBad { what: bad.what.clone() }
+        }
+    }
+}
+
+priv fn close_map(move map: std.ReadMap) { std.ReadMap.close(move map) catch { std.os.Errno { .. } => {} } }
+
+pub fn ZipFile.close(move z: ZipFile) {
+    let ZipFile { map, .. } = move z
+    close_map(move map)
+}
+
+priv fn directory(d: [u8]) -> Vec<ZipEntry> fails { ZipBad } {
+    if d.len() < 22 { fail ZipBad { what: "invalid Zip archive: Could not find EOCD" } }
+    // The end record is last, before a comment of at most 64 KiB.
+    let at = d.len() - 22
+    let stop = if at > 0xffff { at - 0xffff } else { 0 }
+    while u32_of(d, at) != EOCD.to_u64() {
+        if at == stop { fail ZipBad { what: "invalid Zip archive: Could not find EOCD" } }
+        at = at - 1
+    }
+    let count = u16_of(d, at + 10)
+    let size = u32_of(d, at + 12)
+    let start = u32_of(d, at + 16)
+    if (count == 0xffff || size == 0xffffffff || start == 0xffffffff) && at >= 20 && u32_of(d, at - 20) == EOCD64_LOCATOR.to_u64() {
+        let end64 = u64_of(d, at - 12)
+        if !fits(d, end64, 56) { fail ZipBad { what: "zip64 END header is out of range" } }
+        count = u64_of(d, end64 + 32)
+        start = u64_of(d, end64 + 48)
+    }
+    let out: Vec<ZipEntry> = []
+    let p = start
+    for _ in 0..count {
+        if !fits(d, p, 46) || u32_of(d, p) != CENTRAL.to_u64() { fail ZipBad { what: "invalid central directory header" } }
+        let name_len = u16_of(d, p + 28)
+        let extra_len = u16_of(d, p + 30)
+        let next = p + 46 + name_len + extra_len + u16_of(d, p + 32)
+        if next > d.len() { fail ZipBad { what: "central directory is truncated" } }
+        let e = ZipEntry {
+            name: std.text.from_utf8_lossy(d[p + 46..p + 46 + name_len]), method: u16_of(d, p + 10).to_u16(),
+            packed: u32_of(d, p + 20), size: u32_of(d, p + 24), at: u32_of(d, p + 42),
+            crc: std.bytes.load_u32_le(d, p + 16),
+        }
+        zip64_sizes(d, p + 46 + name_len, extra_len, mut e)
+        out.push(move e)
+        p = next
+    }
+    out
+}
+
+/// Takes the sizes and offset that did not fit in 32 bits from the ZIP64 extra field.
+priv fn zip64_sizes(d: [u8], from: u64, len: u64, mut e: ZipEntry) {
+    let p = from
+    while p + 4 <= from + len {
+        let size = u16_of(d, p + 2)
+        if u16_of(d, p) == 1 {
+            let q = p + 4
+            let end = std.num.min(q + size, from + len)
+            if e.size == 0xffffffff && q + 8 <= end {
+                e.size = u64_of(d, q)
+                q = q + 8
+            }
+            if e.packed == 0xffffffff && q + 8 <= end {
+                e.packed = u64_of(d, q)
+                q = q + 8
+            }
+            if e.at == 0xffffffff && q + 8 <= end { e.at = u64_of(d, q) }
+            return
+        }
+        p = p + 4 + size
+    }
+}
+
+/// The entry named `name`; the last one when a name repeats.
+pub fn ZipFile.find(z: ZipFile, name: str) -> Option<u64> {
+    let i = z.entries.len()
+    while i > 0 {
+        i = i - 1
+        if z.entries[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+/// The bytes of an entry as they are in the file.
+priv fn packed_bytes(z: ZipFile, i: u64) -> [u8] fails { ZipBad } {
+    let d = z.map.view_of()
+    let e = z.entries[i]
+    if !fits(d, e.at, 30) || u32_of(d, e.at) != LOCAL.to_u64() { fail ZipBad { what: "invalid local file header" } }
+    let start = e.at + 30 + u16_of(d, e.at + 26) + u16_of(d, e.at + 28)
+    if !fits(d, start, e.packed) { fail ZipBad { what: "entry data is truncated" } }
+    d[start..start + e.packed]
+}
+
+pub fn ZipFile.read(z: ZipFile, i: u64) -> Vec<u8> fails { ZipBad } {
+    let raw = packed_bytes(z, i)?
+    let e = z.entries[i]
+    if e.method != 0 && e.method != 8 { fail ZipBad { what: "unsupported compression method ${e.method}" } }
+    let out = if e.method == 0 { raw.to_vec() } else { inflate_exact(raw, e.size)? }
+    if std.hash.crc32(out) != e.crc { fail ZipBad { what: "Invalid checksum" } }
+    out
+}
+
+/// Whether the content of entry `i` starts with `magic`. Inflates only the first block of data.
+pub fn ZipFile.starts_with(z: ZipFile, i: u64, magic: [u8]) -> bool {
+    let raw = packed_bytes(z, i) catch { ZipBad { .. } => return false }
+    let e = z.entries[i]
+    if e.method == 0 { return std.bytes.starts_with(raw, magic) }
+    if e.method != 8 { return false }
+    let head: Vec<u8> = []
+    let options = std.compress.deflate.Options { max_out: magic.len(), ..std.compress.deflate.Options.default() }
+    let _ = std.compress.deflate.inflate_prefix_into(raw, options, 0x8000, mut head) catch { _ => return false }
+    std.bytes.starts_with(head, magic)
+}
+
+priv fn inflate_exact(raw: [u8], size: u64) -> Vec<u8> fails { ZipBad } {
+    std.compress.deflate.inflate_raw(raw, size) catch { e => fail ZipBad { what: "corrupt deflate stream: $e" } }
+}

@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing tag to build and upload (for example v0.0.1)
+        description: Existing tag to build and upload (for example v0.1.0)
         required: true
 
 permissions:
@@ -18,31 +18,24 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  test-native:
+  test:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.tag }}
-      - run: cargo test --locked
-        working-directory: client-native
-
-  test-jvm:
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v7
+      # Installs the version that blood/workspace.blood pins.
+      - uses: anomalyco/blood/.github/actions/setup-blood@c3b7430d145ebedb7248e0b92a86780d14c8c211 # v0.0.28
         with:
-          ref: ${{ inputs.tag }}
-      - uses: actions/setup-java@v6
-        with:
-          distribution: temurin
-          java-version: 17
-      - uses: gradle/actions/setup-gradle@v6
-      - run: ./gradlew test --no-daemon
+          working-directory: blood
+      - run: blood test
+        working-directory: blood
+      - name: Build and smoke-test the archive
+        run: scripts/package-macos.sh 0.0.0-ci
 
   release:
     if: github.event_name != 'pull_request'
-    needs: [test-native, test-jvm]
+    needs: test
     runs-on: macos-latest
     permissions:
       contents: write
@@ -53,11 +46,9 @@ jobs:
         with:
           ref: ${{ inputs.tag }}
           fetch-depth: 0
-      - uses: actions/setup-java@v6
+      - uses: anomalyco/blood/.github/actions/setup-blood@c3b7430d145ebedb7248e0b92a86780d14c8c211 # v0.0.28
         with:
-          distribution: temurin
-          java-version: 17
-      - uses: gradle/actions/setup-gradle@v6
+          working-directory: blood
       - uses: actions/setup-node@v7
         if: github.event_name == 'push'
         with:

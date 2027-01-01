@@ -1,0 +1,828 @@
+namespace server
+
+// Follows the values in a method body as far as the name sources need: texts, the class's own fields, and the strings
+// built from them.
+//
+// Code that branches is walked once, not once per path. Where paths meet, their values are merged, so the cost grows
+// with the code and not with the number of paths. Only loops and blocks that lie after the code they return to are
+// walked again, each such jump once.
+
+/// The most instructions walked for one class, with the methods it calls.
+priv const MAX_WALK_STEPS: u64 = 60000
+priv const MAX_WALK_NODES: u64 = 60000
+priv const MAX_WALK_UNITS: u32 = 30000
+/// The same for a method called by the one that is read.
+priv const MAX_CALLEE_UNITS: u32 = 3000
+priv const MAX_CALL_DEPTH: u64 = 5
+priv const MAX_SUPER_DEPTH: u64 = 12
+priv const MAX_SWITCH_CASES: u64 = 512
+
+@derive(Copy, Eq)
+priv enum Kind {
+    Unknown,
+    /// Two paths have different texts here. Unlike with `Unknown`, no other path may give the name.
+    Clash,
+    /// Separates what two paths appended.
+    Break,
+    /// The string `id` of DEX entry `dex`.
+    Text,
+    /// The code unit `id`.
+    Char,
+    /// The 32 bits in `id`.
+    Int,
+    /// The object whose class is read.
+    This,
+    /// Field `id` of `This`, or of any object when `Walk.watch` is set.
+    Field,
+    /// Field `id` of the parameter that was asked about.
+    Inner,
+    /// What a static field had.
+    Static,
+    /// A class literal.
+    Class,
+    /// A new instance of a type, or something else of that type.
+    New,
+    Typed,
+    Param,
+    /// The text builder `id`, a list that is joined later, or a helper like Guava's `MoreObjects.toStringHelper`.
+    Builder,
+    List,
+    Helper,
+    /// A finished text, by its last node.
+    Done,
+}
+
+/// How a field got into a value.
+priv const DIRECT: u8 = 0
+/// Through a call that got no other field, such as `Arrays.toString(field)`.
+priv const THROUGH: u8 = 1
+/// It is something inside the field's value.
+priv const DEEP: u8 = 2
+
+@derive(Copy, Eq)
+priv struct Val { kind: Kind, how: u8, dex: u32, id: u32 }
+
+priv const UNKNOWN: Val = Val { kind: .Unknown, how: 0, dex: 0, id: 0 }
+priv const CLASH: Val = Val { kind: .Clash, how: 0, dex: 0, id: 0 }
+
+priv fn bare(kind: Kind, id: u32) -> Val { Val { kind, how: 0, dex: 0, id } }
+priv fn pooled(kind: Kind, entry: u64, id: u32) -> Val { Val { kind, how: 0, dex: entry.to_u32(), id } }
+
+priv fn Val.is_text(x: Val) -> bool { x.kind == .Text || x.kind == .Char }
+priv fn Val.same_field(x: Val, y: Val) -> bool { x.kind == .Field && y.kind == .Field && x.id == y.id && x.dex == y.dex }
+
+/// A piece of a text and what comes before it. Node 0 is the empty text.
+@derive(Copy)
+priv struct Node { before: u32, depth: u32, val: Val }
+
+/// What `watch` is for: things a walk met, in order.
+@derive(Copy)
+priv enum Seen {
+    /// A serial descriptor for the class that is read, and its number of elements.
+    Descriptor { name: Val, count: u32 },
+    Element { name: Val },
+    /// A serializer made for the type `target`, with its name.
+    Target { target: Val, name: Val },
+    /// The last parameter was cast to a type, or its field was encoded as an element.
+    Cast { ty: Val },
+    Encoded { index: u32, field: Val },
+    /// The message of a `lateinit` check, and the field that was tested before it.
+    Late { name: Val, field: Val },
+}
+
+pub struct Walk {
+    class: ClassRef,
+    nodes: Vec<Node>,
+    steps: u64,
+    /// The walk was cut short, so what it found does not count.
+    failed: bool,
+    /// Collect what is in `Seen` and enter no other method.
+    watch: bool,
+    seen: Vec<Seen>,
+}
+
+pub fn Walk.new(class: ClassRef, watch: bool) -> Walk {
+    Walk { class, nodes: [Node { before: 0, depth: 0, val: UNKNOWN }], steps: 0, failed: false, watch, seen: [] }
+}
+
+priv struct State {
+    regs: Vec<Val>,
+    /// The last node of each builder.
+    heads: Vec<u32>,
+    /// The field that is null here, if a test just said so.
+    tested: Val,
+}
+
+priv fn State.get(s: State, r: u32) -> Val { if r.to_u64() < s.regs.len() { s.regs[r.to_u64()] } else { UNKNOWN } }
+
+priv fn State.set(mut s: State, r: u32, v: Val) { if r.to_u64() < s.regs.len() { s.regs[r.to_u64()] = v } }
+
+/// What the registers of the invoke at byte `at` hold.
+priv fn State.arguments(s: State, d: [u8], at: u64, range: bool) -> Vec<Val> {
+    let out: Vec<Val> = []
+    let list = std.bytes.load_u16_le(d, at + 4).to_u32()
+    let high = d[at + 1].to_u32()
+    if range {
+        for i in 0..high { out.push(s.get(list + i)) }
+        return out
+    }
+    for i in 0..std.num.min(high >> 4, 4) { out.push(s.get((list >> (i * 4)) & 15)) }
+    if high >> 4 > 4 { out.push(s.get(high & 15)) }
+    out
+}
+
+priv struct Waiting { at: u64, state: State }
+
+/// What a method returned on all its paths, and the builders after it.
+priv struct Returned { value: Val, heads: Vec<u32> }
+
+priv fn Walk.node(mut w: Walk, before: u32, val: Val) -> u32 {
+    if w.nodes.len() > MAX_WALK_NODES {
+        w.failed = true
+        return 0
+    }
+    w.nodes.push(Node { before, depth: w.nodes[before.to_u64()].depth + 1, val })
+    (w.nodes.len() - 1).to_u32()
+}
+
+/// The pieces of a text after node `from`, in order.
+pub fn Walk.pieces(w: Walk, from: u32, last: u32) -> Vec<Val> {
+    let out: Vec<Val> = []
+    let at = last
+    while at != from && at != 0 {
+        out.push(w.nodes[at.to_u64()].val)
+        at = w.nodes[at.to_u64()].before
+    }
+    out.reverse()
+    out
+}
+
+priv fn Walk.merge_value(mut w: Walk, a: Apk, x: Val, y: Val) -> Val {
+    if x == y { return x }
+    if x.kind == .Clash || y.kind == .Clash { return CLASH }
+    if x.same_field(y) { return Val { how: std.num.max(x.how, y.how), ..x } }
+    if x.kind == .Field && y.kind == .Field { return UNKNOWN }
+    if x.kind == .Done || y.kind == .Done {
+        let from = w.chain(x)
+        let to = w.chain(y)
+        return bare(.Done, w.merge_chain(a, from, to))
+    }
+    // `field == null ? "null" : field`
+    if x.kind == .Field { return x }
+    if y.kind == .Field { return y }
+    if x.is_text() && y.is_text() { CLASH } else { UNKNOWN }
+}
+
+/// A value as a text.
+pub fn Walk.chain(mut w: Walk, x: Val) -> u32 { if x.kind == .Done { x.id } else { w.node(0, x) } }
+
+priv fn has_field(pieces: [Val]) -> bool {
+    for p in pieces { if p.kind == .Field || p.kind == .Done { return true } }
+    false
+}
+
+/// Merges what two paths appended to one text.
+priv fn Walk.merge_chain(mut w: Walk, a: Apk, x: u32, y: u32) -> u32 {
+    if x == y { return x }
+    let p = x
+    let q = y
+    while p != q {
+        if w.nodes[p.to_u64()].depth >= w.nodes[q.to_u64()].depth {
+            p = w.nodes[p.to_u64()].before
+        } else {
+            q = w.nodes[q.to_u64()].before
+        }
+    }
+    let first = w.pieces(p, x)
+    let second = w.pieces(p, y)
+    w.steps = w.steps + first.len() + second.len()
+    if first.len() == 0 { return y }
+    if second.len() == 0 { return x }
+    if p == 0 && first[0] != second[0] {
+        // The start of a text is where its class name is. Only one of them may have one.
+        if first[0].kind == .Clash || second[0].kind == .Clash { return w.clash(first, second) }
+        let s = w.start_of(a, x)
+        let t = w.start_of(a, y)
+        if may_name(s) && may_name(t) {
+            if !std.bytes.eq(s[0..name_end(s)], t[0..name_end(t)]) { return w.clash(first, second) }
+        } else if name_at_start(s, false).is_some() {
+            return x
+        } else if name_at_start(t, false).is_some() {
+            return y
+        }
+    }
+    if first.len() == 1 && second.len() == 1 {
+        let merged = w.merge_value(a, first[0], second[0])
+        return w.node(p, merged)
+    }
+    if !has_field(first) { return y }
+    if !has_field(second) { return x }
+    let out = w.node(x, bare(.Break, 0))
+    for v in second { out = w.node(out, v) }
+    out
+}
+
+/// A text without a name, for two paths that name different things. The labels can still be used.
+priv fn Walk.clash(mut w: Walk, first: [Val], second: [Val]) -> u32 {
+    let out = w.node(0, CLASH)
+    for part in [first, second] {
+        if !has_field(part) { continue }
+        out = w.node(out, bare(.Break, 0))
+        for v in part { out = w.node(out, v) }
+    }
+    out
+}
+
+/// The string that a text starts with, or nothing when it starts with something else.
+priv fn Walk.start_of(w: Walk, a: Apk, last: u32) -> [u8] {
+    let node = last
+    for _ in 0..MAX_TEXT_NESTING {
+        while w.nodes[node.to_u64()].before != 0 { node = w.nodes[node.to_u64()].before }
+        let x = w.nodes[node.to_u64()].val
+        if x.kind == .Text { return text_bytes(a, x) }
+        if x.kind != .Done { break }
+        node = x.id
+    }
+    b""
+}
+
+priv fn may_name(text: [u8]) -> bool { text.len() > 0 && is_upper(text[0]) }
+
+priv fn text_bytes(a: Apk, x: Val) -> [u8] { a.entries[x.dex.to_u64()].dex.string_bytes(x.id) }
+
+/// Merges `from` into `into`.
+priv fn Walk.merge_state(mut w: Walk, a: Apk, mut into: State, from: State) {
+    for i in 0..into.regs.len() { if into.regs[i] != from.regs[i] { into.regs[i] = w.merge_value(a, into.regs[i], from.regs[i]) } }
+    w.merge_heads(a, mut into.heads, from.heads)
+    if into.tested != from.tested { into.tested = UNKNOWN }
+}
+
+priv fn Walk.merge_heads(mut w: Walk, a: Apk, mut into: Vec<u32>, from: [u32]) {
+    for i in 0..from.len() {
+        if i == into.len() { into.push(from[i]) } else if into[i] != from[i] { into[i] = w.merge_chain(a, into[i], from[i]) }
+    }
+}
+
+/// Adds a path that goes on at `at`, merged with the one that already waits there.
+priv fn Walk.wait(mut w: Walk, a: Apk, mut list: Vec<Waiting>, at: u64, state: State) {
+    w.steps = w.steps + 1 + state.regs.len() / 8
+    for i in 0..list.len() {
+        if list[i].at == at {
+            w.merge_state(a, mut list[i].state, state)
+            return
+        }
+    }
+    list.push(Waiting { at, state: State { regs: state.regs.clone(), heads: state.heads.clone(), tested: state.tested } })
+}
+
+/// Takes the path that is first in the code.
+priv fn first_waiting(mut list: Vec<Waiting>) -> Option<Waiting> {
+    if list.len() == 0 { return .None }
+    let best: u64 = 0
+    for i in 1..list.len() { if list[i].at < list[best].at { best = i } }
+    list.swap(best, list.len() - 1)
+    if (try list.pop()) is .Ok(next) { .Some(move next) } else { .None }
+}
+
+priv fn signed_u16(unit: u16) -> i64 { unit.to_i16().to_i64() }
+
+/// Walks a body of DEX file `entry`. `args` are the values of its parameter registers.
+pub fn Walk.body(mut w: Walk, a: Apk, entry: u64, off: u32, args: [Val], move heads: Vec<u32>, depth: u64) -> Option<Returned> {
+    let v: view view.Dex = a.entries[entry].dex
+    let code = v.code(off) catch { dex.Bad { .. } => return .None }
+    if code.units > MAX_WALK_UNITS { return .None }
+    let regs = Vec.filled<Val>(code.registers.to_u64(), UNKNOWN)
+    if args.len() > regs.len() { return .None }
+    for i in 0..args.len() { regs[regs.len() - args.len() + i] = args[i] }
+    let end: Option<Returned> = .None
+    let waiting: Vec<Waiting> = [Waiting { at: 0, state: State { regs: move regs, heads: move heads, tested: UNKNOWN } }]
+    let taken: Vec<(u64, u64)> = []
+    while waiting.len() > 0 && !w.failed {
+        // The paths that went backward. They start together, once the others have ended.
+        let later: Vec<Waiting> = []
+        while first_waiting(mut waiting) is .Some(path) {
+            let Waiting { at, state } = move path
+            w.path(a, entry, code, at, move state, mut waiting, mut later, mut taken, mut end, depth)
+            if w.failed { return .None }
+        }
+        waiting = move later
+    }
+    end
+}
+
+/// Notes that the path at `from` also goes on at `to`.
+priv fn Walk.jump(
+    mut w: Walk, a: Apk, units: u64, from: u64, offset: i64, state: State,
+    mut waiting: Vec<Waiting>, mut later: Vec<Waiting>, mut taken: Vec<(u64, u64)>,
+) {
+    let target = from.to_i64() + offset
+    if target < 0 || target >= units.to_i64() { return }
+    let to = target.to_u64()
+    if to > from { return w.wait(a, mut waiting, to, state) }
+    if taken.contains((from, to)) { return }
+    taken.push((from, to))
+    w.wait(a, mut later, to, state)
+}
+
+/// Walks from `start` until the path ends, leaves for somewhere else, or meets one that waits.
+priv fn Walk.path(
+    mut w: Walk, a: Apk, entry: u64, code: view.Code, start: u64, move s: State,
+    mut waiting: Vec<Waiting>, mut later: Vec<Waiting>, mut taken: Vec<(u64, u64)>, mut end: Option<Returned>, depth: u64,
+) {
+    let v: view view.Dex = a.entries[entry].dex
+    let d = v.data.view_of()
+    let total = code.units.to_u64()
+    let pc = start
+    let result = UNKNOWN
+    while pc < total {
+        w.steps = w.steps + 1
+        if w.steps > MAX_WALK_STEPS {
+            w.failed = true
+            return
+        }
+        for i in 0..waiting.len() {
+            if waiting[i].at != pc { continue }
+            let other = waiting.remove(i) catch { NotFound {} => return }
+            w.merge_state(a, mut s, other.state)
+            break
+        }
+        let at = code.insns + pc * 2
+        let units = units_at(d, at, total - pc)
+        if units == 0 { return }
+        let op = d[at]
+        let high = d[at + 1].to_u32()
+        let low4 = high & 15
+        let high4 = high >> 4
+        // The second unit. An instruction that has none does not use it.
+        let second: u16 = if units > 1 { std.bytes.load_u16_le(d, at + 2) } else { 0 }
+        let before = result
+        result = UNKNOWN
+        match op {
+            0x00 => {}
+            // Of a wide value only the first register is kept.
+            0x01 | 0x04 | 0x07 => s.set(low4, s.get(high4))
+            0x02 | 0x05 | 0x08 => s.set(high, s.get(second.to_u32()))
+            0x03 | 0x06 | 0x09 => s.set(second.to_u32(), s.get(std.bytes.load_u16_le(d, at + 4).to_u32()))
+            0x0a | 0x0b | 0x0c => s.set(high, before)
+            0x0e | 0x0f | 0x10 | 0x11 => {
+                let value = if op == 0x0e { UNKNOWN } else { finished(s.get(high), s.heads) }
+                // A caller can go on with a builder it got back.
+                if depth > 0 && s.get(high).kind == .Builder && op == 0x11 { value = s.get(high) }
+                if std.mem.replace(mut end, .None) is .Some(known) {
+                    let Returned { value: other, heads } = move known
+                    let merged = w.merge_returned(a, other, value)
+                    w.merge_heads(a, mut heads, s.heads)
+                    end = .Some(Returned { value: merged, heads: move heads })
+                } else {
+                    end = .Some(Returned { value, heads: s.heads.clone() })
+                }
+                return
+            }
+            0x12 | 0x13 | 0x14 | 0x15 | 0x16 | 0x17 | 0x18 | 0x19 => {
+                let n = literal_at(d, at)
+                let value = if n >= -0x80000000 && n <= 0x7fffffff { bare(.Int, (n & 0xffffffff).to_u32()) } else { UNKNOWN }
+                s.set(if op == 0x12 { low4 } else { high }, value)
+            }
+            0x1a => s.set(high, pooled(.Text, entry, second.to_u32()))
+            0x1b => s.set(high, pooled(.Text, entry, std.bytes.load_u32_le(d, at + 2)))
+            0x1c => s.set(high, pooled(.Class, entry, second.to_u32()))
+            0x1f => {
+                let to = pooled(.Typed, entry, second.to_u32())
+                let held = s.get(high)
+                if held.kind == .Param { if w.watch { w.seen.push(.Cast { ty: to }) } } else if held.kind == .Unknown || held.kind == .Typed {
+                    s.set(high, to)
+                }
+            }
+            0x22 => s.set(high, new_instance(v, entry, second.to_u32(), mut s.heads))
+            0x27 => return
+            0x28 | 0x29 | 0x2a => {
+                let offset = if op == 0x28 { d[at + 1].to_i8().to_i64() } else if op == 0x29 { signed_u16(second) } else {
+                    std.bytes.load_u32_le(d, at + 2).to_i32().to_i64()
+                }
+                return w.jump(a, total, pc, offset, s, mut waiting, mut later, mut taken)
+            }
+            0x2b | 0x2c => {
+                let payload = pc.to_i64() + std.bytes.load_u32_le(d, at + 2).to_i32().to_i64()
+                let .Some(cases) = walk_cases(d, code, payload) else {
+                    w.failed = true
+                    return
+                }
+                let value = s.get(high)
+                s.tested = UNKNOWN
+                let known = false
+                for (key, offset) in cases {
+                    if value.kind == .Int && value.id != key { continue }
+                    known = known || value.kind == .Int
+                    w.jump(a, total, pc, offset, s, mut waiting, mut later, mut taken)
+                }
+                if known { return }
+            }
+            0x32 | 0x33 | 0x34 | 0x35 | 0x36 | 0x37 | 0x38 | 0x39 | 0x3a | 0x3b | 0x3c | 0x3d => {
+                let zero = op >= 0x38
+                let x = s.get(if zero { high } else { low4 })
+                let y = if zero { bare(.Int, 0) } else { s.get(high4) }
+                let relation = op - if zero { 0x38u8 } else { 0x32u8 }
+                let known = branch_result(relation, x, y)
+                let null_if: Option<bool> = if zero && x.kind == .Field && x.how == DIRECT && relation < 2 { .Some(relation == 0) } else { .None }
+                if known != .Some(false) {
+                    s.tested = if null_if == .Some(true) { x } else { UNKNOWN }
+                    w.jump(a, total, pc, signed_u16(second), s, mut waiting, mut later, mut taken)
+                }
+                if known == .Some(true) { return }
+                s.tested = if null_if == .Some(false) { x } else { UNKNOWN }
+            }
+            _ => {
+                if op >= 0x52 && op <= 0x58 {
+                    s.set(low4, field_of(s.get(high4), entry, second.to_u32(), w.watch))
+                } else if op >= 0x60 && op <= 0x66 {
+                    s.set(high, pooled(.Static, entry, second.to_u32()))
+                } else if (op >= 0x6e && op <= 0x72) || (op >= 0x74 && op <= 0x78) {
+                    let args = s.arguments(d, at, op >= 0x74)
+                    let kind = if op >= 0x74 { op - 6 } else { op }
+                    result = w.call(a, entry, kind, second.to_u32(), mut args, mut s, depth)
+                    if w.failed { return }
+                } else if op == 0xfc || op == 0xfd {
+                    result = w.concat_site(v, entry, second.to_u32(), s.arguments(d, at, op == 0xfd))
+                } else if op == 0x0d || op == 0x23 || op == 0x20 || op == 0x21 {
+                    s.set(if op == 0x0d { high } else { low4 }, UNKNOWN)
+                } else if op >= 0xd8 && op <= 0xe2 {
+                    s.set(high, small_math(op, s.get(second.to_u32() & 255), d[at + 3].to_i8().to_i64()))
+                } else if op >= 0x7b && op <= 0x8f {
+                    s.set(low4, changed(s.get(high4)))
+                } else if op >= 0xb0 && op <= 0xd7 {
+                    s.set(low4, UNKNOWN)
+                } else if (op >= 0x2d && op <= 0x31) || (op >= 0x44 && op <= 0x4a) || (op >= 0x90 && op <= 0xaf) || op >= 0xfe {
+                    s.set(high, UNKNOWN)
+                }
+            }
+        }
+        pc = pc + units
+    }
+}
+
+/// Two values a method can return. The one with a text counts, since an early `return cached` says nothing.
+priv fn Walk.merge_returned(mut w: Walk, a: Apk, x: Val, y: Val) -> Val {
+    if x.kind == .Unknown && (y.is_text() || y.kind == .Done) { return y }
+    if y.kind == .Unknown && (x.is_text() || x.kind == .Done) { return x }
+    if x.kind == .Text && y.kind == .Text && x != y {
+        let s = text_bytes(a, x)
+        let t = text_bytes(a, y)
+        if may_name(s) && std.bytes.eq(s[0..name_end(s)], t[0..name_end(t)]) { return x }
+    }
+    w.merge_value(a, x, y)
+}
+
+/// A builder's text so far, or the value itself.
+priv fn finished(x: Val, heads: [u32]) -> Val {
+    if (x.kind == .Builder || x.kind == .Helper) && x.id.to_u64() < heads.len() { bare(.Done, heads[x.id.to_u64()]) } else { x }
+}
+
+/// A field read through arithmetic or a conversion.
+priv fn changed(x: Val) -> Val { if x.kind == .Field { Val { how: std.num.max(x.how, THROUGH), ..x } } else { UNKNOWN } }
+
+priv fn small_math(op: u8, x: Val, n: i64) -> Val {
+    if x.kind != .Int { return changed(x) }
+    // Masks of default arguments.
+    if op == 0xdd { return bare(.Int, (x.id.to_i32().to_i64() & n & 0xffffffff).to_u32()) }
+    if op == 0xd8 { return bare(.Int, ((x.id.to_i32().to_i64() + n) & 0xffffffff).to_u32()) }
+    UNKNOWN
+}
+
+/// `any` takes fields of other objects too, for the checks of their `lateinit` fields.
+priv fn field_of(object: Val, entry: u64, field: u32, any: bool) -> Val {
+    if object.kind == .Param { return pooled(.Inner, entry, field) }
+    if any || object.kind == .This { return pooled(.Field, entry, field) }
+    match object.kind {
+        .Field => Val { how: DEEP, ..object }
+        _ => UNKNOWN
+    }
+}
+
+/// Whether a test holds, if both sides are known. `relation` counts from `if-eq`.
+priv fn branch_result(relation: u8, x: Val, y: Val) -> Option<bool> {
+    if x.kind == .Int && y.kind == .Int {
+        let p = x.id.to_i32()
+        let q = y.id.to_i32()
+        return .Some(match relation {
+            0 => p == q
+            1 => p != q
+            2 => p < q
+            3 => p >= q
+            4 => p > q
+            _ => p <= q
+        })
+    }
+    // These are never null.
+    let made = x.kind == .Text || x.kind == .Builder || x.kind == .New || x.kind == .Done || x.kind == .List || x.kind == .This
+    if made && y == bare(.Int, 0) && relation < 2 { .Some(relation == 1) } else { .None }
+}
+
+/// The keys and offsets of a switch.
+priv fn walk_cases(d: [u8], code: view.Code, payload: i64) -> Option<Vec<(u32, i64)>> {
+    if payload < 0 || payload >= code.units.to_i64() { return .None }
+    let at = code.insns + payload.to_u64() * 2
+    let left = code.units.to_u64() - payload.to_u64()
+    let unit = std.bytes.load_u16_le(d, at)
+    if (unit != 0x0100 && unit != 0x0200) || units_at(d, at, left) == 0 { return .None }
+    let count = std.bytes.load_u16_le(d, at + 2).to_u64()
+    if count > MAX_SWITCH_CASES { return .None }
+    let out: Vec<(u32, i64)> = []
+    for i in 0..count {
+        let (key, offset) = if unit == 0x0100 {
+            (((std.bytes.load_u32_le(d, at + 4).to_u64() + i) & 0xffffffff).to_u32(), at + 8 + i * 4)
+        } else {
+            (std.bytes.load_u32_le(d, at + 4 + i * 4), at + 4 + (count + i) * 4)
+        }
+        out.push((key, std.bytes.load_u32_le(d, offset).to_i32().to_i64()))
+    }
+    .Some(out)
+}
+
+priv fn is_builder_type(name: [u8]) -> bool { std.bytes.eq(name, b"Ljava/lang/StringBuilder;") || std.bytes.eq(name, b"Ljava/lang/StringBuffer;") }
+
+priv fn new_instance(v: view.Dex, entry: u64, ty: u32, mut heads: Vec<u32>) -> Val {
+    let name = v.type_bytes(ty)
+    let kind: Kind = if is_builder_type(name) { .Builder } else if std.bytes.eq(name, b"Ljava/util/ArrayList;") { .List } else {
+        return pooled(.New, entry, ty)
+    }
+    heads.push(0)
+    bare(kind, (heads.len() - 1).to_u32())
+}
+
+priv fn Walk.append(mut w: Walk, mut heads: Vec<u32>, builder: Val, val: Val) {
+    let i = builder.id.to_u64()
+    if i < heads.len() { heads[i] = w.node(heads[i], finished(val, heads)) }
+}
+
+/// The one field in the arguments, read through the call.
+priv fn only_field(args: [Val]) -> Val {
+    let found = UNKNOWN
+    for x in args {
+        if x.kind != .Field { continue }
+        if found.kind == .Field && !found.same_field(x) { return UNKNOWN }
+        found = Val { how: std.num.max(x.how, THROUGH), ..x }
+    }
+    found
+}
+
+priv fn has_kind(args: [Val], kind: Kind) -> bool {
+    for x in args { if x.kind == kind { return true } }
+    false
+}
+
+/// The result of calling `method` with `args`, which has both registers of a wide value. `kind` is the opcode, 0x6e to 0x72.
+priv fn Walk.call(mut w: Walk, a: Apk, entry: u64, kind: u8, method: u32, mut args: Vec<Val>, mut s: State, depth: u64) -> Val {
+    let v: view view.Dex = a.entries[entry].dex
+    let id = v.method(method)
+    let params = v.params(id.proto)
+    let is_static = kind == 0x71
+    if !is_static && args.len() == 0 { return UNKNOWN }
+    // The second register of a pair can hold anything.
+    let r: u64 = if is_static { 0 } else { 1 }
+    for p in params {
+        if is_wide(v.type_bytes(p)) {
+            if r + 1 < args.len() { args[r + 1] = UNKNOWN }
+            r = r + 1
+        }
+        r = r + 1
+    }
+    let class = v.type_bytes(id.class)
+    let ret = v.type_bytes(v.proto(id.proto).ret)
+    let typed = if ret.len() > 1 { pooled(.Typed, entry, v.proto(id.proto).ret) } else { UNKNOWN }
+    if w.watch { return w.watch_call(a, entry, id, kind, params, args, s.tested, typed) }
+
+    let name = v.string_bytes(id.name)
+    if is_builder_type(class) { return w.builder_call(v, name, params, args, mut s.heads) }
+    let text_result = std.bytes.eq(ret, b"Ljava/lang/String;")
+    if !is_static && args[0].kind == .List && args.len() == 2 && std.bytes.eq(name, b"add") {
+        w.append(mut s.heads, args[0], bare(.Char, ','))
+        w.append(mut s.heads, args[0], args[1])
+        return UNKNOWN
+    }
+    // `joinToString(list, ", ", "Name{", "}")`, as Wire messages use it.
+    if is_static && text_result && args.len() >= 4 && args[0].kind == .List && args[0].id.to_u64() < s.heads.len() {
+        for x in args {
+            if x.kind != .Text || !opens_list(text_bytes(a, x)) { continue }
+            let start = w.node(0, x)
+            return bare(.Done, w.node(start, bare(.Done, s.heads[args[0].id.to_u64()])))
+        }
+    }
+    let is_string = std.bytes.eq(class, b"Ljava/lang/String;")
+    if is_string && std.bytes.eq(name, b"concat") && args.len() == 2 {
+        let start = w.node(0, args[0])
+        return bare(.Done, w.node(start, args[1]))
+    }
+    if (std.bytes.eq(name, b"toString") && params.len() == 0) || (is_string && std.bytes.eq(name, b"valueOf") && args.len() > 0) {
+        // The text of another object is not of interest, and `super.toString()` has another class's name.
+        if args.len() == 0 || args[0].kind == .This { return UNKNOWN }
+        return finished(args[0], s.heads)
+    }
+    if !is_static && args[0].kind == .Helper {
+        if args.len() >= 3 && args[1].kind == .Text {
+            w.append(mut s.heads, args[0], bare(.Char, ','))
+            w.append(mut s.heads, args[0], args[1])
+            w.append(mut s.heads, args[0], bare(.Char, '='))
+            w.append(mut s.heads, args[0], args[2])
+        } else if args.len() == 2 {
+            w.append(mut s.heads, args[0], args[1])
+        }
+        return if text_result { finished(args[0], s.heads) } else { args[0] }
+    }
+    let field = only_field(args)
+    if std.bytes.starts_with(class, b"Ljava/") || std.bytes.starts_with(class, b"Landroid/") {
+        if field.kind == .Field { return field }
+        return if args.len() > 0 && text_result && (args[0].kind == .Done || args[0].kind == .Text) { args[0] } else { typed }
+    }
+    if std.bytes.eq(name, b"<init>") { return UNKNOWN }
+    let texts = has_kind(args, .Text) || has_kind(args, .Done) || has_kind(args, .Builder)
+    let useful = texts || has_kind(args, .This) || field.kind == .Field
+    // A virtual call on another object can end up anywhere.
+    let fixed = is_static || kind == 0x70 || (kind == 0x6e && args[0].kind == .This)
+    if useful && fixed && depth < MAX_CALL_DEPTH {
+        let start: Option<ClassRef> = if kind == 0x6e { .Some(w.class) } else { .None }
+        if w.enter(a, entry, method, start, args, mut s, depth) is .Some(value) {
+            match value.kind {
+                .Builder | .Done => return value
+                .Text => return if field.kind == .Field && !texts && !has_kind(args, .This) { field } else { value }
+                .Field => return value
+                _ => {}
+            }
+        }
+        if w.failed { return UNKNOWN }
+    }
+    if is_static && args.len() == 1 && ret.len() > 1 && ret[0] == 'L' && !text_result {
+        // A helper that is given the name. With `this` it takes the class's name at run time, which says nothing.
+        if args[0].kind == .This || (args[0].kind == .Text && is_label(text_bytes(a, args[0]))) {
+            s.heads.push(0)
+            let helper = bare(.Helper, (s.heads.len() - 1).to_u32())
+            if args[0].kind == .Text { w.append(mut s.heads, helper, args[0]) }
+            w.append(mut s.heads, helper, bare(.Char, '{'))
+            return helper
+        }
+    }
+    if field.kind == .Field { return field }
+    if is_builder_type(ret) { for x in args { if x.kind == .Builder { return x } } }
+    typed
+}
+
+priv fn is_wide(ty: [u8]) -> bool { ty.len() == 1 && (ty[0] == 'J' || ty[0] == 'D') }
+
+priv fn opens_list(text: [u8]) -> bool {
+    text.len() > 1 && (text[text.len() - 1] == '{' || text[text.len() - 1] == '(' || text[text.len() - 1] == '[')
+}
+
+priv fn Walk.builder_call(mut w: Walk, v: view.Dex, name: [u8], params: [u32], args: [Val], mut heads: Vec<u32>) -> Val {
+    let b = args[0]
+    if b.kind != .Builder || b.id.to_u64() >= heads.len() { return UNKNOWN }
+    if std.bytes.eq(name, b"toString") { return finished(b, heads) }
+    let starts = std.bytes.eq(name, b"<init>")
+    if starts || std.bytes.eq(name, b"append") {
+        if args.len() < 2 || params.len() == 0 { return b }
+        let ty = v.type_bytes(params[0])
+        // The argument of `StringBuilder(int)` is a size.
+        if starts && ty.len() == 1 { return b }
+        let val = args[1]
+        if val.kind == .Int { val = bare(.Char, if ty.len() == 1 && ty[0] == 'C' { val.id } else { '0' }) }
+        w.append(mut heads, b, val)
+    } else if std.bytes.eq(name, b"insert") || std.bytes.eq(name, b"replace") || std.bytes.eq(name, b"reverse") {
+        // The name may not be where it was.
+        heads[b.id.to_u64()] = w.node(0, CLASH)
+    }
+    b
+}
+
+/// Walks a method of the APK with these arguments. None when it has no body that can be read.
+priv fn Walk.enter(
+    mut w: Walk, a: Apk, entry: u64, method: u32, start: Option<ClassRef>, args: [Val], mut s: State, depth: u64,
+) -> Option<Val> {
+    let .Some((class, m)) = find_body(a, entry, method, start) else { return .None }
+    let code = a.dex(class).code(m.code) catch { dex.Bad { .. } => return .None }
+    if code.units > MAX_CALLEE_UNITS { return .None }
+    let .Some(end) = w.body(a, class.entry.to_u64(), m.code, args, s.heads.clone(), depth + 1) else { return .None }
+    let Returned { value, heads } = move end
+    s.heads = move heads
+    .Some(value)
+}
+
+/// The first definition of a class, by its descriptor in MUTF-8.
+priv fn first_definition(a: Apk, descriptor: [u8]) -> Option<ClassRef> {
+    let i = a.lower_bound(descriptor)
+    if i < a.sorted.len() && std.bytes.eq(a.descriptor_bytes(a.sorted[i]), descriptor) { .Some(a.sorted[i]) } else { .None }
+}
+
+/// The body that a call of `method` reaches, in its class or `start`, or the nearest superclass.
+priv fn find_body(a: Apk, entry: u64, method: u32, start: Option<ClassRef>) -> Option<(ClassRef, view.Member)> {
+    let v: view view.Dex = a.entries[entry].dex
+    let id = v.method(method)
+    let name = v.string_bytes(id.name)
+    let proto = ""
+    let at = start ?? (first_definition(a, v.type_bytes(id.class)) ?? return .None)
+    for _ in 0..MAX_SUPER_DEPTH {
+        let o = a.dex(at)
+        let members: Vec<view.Member> = []
+        methods_into(o, at.index, mut members) catch { dex.Bad { .. } => return .None }
+        for m in members {
+            let other = o.method(m.id)
+            if at.entry.to_u64() == entry {
+                if other.name != id.name || other.proto != id.proto { continue }
+            } else {
+                if !std.bytes.eq(o.string_bytes(other.name), name) { continue }
+                if proto == "" { proto = v.proto_text(id.proto) }
+                if o.proto_text(other.proto) != proto { continue }
+            }
+            return if m.code == 0 { .None } else { .Some((at, m)) }
+        }
+        let super = a.class(at).super
+        if super == dex.NO_INDEX { return .None }
+        at = first_definition(a, o.type_bytes(super)) ?? return .None
+    }
+    .None
+}
+
+/// The text of `makeConcatWithConstants`. The recipe has 1 for an argument and 2 for a constant.
+priv fn Walk.concat_site(mut w: Walk, v: view.Dex, entry: u64, site: u32, args: [Val]) -> Val {
+    let values = v.call_site(site) catch { dex.Bad { .. } => return UNKNOWN }
+    if values.len() < 4 { return UNKNOWN }
+    let .String { index: name } = values[1] else { return UNKNOWN }
+    let .String { index: recipe } = values[3] else { return UNKNOWN }
+    if !std.bytes.eq(v.string_bytes(name), b"makeConcatWithConstants") { return UNKNOWN }
+    let params: Vec<u32> = []
+    if values[2] is .MethodType { proto } { params = v.params(proto) }
+    let out: u32 = 0
+    let arg: u64 = 0
+    let param: u64 = 0
+    let constant: u64 = 4
+    for b in v.string_bytes(recipe) {
+        if b == 1 {
+            out = w.node(out, if arg < args.len() { args[arg] } else { UNKNOWN })
+            arg = arg + if param < params.len() && is_wide(v.type_bytes(params[param])) { 2 } else { 1 }
+            param = param + 1
+        } else if b == 2 {
+            let value = UNKNOWN
+            if constant < values.len() { if values[constant] is .String { index } { value = pooled(.Text, entry, index) } }
+            out = w.node(out, value)
+            constant = constant + 1
+        } else {
+            out = w.node(out, bare(.Char, b.to_u32()))
+        }
+    }
+    bare(.Done, out)
+}
+
+/// Keeps what a call says about serializers and `lateinit` fields.
+priv fn Walk.watch_call(
+    mut w: Walk, a: Apk, entry: u64, id: dex.MethodId, kind: u8, params: [u32], args: [Val], tested: Val, typed: Val,
+) -> Val {
+    let v: view view.Dex = a.entries[entry].dex
+    let returns = typed.kind == .Typed
+    if kind == 0x71 && params.len() == 1 && args.len() == 1 {
+        // `Foo::class` stays the class.
+        if args[0].kind == .Class && returns { return args[0] }
+        if args[0].kind == .Text && tested.kind == .Field { w.seen.push(.Late { name: args[0], field: tested }) }
+    }
+    if kind == 0x70 && args.len() >= 3 && args[0].kind == .New && args[1].kind == .Text && std.bytes.eq(v.string_bytes(id.name), b"<init>") {
+        let third: [u8] = if params.len() > 2 { v.type_bytes(params[2]) } else { b"" }
+        if w.is_own(a, args[2]) && args.len() <= 4 {
+            if args.len() == 3 { w.seen.push(.Descriptor { name: args[1], count: 1 }) }
+            if args.len() == 4 && args[3].kind == .Int { w.seen.push(.Descriptor { name: args[1], count: args[3].id }) }
+        } else if args[2].kind == .Static && std.bytes.eq(third, b"[Ljava/lang/annotation/Annotation;") {
+            // `ObjectSerializer(name, Foo.INSTANCE, annotations)`
+            let f = a.entries[args[2].dex.to_u64()].dex.field(args[2].id)
+            if f.class == f.ty { w.seen.push(.Target { target: Val { kind: .Typed, id: f.ty, ..args[2] }, name: args[1] }) }
+        } else if args[2].kind == .Class && params.len() >= 4 && third.len() > 0 && third[0] == '[' {
+            // `SealedClassSerializer(name, Foo::class, subclasses, serializers, annotations)`
+            if std.bytes.eq(third[1..third.len()], v.type_bytes(params[1])) { w.seen.push(.Target { target: args[2], name: args[1] }) }
+        }
+    }
+    for i in 0..params.len() {
+        // An enum's serializer gets all its constants.
+        if !std.bytes.eq(v.type_bytes(params[i]), b"[Ljava/lang/Enum;") { continue }
+        let at = i + if kind == 0x71 { 0 } else { 1 }
+        if at >= args.len() { break }
+        for x in args { if x.kind == .Text { w.seen.push(.Target { target: args[at], name: x }) } }
+        break
+    }
+    if kind != 0x71 && !returns && args.len() == 3 && args[0].kind == .New && args[1].kind == .Text && args[2].kind == .Int {
+        w.seen.push(.Element { name: args[1] })
+    }
+    if kind != 0x71 && args.len() >= 4 && args[2].kind == .Int {
+        for x in args[3..args.len()] {
+            if x.kind != .Inner { continue }
+            w.seen.push(.Encoded { index: args[2].id, field: x })
+            break
+        }
+    }
+    typed
+}
+
+/// Whether a value is an instance of the class that is read.
+priv fn Walk.is_own(w: Walk, a: Apk, x: Val) -> bool {
+    let v: view view.Dex = a.entries[x.dex.to_u64()].dex
+    let ty = match x.kind {
+        .This => return true
+        .New => x.id
+        .Static => v.field(x.id).ty
+        _ => return false
+    }
+    x.dex == w.class.entry && ty == a.class(w.class).ty
+}

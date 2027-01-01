@@ -1,0 +1,9 @@
+Package {
+    name: "dexrt"
+    version: "0.1.0"
+    entry: "dexrt.main"
+    deps: [
+        Dep { name: "dex", source: .Path { path: "../dex" } }
+        Dep { name: "zip", source: .Blood, caps: [] }
+    ]
+}

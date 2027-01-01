@@ -1,0 +1,381 @@
+// Copyright (C) 2026 Reseam contributors, AGPL-3.0-or-later.
+namespace server
+
+pub const MAX_TREE_DEPTH: i32 = 6
+pub const DEFAULT_TREE_LIMIT: i32 = 60
+/// The most callers of overridden methods taken for one method without direct callers.
+priv const MAX_VIA_EDGES: u64 = 200
+priv const MAX_ANCESTORS: u64 = 128
+priv const NO_NODE: u64 = 0xffffffffffffffff
+
+/// A caller and its first call site. `via` is the overridden method the call names, if not the callee.
+/// `access` says whether a field site reads or writes.
+pub struct CallEdge { pub caller: str, pub index: u64, pub opcode: str, pub via: Option<str> = .None, pub access: Option<str> = .None }
+
+@derive(Copy, Eq)
+pub enum NodeFlag { None, Cycle, SeeAbove }
+
+pub struct CallNode {
+    pub method: str,
+    /// How this node calls its parent. The root has none.
+    pub edge: Option<CallEdge>,
+    pub label: Option<str>,
+    pub flag: NodeFlag,
+    pub children: Vec<u64>,
+    priv depth: u64,
+    priv parent: u64,
+    priv had_callers: bool,
+}
+
+pub struct CallTree { pub nodes: Vec<CallNode>, pub truncated: u64, pub depth: u64 }
+
+priv fn new_call_node(method: str, edge: Option<CallEdge>, depth: u64, parent: u64) -> CallNode {
+    CallNode { method: method.clone(), edge: edge.clone(), label: .None, flag: .None, children: [], depth, parent, had_callers: false }
+}
+
+/// Builds the tree breadth first. `limit` caps the nodes, with the root. `callers` lists the callers of
+/// a method and `entry` says how the system enters one, if it does.
+pub fn build_call_tree(
+    root: str, depth: u64, limit: u64, callers: |str| -> Vec<CallEdge> from { callers }, entry: (str) -> Option<str>,
+) -> CallTree {
+    let nodes: Vec<CallNode> = [new_call_node(root, .None, 0, NO_NODE)]
+    let expanded: Set<str> = Set.new()
+    let truncated: u64 = 0
+    let id: u64 = 0
+    // Nodes are appended in the order they are visited, so the list is also the queue.
+    while id < nodes.len() {
+        let current = id
+        id = id + 1
+        if nodes[current].depth >= depth { continue }
+        let method = nodes[current].method.clone()
+        if repeats_ancestor(nodes, current) {
+            nodes[current].flag = .Cycle
+            continue
+        }
+        if !expanded.insert(method.clone()) {
+            nodes[current].flag = .SeeAbove
+            continue
+        }
+        let edges = callers(method)
+        nodes[current].had_callers = edges.len() > 0
+        for edge in edges {
+            if nodes.len() >= limit {
+                truncated = truncated + 1
+                continue
+            }
+            let child = nodes.len()
+            let node = new_call_node(edge.caller, .Some(edge.clone()), nodes[current].depth + 1, current)
+            nodes.push(move node)
+            nodes[current].children.push(child)
+        }
+    }
+    for i in 1..nodes.len() {
+        nodes[i].label = entry(nodes[i].method)
+        let n = nodes[i]
+        let leaf = n.children.len() == 0 && n.flag == .None && n.depth < depth && !n.had_callers
+        if leaf && n.label.is_none() { nodes[i].label = .Some("no callers") }
+    }
+    if !nodes[0].had_callers { nodes[0].label = .Some("no callers") }
+    CallTree { nodes: move nodes, truncated, depth }
+}
+
+priv fn repeats_ancestor(nodes: [CallNode], id: u64) -> bool {
+    let at = nodes[id].parent
+    while at != NO_NODE {
+        if nodes[at].method == nodes[id].method { return true }
+        at = nodes[at].parent
+    }
+    false
+}
+
+priv fn call_node_line(n: CallNode) -> str {
+    let out = n.method.clone()
+    if n.edge is .Some(e) {
+        out.push("  [${e.index}] ${e.opcode}")
+        if e.access is .Some(access) { out.push(" $access") }
+        if e.via is .Some(via) { out.push("  via $via") }
+    }
+    if n.label is .Some(label) { out.push(if label == "no callers" { "  no callers" } else { "  entry: $label" }) }
+    match n.flag {
+        .Cycle => out.push("  (cycle)")
+        .SeeAbove => out.push("  (see above)")
+        .None => {}
+    }
+    out
+}
+
+pub fn CallTree.text(t: CallTree) -> str {
+    let paths: u64 = 0
+    for i in 1..t.nodes.len() { if t.nodes[i].children.len() == 0 { paths = paths + 1 } }
+    let out = "callers of ${t.nodes[0].method}  depth ${t.depth}, $paths paths, ${t.nodes.len()} nodes"
+    if t.truncated > 0 { out.push(" (${t.truncated} truncated by --limit)") }
+    out.push("\n${call_node_line(t.nodes[0])}")
+    push_call_children(t, 0, "", mut out)
+    out
+}
+
+priv fn push_call_children(t: CallTree, id: u64, prefix: str, mut out: str) {
+    let children = t.nodes[id].children.view_of()
+    for i in 0..children.len() {
+        let last = i + 1 == children.len()
+        out.push("\n$prefix${if last { "└─ " } else { "├─ " }}${call_node_line(t.nodes[children[i]])}")
+        push_call_children(t, children[i], "$prefix${if last { "   " } else { "│  " }}", mut out)
+    }
+}
+
+priv fn call_node_json(t: CallTree, id: u64) -> str {
+    let n = t.nodes[id]
+    let o = Obj.new()
+    o.text("method", n.method)
+    if n.edge is .Some(e) {
+        o.int("index", e.index.to_i64())
+        o.text("opcode", e.opcode)
+        o.opt_text("label", n.label.clone())
+        o.opt_text("via", e.via.clone())
+        if e.access is .Some(access) { o.text("access", access) }
+    } else {
+        o.null("index")
+        o.null("opcode")
+        o.opt_text("label", n.label.clone())
+        o.null("via")
+    }
+    match n.flag {
+        .Cycle => o.bool("cycle", true)
+        .SeeAbove => o.bool("see_above", true)
+        .None => {}
+    }
+    let children: Vec<str> = []
+    for c in n.children { children.push(call_node_json(t, c)) }
+    o.json("children", array(children))
+    o.done()
+}
+
+priv fn is_lifecycle_base(class: str) -> bool {
+    match class {
+        "Landroid/app/Activity;" | "Landroid/app/Fragment;" | "Landroid/app/DialogFragment;" | "Landroid/app/Application;" |
+        "Landroid/app/Service;" | "Landroid/app/IntentService;" | "Landroidx/fragment/app/Fragment;" |
+        "Landroidx/fragment/app/DialogFragment;" | "Landroidx/fragment/app/FragmentActivity;" |
+        "Landroidx/activity/ComponentActivity;" | "Landroidx/core/app/ComponentActivity;" |
+        "Landroidx/appcompat/app/AppCompatActivity;" | "Landroidx/core/app/JobIntentService;" |
+        "Landroid/support/v4/app/Fragment;" | "Landroid/support/v4/app/FragmentActivity;" |
+        "Landroid/support/v7/app/AppCompatActivity;" => true
+        _ => false
+    }
+}
+
+priv fn is_lifecycle_method(name: str) -> bool {
+    match name {
+        "onCreate" | "onStart" | "onResume" | "onPause" | "onStop" | "onDestroy" | "onRestart" | "onCreateView" |
+        "onViewCreated" | "onDestroyView" | "onActivityCreated" | "onViewStateRestored" | "onOptionsItemSelected" |
+        "onCreateOptionsMenu" | "onPrepareOptionsMenu" | "onContextItemSelected" | "onNewIntent" | "onActivityResult" |
+        "onRequestPermissionsResult" | "onAttach" | "onDetach" | "onCreateDialog" | "onSaveInstanceState" |
+        "onRestoreInstanceState" | "onConfigurationChanged" | "onBackPressed" | "onHiddenChanged" | "onLowMemory" |
+        "onTrimMemory" | "onStartCommand" | "onBind" | "onUnbind" | "onHandleIntent" | "onTaskRemoved" => true
+        _ => false
+    }
+}
+
+priv fn is_listener(class: str) -> bool {
+    (class.starts_with("Landroid/view/") || class.starts_with("Landroid/widget/")
+        || class.starts_with("Landroid/content/DialogInterface$$") || class.starts_with("Landroidx/")
+        || class.starts_with("Lcom/google/android/material/"))
+        && (class.contains("$$On") || class.contains("$$SimpleOn")) && class.ends_with("Listener;")
+}
+
+/// How the system enters a method, from its name and what its class extends and implements.
+pub fn classify_entry(name: str, signature: str, ancestors: [str]) -> Option<str> {
+    let listener = false
+    let lifecycle = false
+    let function = false
+    for a in ancestors {
+        if is_listener(a) { listener = true }
+        if is_lifecycle_base(a) { lifecycle = true }
+        if a.starts_with("Lkotlin/jvm/functions/Function") { function = true }
+    }
+    if name.starts_with("on") && listener { return .Some("click listener") }
+    if lifecycle && is_lifecycle_method(name) { return .Some("lifecycle") }
+    match name {
+        "onReceive" => if has_text(ancestors, "Landroid/content/BroadcastReceiver;") { return .Some("receiver") }
+        "query" | "insert" | "update" | "delete" | "call" => if has_text(ancestors, "Landroid/content/ContentProvider;") { return .Some("provider") }
+        _ => {}
+    }
+    let callback = match name {
+        "run" => signature == "()V" && (has_text(ancestors, "Ljava/lang/Runnable;") || has_text(ancestors, "Ljava/util/TimerTask;"))
+        "call" => has_text(ancestors, "Ljava/util/concurrent/Callable;")
+        "invoke" => function
+        "handleMessage" => has_text(ancestors, "Landroid/os/Handler;") || has_text(ancestors, "Landroid/os/Handler$$Callback;")
+        _ => false
+    }
+    if callback { .Some("callback") } else { .None }
+}
+
+priv fn has_text(list: [str], wanted: str) -> bool {
+    for s in list { if s == wanted { return true } }
+    false
+}
+
+/// What a class extends and implements, nearest first. Types outside the APK end the search.
+priv fn ancestors_of(a: Apk, class: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let current = class.clone()
+    let next: u64 = 0
+    while true {
+        let found = a.find(current)
+        if found.len() > 0 {
+            let v = a.dex(found[0])
+            let c = a.class(found[0])
+            let parents: Vec<u32> = if c.super == dex.NO_INDEX { [] } else { [c.super] }
+            for t in v.type_list(c.interfaces) { parents.push(t) }
+            for t in parents {
+                let name = v.type_text(t)
+                if has_text(out, name) { continue }
+                out.push(name)
+                if out.len() >= MAX_ANCESTORS { return out }
+            }
+        }
+        if next == out.len() { return out }
+        current = out[next].clone()
+        next = next + 1
+    }
+    out
+}
+
+/// Splits `Lclass;->name(params)ret` at the arrow and the parenthesis.
+priv fn split_method_symbol(symbol: str) -> Option<(str, str, str)> {
+    let arrow = symbol.find("->") catch { NotFound {} => return .None }
+    let open = symbol.find_from("(", arrow) catch { NotFound {} => return .None }
+    .Some((symbol[0..arrow].clone(), symbol[arrow + 2..open].clone(), symbol[open..].clone()))
+}
+
+/// The first site of each method of a run, by caller. A `super` call inside an override of the same
+/// method only chains the overrides together, so it does not count.
+priv fn sites_of(a: Apk, refs: ApkRefs, run: UserRun) -> Vec<CallEdge> {
+    let out: Vec<CallEdge> = []
+    let v: view view.Dex = a.entries[run.entry].dex
+    let (kind, id) = (run.pool, run.id)
+    let d = v.data.view_of()
+    let callee = v.method(id)
+    for f in run.methods(a, refs) {
+        let code = v.code(f.method.code) catch { dex.Bad { .. } => continue }
+        let caller = v.method(f.method.id)
+        let overrides = kind == REF_METHOD && caller.name == callee.name && caller.proto == callee.proto
+        let left = code.units.to_u64()
+        let at = code.insns
+        let index: u64 = 0
+        while left > 0 {
+            let units = units_at(d, at, left)
+            if units == 0 { break }
+            let op = d[at]
+            if op_ref(op) == kind && ref_at(d, at, kind) == id.to_u64() && !(overrides && (op == 0x6f || op == 0x75)) {
+                let access: Option<str> = .None
+                if kind == REF_FIELD { access = .Some(if (dexlib2_opcode_name(op.to_u16()) ?? "").contains("GET") { "get" } else { "put" }) }
+                out.push(CallEdge {
+                    caller: v.method_text(f.method.id), index, opcode: dexlib2_opcode_smali_name(op.to_u16()) ?? "?", access,
+                })
+                break
+            }
+            at = at + units * 2
+            left = left - units
+            index = index + 1
+        }
+    }
+    out
+}
+
+/// The first site of each method in `runs`, ordered by caller.
+priv fn edges_of(a: Apk, refs: ApkRefs, runs: [UserRun]) -> Vec<CallEdge> needs { std.tasks.Tasks } {
+    let out: Vec<CallEdge> = []
+    if worth_sharing(runs) {
+        let parts = std.tasks.par_map_dynamic(runs, 1) { run => sites_of(a, refs, run) }
+        for part in move parts { out.append_move(move part) }
+    } else {
+        for run in runs { out.append_move(sites_of(a, refs, run)) }
+    }
+    sorted_edges(mut out)
+    out
+}
+
+/// One edge per caller, in order. A class that is defined twice can give several.
+priv fn sorted_edges(mut edges: Vec<CallEdge>) {
+    edges.sort_by { (x: CallEdge, y: CallEdge) -> std.Ordering =>
+        let c = x.caller.cmp(y.caller)
+        if c != .Equal { c } else { x.index.cmp(y.index) }
+    }
+    edges.dedup_by { (x: CallEdge, y: CallEdge) -> bool => x.caller == y.caller }
+}
+
+/// The direct callers of a method. `seen` keeps the answers, since many classes of a tree implement the
+/// same few interfaces, whose methods have thousands of callers.
+priv fn direct_callers(a: Apk, refs: ApkRefs, symbol: str, mut seen: Map<str, Vec<CallEdge>>) -> Vec<CallEdge>
+needs { std.tasks.Tasks } {
+    if seen.get_view_str(symbol) is .Some(known) { return known.to_owned() }
+    let runs: Vec<UserRun> = []
+    if split_method_symbol(symbol) is .Some((class, name, signature)) {
+        for i in 0..a.entries.len() {
+            if find_method_id(a.entries[i].dex, class, name, signature) is .Some(id) { push_user_runs(a, refs, i, REF_METHOD, id, mut runs) }
+        }
+    }
+    let out = edges_of(a, refs, runs)
+    seen.insert(symbol.clone(), out.clone())
+    out
+}
+
+/// The callers of a method or, when it has none, of the methods it overrides.
+priv fn method_callers(a: Apk, refs: ApkRefs, symbol: str, mut seen: Map<str, Vec<CallEdge>>) -> Vec<CallEdge>
+needs { std.tasks.Tasks } {
+    let direct = direct_callers(a, refs, symbol, mut seen)
+    if direct.len() > 0 { return direct }
+    let out: Vec<CallEdge> = []
+    let .Some((class, name, signature)) = split_method_symbol(symbol) else { return out }
+    for ancestor in ancestors_of(a, class) {
+        let via = "$ancestor->$name$signature"
+        for e in move direct_callers(a, refs, via, mut seen) { out.push(CallEdge { via: .Some(via.clone()), ..move e }) }
+        if out.len() >= MAX_VIA_EDGES {
+            out.truncate(MAX_VIA_EDGES)
+            break
+        }
+    }
+    out
+}
+
+priv fn field_users(a: Apk, refs: ApkRefs, t: RefTarget) -> Vec<CallEdge> needs { std.tasks.Tasks } {
+    let runs: Vec<UserRun> = []
+    for i in 0..a.entries.len() {
+        if target_id(a.entries[i].dex, t) is .Some(id) { push_user_runs(a, refs, i, REF_FIELD, id, mut runs) }
+    }
+    edges_of(a, refs, runs)
+}
+
+/// The tree of callers of a method, or of the methods that use a field.
+pub fn callers_tree(a: Apk, t: RefTarget, depth: i32, limit: u64) -> Answer needs { std.tasks.Tasks } fails { Failure } {
+    a.with_refs { refs => try {
+        if refs.problem is .Some(what) {
+            fail failure(
+                "REFERENCE_QUERY_FAILED", "Could not index the calls of APK '${a.path}': $what", "Retry, or use xref without --depth.",
+            )
+        }
+        if refs.odd {
+            fail failure(
+                "UNSUPPORTED_ARGUMENT",
+                "--depth is not available for this APK: it holds bytecode that --depth cannot read.",
+                "Use xref without --depth.",
+            )
+        }
+        let seen: Map<str, Vec<CallEdge>> = Map.new()
+        let tree = build_call_tree(
+            t.text, depth.to_u64(), limit,
+            { (m: str) -> Vec<CallEdge> => if t.kind == .Field && m == t.text { field_users(a, refs, t) } else { method_callers(a, refs, m, mut seen) } },
+            { (m: str) -> Option<str> =>
+                let .Some((class, name, signature)) = split_method_symbol(m) else { return .None }
+                classify_entry(name, signature, ancestors_of(a, class))
+            },
+        )
+        let o = Obj.new()
+        o.text("target", t.text)
+        o.int("depth", depth.to_i64())
+        o.int("nodes", tree.nodes.len().to_i64())
+        o.int("truncated", tree.truncated.to_i64())
+        o.json("tree", call_node_json(tree, 0))
+        answer(o.done(), tree.text())
+    } }?
+}

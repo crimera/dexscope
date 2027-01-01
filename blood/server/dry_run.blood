@@ -1,0 +1,1174 @@
+namespace server
+
+priv const DEFAULT_DRY_RUN_LIMIT: i32 = 10
+priv const MAX_DRY_RUN_LIMIT: i32 = 100
+priv const MAX_DRY_RUN_APKS: u64 = 5
+priv const MAX_REJECTED_SHOWN: u64 = 10
+priv const MAX_FINGERPRINT_STRING: u64 = 512
+
+/// dexlib2's access flags in order. The ones not for methods share a bit with one that is, or have no
+/// meaning on a method.
+priv const ACCESS_NAMES: [str; 19] = [
+    "public", "private", "protected", "static", "final", "synchronized", "volatile", "bridge", "transient", "varargs",
+    "native", "interface", "abstract", "strictfp", "synthetic", "annotation", "enum", "constructor", "declared_synchronized",
+]
+priv const ACCESS_BITS: [u32; 19] = [
+    0x1, 0x2, 0x4, 0x8, 0x10, 0x20, 0x40, 0x40, 0x80, 0x80, 0x100, 0x200, 0x400, 0x800, 0x1000, 0x2000, 0x4000, 0x10000, 0x20000,
+]
+
+/// A filter as the request spells it.
+priv struct InsnFilterInput {
+    opcode: Option<str>, string: Option<str>, literal: Option<std.json.Value>, method_call: Option<str>,
+    field_access: Option<str>, location: Option<str>,
+}
+
+/// Where a filter has to match relative to the one before it.
+@derive(Copy, Eq)
+priv enum FilterPlace { Anywhere, Immediately, First, Within { distance: i64 } }
+
+priv struct InsnFilter {
+    opcode: Option<OpcodeInfo>, string: Option<str>, literal: Option<i64>, method_call: Option<str>, field_access: Option<str>,
+    place: FilterPlace,
+}
+
+priv struct CallerRef { raw: str, class: str, signature: str }
+
+priv struct Fingerprint {
+    apks: Vec<str>,
+    class: Option<str>,
+    name: Option<str>,
+    access: Option<Vec<str>>,
+    mask: u32,
+    return_type: Option<str>,
+    parameters: Option<Vec<str>>,
+    strings: Option<Vec<str>>,
+    filters: Vec<InsnFilter>,
+    callers: Vec<CallerRef>,
+    /// Compare the matches when there are several.
+    report: bool,
+    limit: i32,
+}
+
+/// Runs a fingerprint against whole APKs and explains what matched, or how close the best misses came.
+pub fn dry_run_fingerprint(ctx: Ctx, args: Args) -> Answer needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+    let f = parse_fingerprint(args)?
+    let results: Vec<DryRunResult> = []
+    for apk in f.apks {
+        let outcome = try ctx.repo.with_apk(apk) { a => try run_fingerprint(a, apk, f) }
+        if f.apks.len() > ctx.repo.capacity() { ctx.repo.clear() }
+        results.push(outcome?)
+    }
+    let items: Vec<str> = []
+    let lines: Vec<str> = []
+    for r in results {
+        items.push(dry_run_json(r))
+        lines.push(dry_run_text(r))
+    }
+    if args.bool("table", false)? {
+        let table = "APK\tCARDINALITY\tMATCHES"
+        for r in results { table.push("\n${r.apk}\t${r.cardinality()}\t${r.match_count}") }
+        return answer(array(items), table)
+    }
+    answer(array(items), std.text.join(lines, "\n"))
+}
+
+// Arguments.
+
+priv fn bad_fingerprint(message: str) -> Failure {
+    failure("INVALID_ARGUMENT", message, "Correct the dry_run_fingerprint arguments using the documented schema, then retry.")
+}
+
+priv fn parse_fingerprint(args: Args) -> Fingerprint needs { std.sys.Fs } fails { Failure } {
+    let inputs = parse_filter_inputs(args)?
+    let apks: Vec<str> = []
+    let named: Vec<str> = if args.has("apks") { args.string_list("apks")? } else { [args.required_string(["apk"])?] }
+    for apk in named { apks.push(normalize(apk)?) }
+    let class = args.optional_string(["defining_class"])?
+    if class is .Some(c) { class = .Some(class_selector(c)) }
+    let name = args.optional_string(["name"])?
+    let access = args.optional_string_list("access_flags")?
+    let return_type = args.optional_string(["return_type"])?
+    if return_type is .Some(t) { return_type = .Some(type_selector(t)) }
+    let parameters: Option<Vec<str>> = .None
+    if args.optional_string_list("parameters")? is .Some(list) {
+        let out: Vec<str> = []
+        for p in list { out.push(type_selector(p)) }
+        parameters = .Some(move out)
+    }
+    let strings = args.optional_string_list("strings")?
+    let called_by = args.optional_string_list("called_by")? ?? []
+    let hints = args.bool("hints", false)?
+    let report = hints || args.bool("explain", false)?
+    let limit = args.int("limit", DEFAULT_DRY_RUN_LIMIT)?
+
+    if apks.len() == 0 {
+        fail failure(
+            "INVALID_ARGUMENT", "Provide apk or apks with at least one APK path.",
+            "Provide one explicit path in apk, or up to $MAX_DRY_RUN_APKS paths in apks.",
+        )
+    }
+    if apks.len() > MAX_DRY_RUN_APKS {
+        fail failure(
+            "INVALID_ARGUMENT", "At most $MAX_DRY_RUN_APKS APKs may be evaluated in one dry_run_fingerprint call.",
+            "Split the request into calls containing no more than $MAX_DRY_RUN_APKS APK paths.",
+        )
+    }
+    if limit < 1 || limit > MAX_DRY_RUN_LIMIT {
+        fail failure("INVALID_ARGUMENT", "limit must be between 1 and $MAX_DRY_RUN_LIMIT.", "Use a bounded limit in the documented range.")
+    }
+    let no_strings = if strings is .Some(list) { list.len() == 0 } else { true }
+    let no_filters = if inputs is .Some(list) { list.len() == 0 } else { true }
+    if class.is_none() && name.is_none() && access.is_none() && return_type.is_none() && parameters.is_none()
+        && no_strings && no_filters && called_by.len() == 0 {
+        fail bad_fingerprint("At least one fingerprint field must be provided.")
+    }
+    if return_type is .Some(t) {
+        if t != "L" && !is_dry_run_type(t, true) { fail bad_fingerprint("return_type must be a valid descriptor or 'L' for any object.") }
+    }
+    let mask: u32 = 0
+    if access is .Some(flags) {
+        if flags.len() == 0 { fail bad_fingerprint("access_flags must contain at least one flag when provided.") }
+        for flag in flags { mask = mask | dry_run_access_bit(flag)? }
+    }
+    if parameters is .Some(list) {
+        for i in 0..list.len() {
+            if list[i] == "" { fail bad_fingerprint("parameters[$i] must be a non-empty descriptor or wildcard.") }
+            if list[i] != "*" && list[i] != "?" && list[i] != "L" && !is_dry_run_type(list[i], false) {
+                fail bad_fingerprint("parameters[$i] must be a valid descriptor, 'L', '*', or '?'.")
+            }
+        }
+    }
+    if strings is .Some(list) {
+        for i in 0..list.len() {
+            if utf16_len(list[i]) > MAX_FINGERPRINT_STRING {
+                fail bad_fingerprint("strings[$i] exceeds the $MAX_FINGERPRINT_STRING character limit.")
+            }
+        }
+    }
+    let filters: Vec<InsnFilter> = []
+    if inputs is .Some(list) {
+        for i in 0..list.len() { filters.push(parse_insn_filter(i, list[i])?) }
+        if filters.len() == 0 { fail bad_fingerprint("filters must contain at least one instruction filter when provided.") }
+    }
+    let callers: Vec<CallerRef> = []
+    for raw in called_by { callers.push(parse_caller_ref(raw)?) }
+    Fingerprint {
+        apks: move apks, class, name, access: move access, mask, return_type, parameters: move parameters, strings: move strings,
+        filters: move filters, callers: move callers, report, limit,
+    }
+}
+
+priv fn parse_filter_inputs(args: Args) -> Option<Vec<InsnFilterInput>> fails { Failure } {
+    if !args.has("filters") { return .None }
+    let out: Vec<InsnFilterInput> = []
+    let raw = args.list("filters", false)?
+    for i in 0..raw.len() {
+        if !raw[i].is_object() {
+            fail failure(
+                "INVALID_ARGUMENT", "filters[$i] must be an object.",
+                "Provide filter objects with opcode, string, literal, method_call, field_access, or location.",
+            )
+        }
+        let map = Args.of(raw[i])
+        out.push(InsnFilterInput {
+            opcode: insn_filter_text(map, "opcode")?, string: insn_filter_text(map, "string")?, literal: map.get("literal"),
+            method_call: insn_filter_text(map, "method_call")?, field_access: insn_filter_text(map, "field_access")?,
+            location: insn_filter_text(map, "location")?,
+        })
+    }
+    .Some(move out)
+}
+
+priv fn insn_filter_text(map: Args, name: str) -> Option<str> fails { Failure } {
+    let .Some(v) = map.get(name) else { return .None }
+    if v.is_null() { return .None }
+    let .Str { value } = v else {
+        fail failure("INVALID_ARGUMENT", "$name must be a string when provided.", "Correct the filter property type and retry.")
+    }
+    .Some(value.clone())
+}
+
+priv fn parse_insn_filter(i: u64, f: InsnFilterInput) -> InsnFilter fails { Failure } {
+    let literal = f.literal.clone()
+    if literal is .Some(v) { if v.is_null() { literal = .None } }
+    if f.opcode.is_none() && f.string.is_none() && literal.is_none() && f.method_call.is_none() && f.field_access.is_none() {
+        fail bad_fingerprint("filters[$i] must define opcode, string, literal, method_call, or field_access.")
+    }
+    let opcode: Option<OpcodeInfo> = .None
+    if f.opcode is .Some(raw) {
+        if raw == "" { fail bad_fingerprint("filters[$i].opcode must be non-empty.") }
+        opcode = dexlib2_opcode_by_name(raw)
+        if opcode.is_none() { fail bad_fingerprint("Unknown opcode '$raw' in filters[$i].") }
+    }
+    if (f.string ?? "x") == "" { fail bad_fingerprint("filters[$i].string must be non-empty.") }
+    if (f.method_call ?? "x") == "" { fail bad_fingerprint("filters[$i].method_call must be non-empty.") }
+    if (f.field_access ?? "x") == "" { fail bad_fingerprint("filters[$i].field_access must be non-empty.") }
+    let place = parse_filter_place(i, f.location ?? "anywhere")?
+    if place == .First && i != 0 {
+        fail bad_fingerprint("filters[$i] uses location 'first', which is valid only for the first filter.")
+    }
+    if place == .Immediately && i == 0 {
+        fail bad_fingerprint("filters[0] cannot use location 'immediately' without a preceding filter.")
+    }
+    let value: Option<i64> = .None
+    if literal is .Some(v) {
+        value = parse_filter_literal(v)
+        if value.is_none() {
+            fail bad_fingerprint("filters[$i].literal must be an integer or hexadecimal literal such as 1337 or 0x7f1402dc.")
+        }
+    }
+    InsnFilter {
+        opcode, string: f.string.clone(), literal: value, method_call: f.method_call.clone(), field_access: f.field_access.clone(), place,
+    }
+}
+
+priv fn parse_filter_place(i: u64, text: str) -> FilterPlace fails { Failure } {
+    match text {
+        "anywhere" => return .Anywhere
+        "immediately" => return .Immediately
+        "first" => return .First
+        _ => {}
+    }
+    if text.starts_with("within:") {
+        if parse_i64(text["within:".len()..]) is .Some(n) { if n >= 0 && n <= 2147483647 { return .Within { distance: n } } }
+    }
+    fail bad_fingerprint("filters[$i].location must be anywhere, immediately, first, or within:N with a non-negative N.")
+}
+
+priv fn place_name(p: FilterPlace) -> str {
+    match p {
+        .Anywhere => "anywhere"
+        .Immediately => "immediately"
+        .First => "first"
+        .Within { distance } => "within:$distance"
+    }
+}
+
+/// An integer, a whole decimal such as `3.0`, or text in decimal, `0x` hex, or eight bare hex digits.
+priv fn parse_filter_literal(v: std.json.Value) -> Option<i64> {
+    match v {
+        .Number { value } => {
+            if !value.text.contains(".") && !value.text.contains("e") && !value.text.contains("E") { return v.as_i64() }
+            let .Some(f) = v.as_f64() else { return .None }
+            let whole = f.to_i64()
+            if whole.to_f64() == f { .Some(whole) } else { .None }
+        }
+        .Str { value } => {
+            let text = trim_space(value)
+            let bare = text.len() == 8
+            for c in text.chars() { if c >= 0x80 || !std.text.is_ascii_hexdigit(c.to_u8()) { bare = false } }
+            if starts_ci(text, "-0x") {
+                return if signed_whole(text[3..], 16) is .Some(n) { .Some(n.to_u64().wrapping_neg().to_i64()) } else { .None }
+            }
+            if starts_ci(text, "0x") { return signed_whole(text[2..], 16) }
+            signed_whole(text, if bare { 16 } else { 10 })
+        }
+        _ => .None
+    }
+}
+
+priv fn signed_whole(text: str, radix: u64) -> Option<i64> {
+    let .Some(n) = parse_whole(text, radix) else { return .None }
+    if n.size > if n.negative { 0x8000000000000000u64 } else { 0x7fffffffffffffffu64 } { .None } else { .Some(n.wrapped()) }
+}
+
+priv fn parse_caller_ref(raw: str) -> CallerRef fails { Failure } {
+    let bad = bad_fingerprint("called_by entry '$raw' must be a method descriptor like 'Lpkg/Cls;->name(params)ret'.")
+    let arrow = raw.find("->") catch { NotFound {} => fail move bad }
+    let class = type_selector(raw[0..arrow])
+    let member = raw[arrow + 2..].clone()
+    let open = member.find("(") catch { NotFound {} => fail move bad }
+    let close = member.rfind(")") catch { NotFound {} => fail move bad }
+    if open == 0 || close < open || !class.starts_with("L") || !is_dry_run_type(class, false) || !is_dry_run_type(member[close + 1..], true) {
+        fail move bad
+    }
+    CallerRef { raw: raw.clone(), class, signature: member }
+}
+
+/// A class prefix such as `Lcom/example/`, or a class in any usual spelling.
+priv fn class_selector(value: str) -> str {
+    let text = trim_space(value).replace(".", "/")
+    if text.starts_with("L") { return text }
+    if text.ends_with(";") { "L$text" } else { "L$text;" }
+}
+
+priv fn type_selector(value: str) -> str {
+    let text = trim_space(value)
+    if text.starts_with("L") || text.starts_with("[") { return text.replace(".", "/") }
+    if text.ends_with(";") { "L${text.replace(".", "/")}" } else { text }
+}
+
+priv fn is_dry_run_type(s: str, allow_void: bool) -> bool {
+    if utf16_len(s) == 1 { return "BCDFIJSZ".contains(s) || (allow_void && s == "V") }
+    if s.starts_with("[") { return is_dry_run_type(s[1..], false) }
+    s.starts_with("L") && s.ends_with(";") && s.len() > 2 && s.count(";") == 1
+}
+
+/// Whether a type is what a fingerprint declares: a whole descriptor, or with one end left open a
+/// prefix or suffix, or a part of it.
+priv fn fits_declaration(target: [u8], wanted: [u8]) -> bool {
+    let n = wanted.len()
+    if n == 0 { return true }
+    if n == 1 && std.bytes.find_byte(b"BCDFIJSVZ", 0, 9, wanted[0]) < 9 { return std.bytes.eq(target, wanted) }
+    let closed = wanted[n - 1] == ';'
+    if wanted[0] == 'L' || wanted[0] == '[' { return if closed { std.bytes.eq(target, wanted) } else { std.bytes.starts_with(target, wanted) } }
+    if closed { return std.bytes.ends_with(target, wanted) }
+    has_part(target, wanted)
+}
+
+@inline
+priv fn has_part(text: [u8], part: [u8]) -> bool {
+    part.len() == 0 || (text.len() >= part.len() && std.bytes.find(text, 0, text.len(), part) < text.len())
+}
+
+/// `L` alone stands for any object.
+priv fn fits_type(target: [u8], wanted: [u8]) -> bool {
+    if wanted.len() == 1 && wanted[0] == 'L' { return target.len() > 0 && target[0] == 'L' && target[target.len() - 1] == ';' }
+    fits_declaration(target, wanted)
+}
+
+priv fn dry_run_access_bit(value: str) -> u32 fails { Failure } {
+    let wanted = std.text.lower(trim_space(value)).replace("-", "_").replace(" ", "_")
+    for i in 0..ACCESS_NAMES.len() { if ACCESS_NAMES[i] == wanted { return ACCESS_BITS[i] } }
+    fail bad_fingerprint("Unknown access flag '$value'.")
+}
+
+priv fn method_access(flags: u32) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..ACCESS_NAMES.len() {
+        let name: view str = ACCESS_NAMES[i]
+        if name == "volatile" || name == "transient" || name == "interface" || name == "annotation" || name == "enum" { continue }
+        if (flags & ACCESS_BITS[i]) != 0 { out.push(name.to_owned()) }
+    }
+    out
+}
+
+// Matching. The checks work on pool indices, so text is only made for methods that are reported.
+
+@derive(Copy, Eq)
+priv enum DryRunReason { Matched, Name, Return, Access, Parameters, NoCode, Bytecode, String, Filters, CalledBy }
+
+priv fn DryRunReason.code(r: DryRunReason) -> str {
+    match r {
+        .Matched => "MATCHED"
+        .Name => "NAME_MISMATCH"
+        .Return => "RETURN_TYPE_MISMATCH"
+        .Access => "ACCESS_FLAGS_MISMATCH"
+        .Parameters => "PARAMETERS_MISMATCH"
+        .NoCode => "NO_IMPLEMENTATION"
+        .Bytecode => "BYTECODE_AMBIGUOUS"
+        .String => "MISSING_STRING"
+        .Filters => "FILTER_SEQUENCE_MISMATCH"
+        .CalledBy => "CALLED_BY_MISMATCH"
+    }
+}
+
+/// How far a method got. `at` is the filter that did not match, the string that is missing, or for
+/// bytecode that cannot be read the instruction.
+@derive(Copy)
+priv struct DryRunVerdict { reason: DryRunReason, passed: u64, at: u64 }
+
+priv const MEMO_EMPTY: u8 = 0
+priv const MEMO_NO: u8 = 1
+priv const MEMO_YES: u8 = 2
+
+/// What a filter looks for in one DEX file. `methods` and `fields` remember which pool entries match.
+priv struct DexFilter {
+    has_op: bool,
+    op: Option<u16>,
+    string: Option<u32>,
+    call: Option<Vec<u8>>, methods: Vec<u8>,
+    access: Option<Vec<u8>>, fields: Vec<u8>,
+}
+
+/// A fingerprint prepared for one DEX file, with the buffers a scan reuses.
+priv struct FingerprintMatcher {
+    name: u32,
+    returns: Option<Vec<u8>>, parameters: Option<Vec<Vec<u8>>>,
+    /// Whether each prototype has the right return type and parameters.
+    return_ok: Vec<u8>, parameters_ok: Vec<u8>,
+    strings: Vec<Vec<u8>>,
+    filters: Vec<DexFilter>,
+    /// The byte offsets of the instructions of the current method, and its size.
+    insns: Vec<u64>, units: u64,
+    /// The instructions the filters matched.
+    matched: Vec<u64>,
+}
+
+priv fn prepare_matcher(f: Fingerprint, v: view.Dex) -> FingerprintMatcher {
+    let m = FingerprintMatcher {
+        name: dex.NO_INDEX, returns: .None, parameters: .None, return_ok: [], parameters_ok: [], strings: [], filters: [],
+        insns: [], units: 0, matched: [],
+    }
+    if f.name is .Some(name) { m.name = v.find_string(dex.mutf8(name)) ?? dex.NO_INDEX }
+    if f.return_type is .Some(t) {
+        m.returns = .Some(dex.mutf8(t))
+        m.return_ok = Vec.filled<u8>(v.proto_count.to_u64(), MEMO_EMPTY)
+    }
+    if f.parameters is .Some(list) {
+        let wanted: Vec<Vec<u8>> = []
+        for p in list { wanted.push(dex.mutf8(p)) }
+        m.parameters = .Some(move wanted)
+        m.parameters_ok = Vec.filled<u8>(v.proto_count.to_u64(), MEMO_EMPTY)
+    }
+    if f.strings is .Some(list) { for s in list { m.strings.push(dex.mutf8(s)) } }
+    for x in f.filters {
+        let d = DexFilter { has_op: x.opcode.is_some(), op: .None, string: .None, call: .None, methods: [], access: .None, fields: [] }
+        if x.opcode is .Some(info) { d.op = info.value() }
+        if x.string is .Some(s) { d.string = .Some(v.find_string(dex.mutf8(s)) ?? dex.NO_INDEX) }
+        if x.method_call is .Some(s) {
+            d.call = .Some(dex.mutf8(s))
+            d.methods = Vec.filled<u8>(v.method_count.to_u64(), MEMO_EMPTY)
+        }
+        if x.field_access is .Some(s) {
+            d.access = .Some(dex.mutf8(s))
+            d.fields = Vec.filled<u8>(v.field_count.to_u64(), MEMO_EMPTY)
+        }
+        m.filters.push(move d)
+    }
+    m
+}
+
+priv fn dry_run_verdict(reason: DryRunReason, passed: u64, at: u64) -> DryRunVerdict { DryRunVerdict { reason, passed, at } }
+
+/// Checks a method of a class that is already known to fit.
+priv fn check_method(f: Fingerprint, v: view.Dex, mut m: FingerprintMatcher, member: view.Member) -> DryRunVerdict {
+    let passed: u64 = 0
+    let id = v.method(member.id)
+    if f.name.is_some() {
+        if id.name != m.name { return dry_run_verdict(.Name, 0, 0) }
+        passed = passed + 1
+    }
+    if f.class.is_some() { passed = passed + 1 }
+    let proto = id.proto.to_u64()
+    if m.returns is .Some(wanted) {
+        if proto >= m.return_ok.len() { return dry_run_verdict(.Return, passed, 0) }
+        if m.return_ok[proto] == MEMO_EMPTY {
+            m.return_ok[proto] = if fits_type(v.type_bytes(v.proto(id.proto).ret), wanted) { MEMO_YES } else { MEMO_NO }
+        }
+        if m.return_ok[proto] == MEMO_NO { return dry_run_verdict(.Return, passed, 0) }
+        passed = passed + 1
+    }
+    if f.access.is_some() {
+        if (member.flags & f.mask) != f.mask { return dry_run_verdict(.Access, passed, 0) }
+        passed = passed + 1
+    }
+    if m.parameters is .Some(wanted) {
+        if proto >= m.parameters_ok.len() { return dry_run_verdict(.Parameters, passed, 0) }
+        if m.parameters_ok[proto] == MEMO_EMPTY { m.parameters_ok[proto] = if parameters_fit(v, id.proto, wanted) { MEMO_YES } else { MEMO_NO } }
+        if m.parameters_ok[proto] == MEMO_NO { return dry_run_verdict(.Parameters, passed, 0) }
+        passed = passed + 1
+    }
+    if member.code == 0 {
+        if m.strings.len() > 0 || m.filters.len() > 0 { return dry_run_verdict(.NoCode, passed, 0) }
+        m.insns.clear()
+        m.units = 0
+    } else if !list_matcher_insns(v, member.code, mut m) {
+        return dry_run_verdict(.Bytecode, 0, m.insns.len())
+    }
+    if f.strings.is_some() {
+        if missing_string(v, m) is .Some(i) { return dry_run_verdict(.String, passed, i) }
+        passed = passed + 1
+    }
+    m.matched.clear()
+    if m.filters.len() > 0 { return match_insn_filters(f, v, mut m, passed) }
+    dry_run_verdict(.Matched, passed, 0)
+}
+
+priv fn parameters_fit(v: view.Dex, proto: u32, wanted: [Vec<u8>]) -> bool {
+    let params = v.params(proto)
+    if params.len() != wanted.len() { return false }
+    for i in 0..params.len() {
+        if wanted[i].len() == 1 && (wanted[i][0] == '*' || wanted[i][0] == '?') { continue }
+        if !fits_type(v.type_bytes(params[i]), wanted[i]) { return false }
+    }
+    true
+}
+
+/// Lists the instructions of a body. Stops at one dexlib2 cannot size and returns false.
+priv fn list_matcher_insns(v: view.Dex, off: u32, mut m: FingerprintMatcher) -> bool {
+    m.insns.clear()
+    m.units = 0
+    let code = v.code(off) catch { dex.Bad { .. } => return false }
+    let d = v.data.view_of()
+    let left = code.units.to_u64()
+    let at = code.insns
+    while left > 0 {
+        let units = units_at(d, at, left)
+        if units == 0 || is_undecodable(d, at) { return false }
+        m.insns.push(at)
+        at = at + units * 2
+        left = left - units
+    }
+    m.units = code.units.to_u64()
+    true
+}
+
+@inline
+priv fn is_undecodable(d: [u8], at: u64) -> bool {
+    let op = d[at]
+    if op == 0 { return d[at + 1] > 3 }
+    op_is_odd(op) && dexlib2_opcode_info(op.to_u16()).is_none()
+}
+
+/// Each string constant uses up the first expected text it contains. The first text left over is missing.
+priv fn missing_string(v: view.Dex, m: FingerprintMatcher) -> Option<u64> {
+    let d = v.data.view_of()
+    let found = Vec.filled<bool>(m.strings.len(), false)
+    let left = m.strings.len()
+    for at in m.insns {
+        if left == 0 { break }
+        let kind = op_ref(d[at])
+        if kind != REF_STRING && kind != REF_JUMBO { continue }
+        let text = v.string_bytes(ref_at(d, at, kind).to_u32())
+        for i in 0..m.strings.len() {
+            if found[i] || !has_part(text, m.strings[i]) { continue }
+            found[i] = true
+            left = left - 1
+            break
+        }
+    }
+    for i in 0..found.len() { if !found[i] { return .Some(i) } }
+    .None
+}
+
+/// Matches the filters in order. When one with a bounded place fails, the search starts again after the
+/// instruction the first filter had matched.
+priv fn match_insn_filters(f: Fingerprint, v: view.Dex, mut m: FingerprintMatcher, passed: u64) -> DryRunVerdict {
+    let count = m.insns.len().to_i64()
+    let start: i64 = 0
+    let last: i64 = -1
+    while true {
+        let first: i64 = -1
+        let at = start
+        let again = false
+        m.matched.clear()
+        for i in 0..f.filters.len() {
+            let found = false
+            while at < count && place_allows(f.filters[i].place, last, at) {
+                let insn = at.to_u64()
+                if insn_filter_matches(f.filters[i], v, mut m.filters[i], m.insns[insn]) {
+                    if !can_render(v, m.insns[insn]) { return dry_run_verdict(.Bytecode, 0, insn) }
+                    last = at
+                    if i == 0 { first = at }
+                    m.matched.push(insn)
+                    found = true
+                }
+                at = at + 1
+                if found { break }
+            }
+            if found { continue }
+            if i == 0 || f.filters[i].place == .Anywhere { return dry_run_verdict(.Filters, passed + i, i) }
+            start = first + 1
+            last = -1
+            again = true
+            break
+        }
+        if !again { return dry_run_verdict(.Matched, passed, 0) }
+    }
+    dry_run_verdict(.Matched, passed, 0)
+}
+
+priv fn place_allows(place: FilterPlace, last: i64, at: i64) -> bool {
+    match place {
+        .Anywhere => true
+        .First => last < 0 && at == 0
+        .Immediately => last >= 0 && at == last + 1
+        .Within { distance } => at - last - 1 <= distance
+    }
+}
+
+priv fn insn_filter_matches(f: InsnFilter, v: view.Dex, mut m: DexFilter, at: u64) -> bool {
+    let d = v.data.view_of()
+    let op = d[at]
+    if m.has_op {
+        let value = if op == 0 { std.bytes.load_u16_le(d, at) } else { op.to_u16() }
+        if m.op is .Some(wanted) { if value != wanted { return false } } else { return false }
+    }
+    let kind = op_ref(op)
+    if m.string is .Some(wanted) {
+        if (kind != REF_STRING && kind != REF_JUMBO) || ref_at(d, at, kind) != wanted.to_u64() { return false }
+    }
+    if f.literal is .Some(wanted) { if !op_has_literal(op) || !literal_equals(wanted, literal_at(d, at)) { return false } }
+    if m.call is .Some(part) {
+        if kind != REF_METHOD { return false }
+        let id = ref_at(d, at, kind)
+        if id >= m.methods.len() { return false }
+        if m.methods[id] == MEMO_EMPTY { m.methods[id] = if has_part(v.method_text(id.to_u32()), part) { MEMO_YES } else { MEMO_NO } }
+        if m.methods[id] == MEMO_NO { return false }
+    }
+    if m.access is .Some(part) {
+        if kind != REF_FIELD { return false }
+        let id = ref_at(d, at, kind)
+        if id >= m.fields.len() { return false }
+        if m.fields[id] == MEMO_EMPTY { m.fields[id] = if has_part(v.field_text(id.to_u32()), part) { MEMO_YES } else { MEMO_NO } }
+        if m.fields[id] == MEMO_NO { return false }
+    }
+    true
+}
+
+/// A 32-bit query also equals its zero-extended or sign-extended form.
+priv fn literal_equals(wanted: i64, actual: i64) -> bool {
+    if wanted < -2147483648 || wanted > 0xffffffff { return actual == wanted }
+    let signed = wanted.to_i32().to_i64()
+    actual == signed || actual == (signed & 0xffffffff)
+}
+
+// Pruning.
+
+/// A string or literal every match has to contain.
+priv enum PruneKey { Exact { text: Vec<u8> }, Contains { text: Vec<u8> }, Integer { value: i64 } }
+
+priv fn prune_keys(f: Fingerprint) -> Vec<PruneKey> {
+    let out: Vec<PruneKey> = []
+    if f.strings is .Some(list) { for s in list { out.push(.Contains { text: dex.mutf8(s) }) } }
+    for x in f.filters {
+        if x.literal is .Some(value) { if value >= -2147483648 && value <= 0xffffffff { out.push(.Integer { value }) } }
+        if x.string is .Some(s) { out.push(.Exact { text: dex.mutf8(s) }) }
+    }
+    out
+}
+
+/// Per DEX file, whether the method in each slot contains every key. A class that is defined twice counts
+/// as one, so its methods share what they contain.
+priv fn prune_slots(a: Apk, refs: ApkRefs, keys: [PruneKey]) -> Vec<Vec<bool>> needs { std.tasks.Tasks } {
+    let entries: Vec<u64> = []
+    for entry in 0..a.entries.len() { entries.push(entry) }
+    let marks = std.tasks.par_map_dynamic(entries, 1) { entry =>
+        let out: Vec<Vec<bool>> = []
+        for key in keys { out.push(mark_key(a.entries[entry].dex, refs.dexes[entry], key)) }
+        out
+    }
+    share_marks(a, refs, mut marks)
+    let out: Vec<Vec<bool>> = []
+    for entry in 0..marks.len() {
+        let all = Vec.filled<bool>(refs.dexes[entry].slot_count(), true)
+        for mark in marks[entry] { for slot in 0..all.len() { if !mark[slot] { all[slot] = false } } }
+        out.push(move all)
+    }
+    out
+}
+
+priv fn mark_key(v: view.Dex, r: DexRefs, key: PruneKey) -> Vec<bool> {
+    let out = Vec.filled<bool>(r.slot_count(), false)
+    match key {
+        .Exact { text } => if v.find_string(text) is .Some(id) { mark_users(v, r, id, mut out) }
+        .Contains { text } => for id in 0..v.string_count { if has_part(v.string_bytes(id), text) { mark_users(v, r, id, mut out) } }
+        .Integer { value } => {
+            let signed = value.to_i32().to_i64()
+            let values: Vec<i64> = if signed < 0 { [signed, signed & 0xffffffff] } else { [signed] }
+            let methods: Vec<view.Member> = []
+            let hits: Vec<Hit> = []
+            for class in 0..v.class_count {
+                methods.clear()
+                methods_into(v, class, mut methods) catch { dex.Bad { .. } => {} }
+                for i in 0..methods.len() {
+                    if methods[i].code == 0 { continue }
+                    hits.clear()
+                    let ok = try {
+                        literal_hits(v, v.code(methods[i].code)?, values, mut hits)?
+                        true
+                    } catch { dex.Bad { .. } => false }
+                    let slot = r.first_slot(class).to_u64() + i
+                    if ok && hits.len() > 0 && slot < out.len() { out[slot] = true }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn mark_users(v: view.Dex, r: DexRefs, id: u32, mut out: Vec<bool>) {
+    for slot in r.users(v, REF_STRING, id) { out[slot.to_u64()] = true }
+}
+
+priv fn share_marks(a: Apk, refs: ApkRefs, mut marks: Vec<Vec<Vec<bool>>>) {
+    let from: u64 = 0
+    while from < a.sorted.len() {
+        let to = from + 1
+        while to < a.sorted.len() && same_rank(refs, a.sorted[from], a.sorted[to]) { to = to + 1 }
+        if to - from > 1 {
+            let methods: Vec<(str, u64, u64)> = []
+            for c in a.sorted.view_of()[from..to] {
+                let members: Vec<view.Member> = []
+                methods_into(a.dex(c), c.index, mut members) catch { dex.Bad { .. } => {} }
+                let first = refs.dexes[c.entry.to_u64()].first_slot(c.index).to_u64()
+                for i in 0..members.len() { methods.push((a.dex(c).signature(members[i].id), c.entry.to_u64(), first + i)) }
+            }
+            for x in methods {
+                for y in methods {
+                    if x.0 != y.0 { continue }
+                    for key in 0..marks[x.1].len() { if marks[y.1][key][y.2] { marks[x.1][key][x.2] = true } }
+                }
+            }
+        }
+        from = to
+    }
+}
+
+priv fn same_rank(refs: ApkRefs, x: ClassRef, y: ClassRef) -> bool {
+    refs.ranks[x.entry.to_u64()][x.index.to_u64()] == refs.ranks[y.entry.to_u64()][y.index.to_u64()]
+}
+
+// Evaluation.
+
+/// A method listed as a near miss, or as one of several matches.
+priv struct DryRunMiss { class: str, method: str, passed: u64, check: Option<str>, reason: DryRunReason, detail: str }
+
+priv struct MatchedFilter { filter: u64, insn: u64, offset: u64, opcode: str, text: str }
+
+priv struct DryRunMatch { class: str, method: str, access: Vec<str>, units: u64, filters: Vec<MatchedFilter> }
+
+priv struct DryRunDiagnostics {
+    summary: str, candidates: u64, pruned: bool, rejections: Vec<(str, u64)>, top: Vec<DryRunMiss>, recovery: str,
+}
+
+priv struct DryRunResult {
+    apk: str, match_count: u64, matches: Vec<DryRunMatch>, diagnostics: Option<DryRunDiagnostics>, report: Option<MatchReport>,
+}
+
+priv fn DryRunResult.cardinality(r: DryRunResult) -> str {
+    match r.match_count {
+        0 => "NO_MATCH"
+        1 => "MATCH_UNIQUE"
+        _ => "MATCH_AMBIGUOUS"
+    }
+}
+
+/// A match kept for the comparison.
+@derive(Copy)
+priv struct KeptMatch { class: ClassRef, member: view.Member }
+
+/// What a run has found so far.
+priv struct DryRunTally {
+    match_count: u64,
+    matches: Vec<DryRunMatch>,
+    /// How many methods each reason rejected, by its position in `DRY_RUN_REASONS`.
+    rejected: Vec<u64>,
+    misses: Vec<DryRunMiss>,
+    kept: Vec<KeptMatch>,
+    classes: Set<str>,
+    names: Set<str>,
+}
+
+/// In the order they are listed.
+priv const DRY_RUN_REASONS: [DryRunReason; 9] = [.Access, .Bytecode, .CalledBy, .Filters, .String, .Name, .NoCode, .Parameters, .Return]
+
+priv fn DryRunTally.reject(mut t: DryRunTally, reason: DryRunReason) {
+    for i in 0..DRY_RUN_REASONS.len() { if DRY_RUN_REASONS[i] == reason { t.rejected[i] = t.rejected[i] + 1 } }
+}
+
+/// Whether a miss that passed this many checks gets listed. Methods come in listing order, so a later
+/// one has to be better than the worst that is listed.
+priv fn DryRunTally.wants(t: DryRunTally, passed: u64) -> bool {
+    if t.misses.len() < MAX_REJECTED_SHOWN { return true }
+    for d in t.misses { if d.passed < passed { return true } }
+    false
+}
+
+priv fn DryRunTally.offer(mut t: DryRunTally, move d: DryRunMiss) {
+    if t.misses.len() < MAX_REJECTED_SHOWN {
+        t.misses.push(move d)
+        return
+    }
+    let worst: u64 = 0
+    for i in 1..t.misses.len() { if miss_order(t.misses[i], t.misses[worst]) != .Less { worst = i } }
+    if miss_order(d, t.misses[worst]) == .Less { t.misses[worst] = move d }
+}
+
+/// The closest misses first.
+priv fn miss_order(x: DryRunMiss, y: DryRunMiss) -> std.Ordering {
+    if x.passed != y.passed { return y.passed.cmp(x.passed) }
+    let c = utf16_cmp(x.class, y.class)
+    if c != .Equal { c } else { utf16_cmp(x.method, y.method) }
+}
+
+/// Order by UTF-16 code unit, which only differs from byte order past the basic plane.
+priv fn utf16_cmp(x: str, y: str) -> std.Ordering {
+    if std.bytes.is_ascii(x) && std.bytes.is_ascii(y) { return x.cmp(y) }
+    dex.cmp_mutf8(dex.mutf8(x), dex.mutf8(y))
+}
+
+priv fn run_fingerprint(a: Apk, apk: str, f: Fingerprint) -> DryRunResult needs { std.tasks.Tasks } fails { Failure } {
+    let keys = prune_keys(f)
+    if keys.len() == 0 && !f.report { return scan_candidates(a, apk, f, .None, .None)? }
+    a.with_refs { refs => try {
+        let allowed: Option<Vec<Vec<bool>>> = if keys.len() == 0 { .None } else { .Some(prune_slots(a, refs, keys)) }
+        scan_candidates(a, apk, f, .Some(refs), allowed)?
+    } }?
+}
+
+priv fn scan_candidates(
+    a: Apk, apk: str, f: Fingerprint, refs: Option<view ApkRefs>, allowed: Option<Vec<Vec<bool>>>,
+) -> DryRunResult fails { Failure } {
+    let t = DryRunTally {
+        match_count: 0, matches: [], rejected: Vec.filled<u64>(DRY_RUN_REASONS.len(), 0), misses: [], kept: [], classes: Set.new(), names: Set.new(),
+    }
+    let matchers: Vec<FingerprintMatcher> = []
+    for e in a.entries { matchers.push(prepare_matcher(f, e.dex)) }
+    let calls: Vec<Option<Set<str>>> = []
+    if f.callers.len() > 0 { for c in f.callers { calls.push(invoked_by(a, c)?) } }
+    let wanted: Vec<u8> = if f.class is .Some(c) { dex.mutf8(c) } else { [] }
+    let candidates: u64 = 0
+    let members: Vec<view.Member> = []
+    // Classes in order of descriptor by UTF-16 code unit.
+    for c in a.sorted {
+        let v = a.dex(c)
+        let class = a.class(c)
+        if class.data == 0 { continue }
+        if f.class.is_some() && !fits_declaration(v.type_bytes(class.ty), wanted) { continue }
+        members.clear()
+        methods_into(v, c.index, mut members) catch {
+            dex.Bad { what, .. } => fail failure(
+                "DEX_PARSE_FAILED", "Could not read DEX class data: ${safe_message(what)}",
+                "Replace or re-obtain the APK, then retry the search.",
+            )
+        }
+        if allowed is .Some(slots) {
+            if refs is .Some(r) {
+                let first = r.dexes[c.entry.to_u64()].first_slot(c.index).to_u64()
+                let kept: u64 = 0
+                for i in 0..members.len() {
+                    if !slots[c.entry.to_u64()][first + i] { continue }
+                    members[kept] = members[i]
+                    kept = kept + 1
+                }
+                members.truncate(kept)
+            }
+        }
+        candidates = candidates + members.len()
+        let e = c.entry.to_u64()
+        // Most classes only have methods that are not listed, which need no text or order.
+        let plain = true
+        for m in members {
+            let x = check_method(f, v, mut matchers[e], m)
+            if x.reason == .Matched || t.wants(x.passed) {
+                plain = false
+                break
+            }
+        }
+        if plain {
+            for m in members { t.reject(check_method(f, v, mut matchers[e], m).reason) }
+            continue
+        }
+        let rows: Vec<(str, view.Member)> = []
+        for m in members { rows.push((v.signature(m.id), m)) }
+        rows.sort_by { (x: (str, view.Member), y: (str, view.Member)) -> std.Ordering => utf16_cmp(x.0, y.0) }
+        for row in rows { dry_run_record(f, a, c, row.0, row.1, calls, mut matchers[e], mut t) }
+    }
+    let diagnostics: Option<DryRunDiagnostics> = .None
+    if t.match_count != 1 { diagnostics = .Some(dry_run_diagnose(f, apk, candidates, allowed.is_some(), t)) }
+    let report: Option<MatchReport> = .None
+    if f.report && t.match_count > 1 {
+        if t.match_count > MAX_COMPARED {
+            report = .Some(.TooMany { matches: t.match_count, classes: t.classes.len(), names: t.names.len() })
+        } else {
+            let all: Vec<MethodFeatures> = []
+            if refs is .Some(r) { for k in t.kept { all.push(method_features(a, r, apk, k)?) } }
+            report = .Some(analyze_candidates(all))
+        }
+    }
+    DryRunResult { apk: apk.clone(), match_count: t.match_count, matches: move t.matches, diagnostics: move diagnostics, report: move report }
+}
+
+/// Adds a method to the tally with its text.
+priv fn dry_run_record(
+    f: Fingerprint, a: Apk, c: ClassRef, signature: str, m: view.Member, calls: [Option<Set<str>>], mut matcher: FingerprintMatcher, mut t: DryRunTally,
+) {
+    let v = a.dex(c)
+    let x = check_method(f, v, mut matcher, m)
+    let class = a.descriptor(c)
+    if x.reason != .Matched {
+        t.reject(x.reason)
+        if !t.wants(x.passed) { return }
+        let (check, detail) = dry_run_explain(f, v, matcher, class, signature, m, x)
+        t.offer(DryRunMiss { class, method: signature.clone(), passed: x.passed, check: .Some(check), reason: x.reason, detail })
+        return
+    }
+    let target = "$class->$signature"
+    for i in 0..f.callers.len() {
+        let detail = "Caller '${f.callers[i].raw}' was not found in the APK."
+        if calls[i] is .Some(set) {
+            if set.contains(target) { continue }
+            detail = "Caller '${f.callers[i].raw}' does not invoke '$target'."
+        }
+        t.reject(.CalledBy)
+        let passed = check_count(f) - 1
+        t.offer(DryRunMiss { class, method: signature.clone(), passed, check: .Some("called_by"), reason: .CalledBy, detail })
+        return
+    }
+    t.match_count = t.match_count + 1
+    if f.report {
+        let _ = t.classes.insert(class.clone())
+        let _ = t.names.insert(v.string(v.method(m.id).name))
+        if t.kept.len() <= MAX_COMPARED { t.kept.push(KeptMatch { class: c, member: m }) }
+    }
+    if t.matches.len() >= f.limit.to_u64() { return }
+    let filters: Vec<MatchedFilter> = []
+    for i in 0..matcher.matched.len() {
+        let insn = matcher.matched[i]
+        let at = matcher.insns[insn]
+        filters.push(MatchedFilter {
+            filter: i, insn, offset: (at - matcher.insns[0]) / 2, opcode: insn_info(v.data, at).name(), text: insn_text(v, at),
+        })
+    }
+    t.matches.push(DryRunMatch { class, method: signature.clone(), access: method_access(m.flags), units: matcher.units, filters: move filters })
+}
+
+/// The number of constraints a fingerprint has.
+priv fn check_count(f: Fingerprint) -> u64 {
+    let n: u64 = 0
+    for given in [
+        f.name.is_some(), f.class.is_some(), f.return_type.is_some(), f.access.is_some(), f.parameters.is_some(),
+        f.strings.is_some(), f.filters.len() > 0, f.callers.len() > 0,
+    ] { if given { n = n + 1 } }
+    n
+}
+
+/// The check that rejected a method, and why.
+priv fn dry_run_explain(
+    f: Fingerprint, v: view.Dex, matcher: FingerprintMatcher, class: str, signature: str, m: view.Member, x: DryRunVerdict,
+) -> (str, str) {
+    let id = v.method(m.id)
+    match x.reason {
+        .Name => ("name", "Expected method name '${f.name ?? ""}', found '${v.string(id.name)}'.")
+        .Return => ("return_type", "Expected return type '${f.return_type ?? ""}', found '${v.type_text(v.proto(id.proto).ret)}'.")
+        .Access => {
+            let wanted = std.text.join(f.access.clone() ?? [], ", ")
+            ("access_flags", "Required flags [$wanted] are not all present on [${std.text.join(method_access(m.flags), ", ")}].")
+        }
+        .Parameters => {
+            let wanted = f.parameters.clone() ?? []
+            let found: Vec<str> = []
+            for p in v.params(id.proto) { found.push(v.type_text(p)) }
+            (
+                "parameters",
+                "Expected ${wanted.len()} parameters ${std.text.join(wanted, ", ")}, found ${found.len()} ${std.text.join(found, ", ")}.",
+            )
+        }
+        .NoCode => (
+            "implementation",
+            "The method is abstract, native, or has no DEX code item required by the instruction constraints.",
+        )
+        .String => {
+            let strings = f.strings.clone() ?? []
+            ("strings", "No const-string literal contains '${strings[x.at]}'.")
+        }
+        .Filters => (
+            "filters[${x.at}]",
+            "Filter ${x.at} did not match after the preceding filter within its '${place_name(f.filters[x.at].place)}' constraint.",
+        )
+        _ => {
+            if x.at < matcher.insns.len() {
+                let at = matcher.insns[x.at]
+                let offset = (at - matcher.insns[0]) / 2
+                return ("bytecode", "Could not render ${insn_info(v.data, at).name()} at code offset $offset.")
+            }
+            ("bytecode", dry_run_unreadable(v, m.code, class, signature, x.at))
+        }
+    }
+}
+
+priv fn dry_run_unreadable(v: view.Dex, off: u32, class: str, signature: str, index: u64) -> str {
+    let cut = "Could not walk $class->$signature: the code item is truncated."
+    let code = v.code(off) catch { dex.Bad { .. } => return cut }
+    let left = code.units.to_u64()
+    let at = code.insns
+    while left > 0 {
+        let units = units_at(v.data, at, left)
+        if units == 0 { return cut }
+        if is_undecodable(v.data, at) { return "Unknown opcode in $class->$signature at instruction $index." }
+        at = at + units * 2
+        left = left - units
+    }
+    cut
+}
+
+priv fn dry_run_diagnose(f: Fingerprint, apk: str, candidates: u64, pruned: bool, t: DryRunTally) -> DryRunDiagnostics {
+    let sorted = t.misses.clone()
+    sorted.sort_by { (x: DryRunMiss, y: DryRunMiss) -> std.Ordering => miss_order(x, y) }
+    let listed: Vec<DryRunMiss> = []
+    for m in t.matches {
+        if t.match_count < 2 || listed.len() >= MAX_REJECTED_SHOWN { break }
+        listed.push(DryRunMiss {
+            class: m.class.clone(), method: m.method.clone(), passed: check_count(f), check: .None, reason: .Matched,
+            detail: "Matched every fingerprint constraint; add a stable class, signature, or ordered filter anchor.",
+        })
+    }
+    for d in sorted { if listed.len() < MAX_REJECTED_SHOWN { listed.push(d.clone()) } }
+    let top: Vec<DryRunMiss> = []
+    for d in listed {
+        let again = false
+        for e in top { if e.class == d.class && e.method == d.method && e.reason == d.reason { again = true } }
+        if !again { top.push(d.clone()) }
+    }
+    let unreadable = false
+    for d in t.misses { if d.reason == .Bytecode { unreadable = true } }
+    let recovery = if candidates == 0 {
+        "Relax or correct the fingerprint anchors, then use search_anchors to confirm the exact literal, class, or reference in '$apk'."
+    } else if t.match_count > 1 {
+        "Add the smallest stable constraint that separates the listed matches, then rerun dry_run_fingerprint across all target APKs."
+    } else if unreadable {
+        "Use a readable APK with verifiable dexlib2 instruction widths; do not rely on guessed opcode offsets."
+    } else {
+        "Review the top candidate rejection reasons and adjust only the failed fingerprint constraint before retrying."
+    }
+    let rejections: Vec<(str, u64)> = []
+    for i in 0..DRY_RUN_REASONS.len() { if t.rejected[i] > 0 { rejections.push((DRY_RUN_REASONS[i].code(), t.rejected[i])) } }
+    DryRunDiagnostics {
+        summary: if t.match_count == 0 {
+            "No methods in '$apk' matched the fingerprint."
+        } else {
+            "${t.match_count} methods in '$apk' matched the fingerprint; cardinality is ambiguous."
+        },
+        candidates, pruned, rejections: move rejections, top: move top, recovery,
+    }
+}
+
+/// The methods a caller invokes, or none when the APK does not have it.
+priv fn invoked_by(a: Apk, caller: CallerRef) -> Option<Set<str>> fails { Failure } {
+    let out: Set<str> = Set.new()
+    let found = false
+    for c in a.find(caller.class) {
+        let v = a.dex(c)
+        let members: Vec<view.Member> = []
+        methods_into(v, c.index, mut members) catch { dex.Bad { .. } => {} }
+        for m in members {
+            if v.signature(m.id) != caller.signature { continue }
+            found = true
+            let insns: Vec<u64> = body_insns(v, m.code)
+            for at in insns { if op_ref(v.data[at]) == REF_METHOD { let _ = out.insert(v.method_text(ref_at(v.data, at, REF_METHOD).to_u32())) } }
+        }
+    }
+    if found { .Some(move out) } else { .None }
+}
+
+/// The byte offsets of the instructions of a body, or none when it cannot be read.
+priv fn body_insns(v: view.Dex, off: u32) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if off == 0 { return out }
+    let code = v.code(off) catch { dex.Bad { .. } => return out }
+    let left = code.units.to_u64()
+    let at = code.insns
+    while left > 0 {
+        let units = units_at(v.data, at, left)
+        if units == 0 || is_undecodable(v.data, at) { return [] }
+        out.push(at)
+        at = at + units * 2
+        left = left - units
+    }
+    out
+}
+
+priv fn method_features(a: Apk, refs: ApkRefs, apk: str, k: KeptMatch) -> MethodFeatures fails { Failure } {
+    let v = a.dex(k.class)
+    let d = v.data.view_of()
+    let id = v.method(k.member.id)
+    let class = a.descriptor(k.class)
+    let name = v.string(id.name)
+    let signature = v.proto_text(id.proto)
+    let text = "$class->$name$signature"
+    let parameters: Vec<str> = []
+    for p in v.params(id.proto) { parameters.push(v.type_text(p)) }
+    let (strings, calls, reads, writes, callers): (Vec<str>, Vec<str>, Vec<str>, Vec<str>, Vec<str>) = ([], [], [], [], [])
+    for at in body_insns(v, k.member.code) {
+        let kind = op_ref(d[at])
+        if kind == 0 { continue }
+        let target = ref_at(d, at, kind).to_u32()
+        match kind {
+            REF_STRING | REF_JUMBO => strings.push(v.string(target))
+            REF_METHOD => calls.push(v.method_text(target))
+            REF_FIELD => {
+                let op = insn_info(d, at).name()
+                if op.starts_with("IPUT") || op.starts_with("SPUT") { writes.push(v.field_text(target)) } else { reads.push(v.field_text(target)) }
+            }
+            _ => {}
+        }
+    }
+    for i in 0..a.entries.len() {
+        let w: view view.Dex = a.entries[i].dex
+        let .Some(target) = find_method_id(w, class, name, signature) else { continue }
+        if refs.dexes[i].problem is .Some(what) { fail ref_scan_failed(apk, what) }
+        for u in refs.dexes[i].methods(w, refs.dexes[i].users(w, REF_METHOD, target)) {
+            let caller = w.method_text(u.method.id)
+            if caller != text { callers.push(caller) }
+        }
+    }
+    MethodFeatures {
+        id: text, class, name, return_type: v.type_text(v.proto(id.proto).ret), parameters: move parameters,
+        access: method_access(k.member.flags), strings: sorted_set(move strings), calls: sorted_set(move calls),
+        reads: sorted_set(move reads), writes: sorted_set(move writes), callers: sorted_set(move callers),
+    }
+}
+
+// Output.
+
+priv fn dry_run_text(r: DryRunResult) -> str {
+    let out = "${r.apk} ${r.cardinality()} matches=${r.match_count}"
+    for m in r.matches { out.push("\n  ${m.class}->${m.method}") }
+    if r.diagnostics is .Some(d) { out.push("\n  ${d.summary}") }
+    if r.report is .Some(report) { out.push("\n${report.text()}") }
+    out
+}
+
+priv fn dry_run_json(r: DryRunResult) -> str {
+    let matches: Vec<str> = []
+    for m in r.matches { matches.push(dry_run_match_json(m)) }
+    let o = Obj.new()
+    o.text("apk", r.apk)
+    o.text("cardinality", r.cardinality())
+    o.int("match_count", r.match_count.to_i64())
+    o.json("matches", array(matches))
+    if r.diagnostics is .Some(d) { o.json("diagnostics", dry_run_diagnostics_json(d)) } else { o.null("diagnostics") }
+    if r.report is .Some(report) { o.json("disambiguation", report.json()) }
+    o.done()
+}
+
+priv fn dry_run_match_json(m: DryRunMatch) -> str {
+    let filters: Vec<str> = []
+    for f in m.filters {
+        let o = Obj.new()
+        o.int("filter_index", f.filter.to_i64())
+        o.int("instruction_index", f.insn.to_i64())
+        o.int("code_offset", f.offset.to_i64())
+        o.text("opcode", f.opcode)
+        o.text("instruction", f.text)
+        filters.push(o.done())
+    }
+    let o = Obj.new()
+    o.text("class", m.class)
+    o.text("method", m.method)
+    o.texts("access_flags", m.access)
+    o.int("code_units", m.units.to_i64())
+    o.json("matched_filters", array(filters))
+    o.done()
+}
+
+priv fn dry_run_diagnostics_json(d: DryRunDiagnostics) -> str {
+    let rejections: Vec<str> = []
+    for r in d.rejections {
+        let o = Obj.new()
+        o.text("reason", r.0)
+        o.int("count", r.1.to_i64())
+        rejections.push(o.done())
+    }
+    let top: Vec<str> = []
+    for c in d.top {
+        let o = Obj.new()
+        o.text("class", c.class)
+        o.text("method", c.method)
+        o.int("checks_passed", c.passed.to_i64())
+        o.opt_text("failed_check", c.check.clone())
+        o.text("reason", c.reason.code())
+        o.text("detail", c.detail)
+        top.push(o.done())
+    }
+    let o = Obj.new()
+    o.text("summary", d.summary)
+    o.int("candidate_count", d.candidates.to_i64())
+    o.bool("candidate_pruned", d.pruned)
+    o.json("rejection_summary", array(rejections))
+    o.json("top_candidates", array(top))
+    o.text("recovery", d.recovery)
+    o.done()
+}

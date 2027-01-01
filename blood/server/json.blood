@@ -1,0 +1,116 @@
+namespace server
+
+/// Builds one JSON object, in insertion order, as text. Commands build their structured result with
+/// this instead of a value tree, since results can be large.
+pub struct Obj { priv out: std.bytes.Bytes }
+
+pub fn Obj.new() -> Obj {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    Obj { out }
+}
+
+/// Adds a member whose value is already JSON.
+pub fn Obj.json(mut o: Obj, key: str, value: str) {
+    if o.out.len() > 1 { o.out.push_byte(',') }
+    push_quoted(mut o.out, key)
+    o.out.push_byte(':')
+    o.out.push_str(value)
+}
+
+pub fn Obj.text(mut o: Obj, key: str, value: str) { o.json(key, quote(value)) }
+pub fn Obj.int(mut o: Obj, key: str, value: i64) { o.json(key, "$value") }
+pub fn Obj.bool(mut o: Obj, key: str, value: bool) { o.json(key, if value { "true" } else { "false" }) }
+pub fn Obj.null(mut o: Obj, key: str) { o.json(key, "null") }
+pub fn Obj.texts(mut o: Obj, key: str, values: [str]) { o.json(key, quote_all(values)) }
+
+pub fn Obj.opt_text(mut o: Obj, key: str, value: Option<str>) {
+    if value is .Some(v) { o.text(key, v) } else { o.null(key) }
+}
+
+pub fn Obj.opt_int(mut o: Obj, key: str, value: Option<i64>) {
+    if value is .Some(v) { o.int(key, v) } else { o.null(key) }
+}
+
+pub fn Obj.done(move o: Obj) -> str {
+    let Obj { out } = move o
+    out.push_byte('}')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// A JSON array of values that are already JSON.
+pub fn array(items: [str]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for i in 0..items.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(items[i])
+    }
+    out.push_byte(']')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// A JSON array of strings.
+pub fn quote_all(values: [str]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for i in 0..values.len() {
+        if i > 0 { out.push_byte(',') }
+        push_quoted(mut out, values[i])
+    }
+    out.push_byte(']')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// A JSON string as Jackson writes it: control characters without a short escape use uppercase hex.
+pub fn quote(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 2)
+    push_quoted(mut out, text)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn push_quoted(mut out: std.bytes.Bytes, text: str) {
+    let b: [u8] = text
+    out.push_byte('"')
+    let from: u64 = 0
+    for i in 0..b.len() {
+        if b[i] >= 0x20 && b[i] != '"' && b[i] != '\\' { continue }
+        out.push_bytes(b[from..i])
+        from = i + 1
+        match b[i] {
+            '"' => out.push_str("\\\"")
+            '\\' => out.push_str("\\\\")
+            8 => out.push_str("\\b")
+            9 => out.push_str("\\t")
+            10 => out.push_str("\\n")
+            12 => out.push_str("\\f")
+            13 => out.push_str("\\r")
+            _ => {
+                out.push_str("\\u")
+                out.push_hex(b[i].to_u64(), 4, .Upper)
+            }
+        }
+    }
+    out.push_bytes(b[from..b.len()])
+    out.push_byte('"')
+}
+
+/// Re-encodes a parsed value.
+pub fn json_of(v: std.json.Value) -> str {
+    match v {
+        .Null => "null"
+        .Bool { value } => if value { "true" } else { "false" }
+        .Number { value } => value.text.clone()
+        .Str { value } => quote(value)
+        .List { items } => {
+            let parts: Vec<str> = []
+            for i in 0..items.len() { parts.push(json_of(items[i])) }
+            array(parts)
+        }
+        .Object { keys, values } => {
+            let o = Obj.new()
+            for i in 0..keys.len() { o.json(keys[i], json_of(values[i])) }
+            o.done()
+        }
+    }
+}

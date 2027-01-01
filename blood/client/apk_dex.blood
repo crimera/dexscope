@@ -1,0 +1,144 @@
+namespace dexscope
+
+/// The DEX files of an APK, read one at a time while the rest of the archive stays on disk.
+///
+/// `zip` decides what a valid archive is, but it needs the whole file in memory. So `locate` accepts only plain
+/// archives that `zip` accepts too, and `whole` holds what `zip` read when it is not sure.
+pub struct ApkDex { priv path: str, priv seen: std.sys.Stat, priv found: Vec<DexEntry>, priv whole: Option<zip.Archive> }
+
+/// `at` is the file offset of the entry's data.
+priv struct DexEntry { name: str, method: zip.Method, crc: u32, packed: u64, size: u64, at: u64 }
+
+pub fn ApkDex.open(path: str) -> ApkDex needs { std.sys.Fs } fails { churn.Failure } {
+    let seen = file_stat(path)?
+    let found = try { locate(path, seen.len)? } catch { std.sys.IoError { .. } => .None }
+    let whole: Option<zip.Archive> = if found.is_none() { .Some(open_apk(path)?) } else { .None }
+    let apk = ApkDex { path: path.clone(), seen, found: found ?? [], whole: move whole }
+    apk.check_unchanged()?
+    apk
+}
+
+/// The `number`th DEX file Android would load, or none after the last.
+pub fn ApkDex.read(a: ApkDex, number: u64) -> Option<Vec<u8>> needs { std.sys.Fs } fails { churn.Failure } {
+    let name = if number == 1 { "classes.dex" } else { "classes$number.dex" }
+    if a.whole is .Some(archive) {
+        if archive.find(name).is_none() { return .None }
+        return .Some(archive.bytes(name, apk_options_zip()) catch { e => fail unreadable(a.path, "$e") })
+    }
+    for e in a.found {
+        if e.name == name { return .Some(a.data(e)?) }
+    }
+    .None
+}
+
+priv fn ApkDex.data(a: ApkDex, e: DexEntry) -> Vec<u8> needs { std.sys.Fs } fails { churn.Failure } {
+    let packed = try {
+        let fd = std.sys.Fs.open(a.path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.read_exact_at(fd, e.at, e.packed)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            a.check_unchanged()?
+            fail unreadable(a.path, kind.message())
+        }
+    }
+    a.check_unchanged()?
+    // `zip` would copy stored data. It still words the error for damaged data.
+    if e.method == .Stored && e.packed == e.size && e.size <= apk_options_zip().max_inflate_bytes && std.hash.crc32(packed) == e.crc { return packed }
+    let one = zip.Archive.new()
+    try {
+        one.put_entry(zip.Entry { path: e.name.clone(), method: e.method, crc32: e.crc, uncompressed_size: e.size, raw_compressed: move packed })?
+        one.bytes_at(0, apk_options_zip())?
+    } catch { err => fail unreadable(a.path, "$err") }
+}
+
+/// The whole archive, for a caller that read its DEX files earlier.
+pub fn ApkDex.archive(move a: ApkDex) -> zip.Archive needs { std.sys.Fs } fails { churn.Failure } {
+    if std.mem.replace(mut a.whole, .None) is .Some(archive) { return archive }
+    let archive = try open_apk(a.path)
+    a.check_unchanged()?
+    (move archive)?
+}
+
+/// Fails when the file is no longer the one that was opened, so that no result mixes two versions of it.
+priv fn ApkDex.check_unchanged(a: ApkDex) -> () needs { std.sys.Fs } fails { churn.Failure } {
+    let now = file_stat(a.path)?
+    if now.file_id() != a.seen.file_id() || now.len != a.seen.len || now.modified != a.seen.modified || now.changed != a.seen.changed {
+        fail unreadable(a.path, "it changed while it was being read")
+    }
+}
+
+priv fn file_stat(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { churn.Failure } {
+    std.sys.Fs.stat(path) catch { std.sys.IoError { kind, .. } => fail unreadable(path, kind.message()) }
+}
+
+priv fn unreadable(path: str, why: str) -> churn.Failure { refuse("APK_PARSE_FAILED", "Could not read '$path' as an APK: $why") }
+
+priv fn u16_of(d: [u8], at: u64) -> u64 { std.bytes.load_u16_le(d, at).to_u64() }
+priv fn u32_of(d: [u8], at: u64) -> u64 { std.bytes.load_u32_le(d, at).to_u64() }
+
+/// Compression level and UTF-8 names: the entry flags that change nothing here.
+priv const PLAIN_FLAGS: u64 = 0x0806
+
+/// The DEX entries of an archive that `zip.Archive.from_bytes_with` is sure to accept, or none. It makes the same
+/// checks, and leaves archives with comments, data descriptors, ZIP64, or any fault to `zip`.
+priv fn locate(path: str, len: u64) -> Option<Vec<DexEntry>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let limits = apk_options_zip()
+    if len < 22 || len > limits.max_archive_bytes { return .None }
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let end = std.sys.Fs.read_exact_at(fd, len - 22, 22)?
+    let count = u16_of(end, 10)
+    let size = u32_of(end, 12)
+    let start = u32_of(end, 16)
+    // The end record names one disk and has no comment, and the directory is right before it.
+    if u32_of(end, 0) != 0x06054b50 || u32_of(end, 4) != 0 || u16_of(end, 8) != count || u16_of(end, 20) != 0 { return .None }
+    if count == 0 || count == 0xffff || size < 46 || start + size != len - 22 { return .None }
+    let d = std.sys.Fs.read_exact_at(fd, start, size)?
+    if u32_of(d, size - 20) == 0x07064b50 { return .None }
+
+    let found: Vec<DexEntry> = []
+    let names = Set.new<Vec<u8>>()
+    let spans: Vec<(u64, u64)> = Vec.with_capacity<(u64, u64)>(count)
+    let local = std.bytes.Bytes.new()
+    let total: u64 = 0
+    let p: u64 = 0
+    for _ in 0..count {
+        if size - p < 46 || u32_of(d, p) != 0x02014b50 { return .None }
+        let method = u16_of(d, p + 10)
+        let packed = u32_of(d, p + 20)
+        let plain = u32_of(d, p + 24)
+        let name_len = u16_of(d, p + 28)
+        let next = p + 46 + name_len + u16_of(d, p + 30) + u16_of(d, p + 32)
+        let at = u32_of(d, p + 42)
+        if (u16_of(d, p + 8) | PLAIN_FLAGS) != PLAIN_FLAGS || (method != 0 && method != 8) { return .None }
+        if name_len == 0 || next > size || u16_of(d, p + 34) != 0 { return .None }
+        // This also rules out the 32-bit values that stand for a ZIP64 field.
+        if plain > limits.max_entry_bytes || at > start || packed > start { return .None }
+        total = total + plain
+        if total > limits.max_inflated_bytes { return .None }
+        let raw_name = d[p + 46..p + 46 + name_len]
+        let name = std.bytes.to_str(raw_name) ?? ""
+        if name.len() != name_len || std.bytes.find_byte(raw_name, 0, name_len, 0) != name_len || !names.insert(raw_name.to_vec()) { return .None }
+
+        // The local header repeats the entry.
+        local.clear()
+        if std.sys.Fs.read_at(fd, at, 30 + name_len, mut local)? != 30 + name_len { return .None }
+        let l = local.view_of()
+        if u32_of(l, 0) != 0x04034b50 || (u16_of(l, 6) | PLAIN_FLAGS) != PLAIN_FLAGS || u16_of(l, 8) != method { return .None }
+        if !std.bytes.eq(l[14..26], d[p + 16..p + 28]) || u16_of(l, 26) != name_len || !std.bytes.eq(l[30..30 + name_len], raw_name) { return .None }
+        let data = at + 30 + name_len + u16_of(l, 28)
+        if data + packed > start { return .None }
+        spans.push((at, data + packed))
+        if is_dex_entry(name) {
+            found.push(DexEntry {
+                name, method: if method == 0 { .Stored } else { .Deflated }, crc: std.bytes.load_u32_le(d, p + 16), packed, size: plain, at: data,
+            })
+        }
+        p = next
+    }
+    if p != size { return .None }
+    spans.sort_by { (a: (u64, u64), b: (u64, u64)) -> std.Ordering => a.0.cmp(b.0) }
+    for i in 1..spans.len() { if spans[i].0 < spans[i - 1].1 { return .None } }
+    .Some(found)
+}

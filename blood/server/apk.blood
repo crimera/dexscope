@@ -1,0 +1,419 @@
+namespace server
+
+pub struct Entry { pub name: str, pub dex: view.Dex }
+
+/// A class: which DEX entry defines it, and its index there.
+@derive(Copy, Eq)
+pub struct ClassRef { pub entry: u32, pub index: u32 }
+
+/// An open APK. Entries are in name order. It is shared read-only between requests.
+pub struct Apk {
+    /// The path the request named, made absolute.
+    pub path: str,
+    pub entries: Vec<Entry>,
+    /// Every class by descriptor (UTF-8 order), then in entry and file order.
+    pub sorted: Vec<ClassRef>,
+    /// Which methods use what, see `Apk.with_refs`.
+    pub refs: Lazy<ApkRefs>,
+    /// The original names of classes and fields, see `Apk.with_names`.
+    pub names: Lazy<AppNames>,
+    /// Set when `names` has its table.
+    pub named: std.sync.Mutex<bool>,
+    /// What `class_names` has found out about the siblings of classes, by their parent, see `family_names`.
+    pub families: std.sync.Mutex<Map<u64, Map<str, u32>>>,
+    /// Counts the loads, so no two open APKs have the same.
+    pub serial: u64 = 0,
+}
+
+/// Drops what was derived from an APK. Pass it to `Shared.release_with`.
+priv fn close_apk(move a: Apk) {
+    let Apk { refs, names, named, families, .. } = move a
+    let _ = std.sync.Mutex.into_inner(move named)
+    Lazy.close(move refs)
+    Lazy.close(move names)
+    let _ = std.sync.Mutex.into_inner(move families)
+}
+
+pub fn Apk.dex(a: Apk, c: ClassRef) -> view view.Dex { a.entries[c.entry.to_u64()].dex }
+pub fn Apk.class(a: Apk, c: ClassRef) -> view.Class { a.dex(c).class(c.index) }
+pub fn Apk.descriptor_bytes(a: Apk, c: ClassRef) -> [u8] { a.dex(c).type_bytes(a.class(c).ty) }
+pub fn Apk.descriptor(a: Apk, c: ClassRef) -> str { a.dex(c).type_text(a.class(c).ty) }
+pub fn Apk.entry_name(a: Apk, c: ClassRef) -> view str { a.entries[c.entry.to_u64()].name }
+
+/// Every class in entry and file order.
+pub fn Apk.classes(a: Apk) -> Vec<ClassRef> {
+    let out: Vec<ClassRef> = Vec.with_capacity<ClassRef>(a.sorted.len())
+    for entry in 0..a.entries.len() {
+        for index in 0..a.entries[entry].dex.class_count { out.push(ClassRef { entry: entry.to_u32(), index }) }
+    }
+    out
+}
+
+/// The first position in `sorted` whose descriptor is not before `descriptor` (MUTF-8).
+pub fn Apk.lower_bound(a: Apk, descriptor: [u8]) -> u64 {
+    let lo: u64 = 0
+    let hi = a.sorted.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if std.bytes.cmp(a.descriptor_bytes(a.sorted[mid]), descriptor) == .Less { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Every definition of a class, in entry and file order.
+pub fn Apk.find(a: Apk, descriptor: str) -> [ClassRef] {
+    let wanted = dex.mutf8(descriptor)
+    let from = a.lower_bound(wanted)
+    let to = from
+    while to < a.sorted.len() && std.bytes.eq(a.descriptor_bytes(a.sorted[to]), wanted) { to = to + 1 }
+    a.sorted.view_of()[from..to]
+}
+
+/// What identifies the state of an APK file.
+@derive(Copy, Eq)
+priv struct Stamp { size: u64, modified: i64, dev: u64, inode: u64 }
+
+priv fn stamp(path: str) -> Stamp needs { std.sys.Fs } fails { Failure } {
+    let unreadable = "Could not read APK metadata for '$path':"
+    let st = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind, .. } => fail failure(
+            "APK_NOT_READABLE", "$unreadable ${kind.message()}", "Check the APK path and permissions, then retry.",
+        )
+    }
+    if st.kind != .File {
+        fail failure("APK_NOT_READABLE", "$unreadable APK is not a regular file", "Check the APK path and permissions, then retry.")
+    }
+    Stamp { size: st.len, modified: st.modified.ns, dev: st.dev, inode: st.inode }
+}
+
+priv fn parse_failed(apk: str, detail: str) -> Failure {
+    failure(
+        "DEX_PARSE_FAILED", "Could not parse DEX entries in APK '$apk': ${safe_message(detail)}",
+        "Replace or re-obtain the APK, then retry the search.",
+    )
+}
+
+priv fn too_large(limit: str, value: u64, observed: u64) -> Failure {
+    let d = Obj.new()
+    d.text("limit", limit)
+    d.int("limit_value", value.to_i64())
+    d.int("observed_at_least", observed.to_i64())
+    failure(
+        "INDEX_INPUT_TOO_LARGE", "APK exceeds the configured $limit limit of $value (observed at least $observed).",
+        "Use an APK within the configured bounded input limits, then retry.",
+    ).with_diagnostics(d.done())
+}
+
+pub const MAX_CACHED_APKS: u64 = 4
+pub const DEFAULT_CACHED_APKS: u64 = 2
+
+/// The most DEX entries and classes an APK may have.
+pub struct Limits { pub entries: u64, pub classes: u64 }
+
+pub fn configured_limits() -> Limits needs { std.sys.Env } {
+    let entries = whole_number(std.sys.Env.var("DEXSCOPE_INDEX_MAX_DEX_ENTRIES") ?? "") ?? 0
+    let classes = whole_number(std.sys.Env.var("DEXSCOPE_INDEX_MAX_CLASSES") ?? "") ?? 0
+    Limits { entries: if entries > 0 { entries } else { 4096 }, classes: if classes > 0 { classes } else { 1000000 } }
+}
+
+/// How many threads open one APK. More of them take more memory and CPU for little time.
+priv const LOAD_WORKERS: u64 = 8
+
+/// Opens the DEX entries of the APK, or of a bare DEX file, at `path`. `apk` is the name for messages.
+priv fn load(path: str, apk: str, limits: Limits) -> Apk needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+    let raw = dex_buffers(path, apk, limits)?
+    if raw.len() == 0 {
+        fail failure("NO_DEX", "APK '$apk' does not contain DEX entries.", "Use an APK containing readable classes.dex entries.")
+    }
+    raw.sort_by { (a: Raw, b: Raw) -> std.Ordering => a.name.cmp(b.name) }
+    let entries: Vec<Entry> = []
+    let classes: u64 = 0
+    for r in move raw {
+        let Raw { name, bytes } = move r
+        let dex = view.open(move bytes) catch {
+            dex.Bad { what, .. } => fail failure(
+                "DEX_PARSE_FAILED", "Could not parse DEX entry '$name' in APK '$apk': ${safe_message(what)}",
+                "Replace or re-obtain the APK, then retry the search.",
+            )
+        }
+        classes = classes + dex.class_count.to_u64()
+        if classes > limits.classes { fail too_large("classes", limits.classes, limits.classes + 1) }
+        entries.push(Entry { name, dex: move dex })
+    }
+    let sorted = sorted_classes(entries)
+    Apk { path: apk.clone(), entries: move entries, sorted: move sorted, refs: Lazy.new(), names: Lazy.new(), named: std.sync.Mutex.new(false), families: std.sync.Mutex.new(Map.new<u64, Map<str, u32>>()) }
+}
+
+/// A class and where its descriptor is in the DEX file, so that comparing two classes does not look the
+/// names up again. `head` is the first eight bytes of the name, which often decide.
+@derive(Copy)
+priv struct Named { head: u64, from: u64, to: u64, class: ClassRef }
+
+/// Sorts the classes of each entry, then merges the lists.
+priv fn sorted_classes(entries: [Entry]) -> Vec<ClassRef> needs { std.tasks.Tasks } {
+    let runs = std.tasks.for_n_bounded(entries.len(), LOAD_WORKERS) { entry => sorted_entry(entries, entry.to_u32()) }
+    // A heap of the first class of each list that is not in `out` yet. `next` is how far each list is.
+    let heap: Vec<Named> = []
+    let total: u64 = 0
+    for run in runs {
+        if run.len() > 0 { heap.push(run[0]) }
+        total = total + run.len()
+    }
+    heap.sort_by { (a: Named, b: Named) -> std.Ordering => by_name(entries, a, b) }
+    let next = Vec.filled<u64>(runs.len(), 1)
+    let out: Vec<ClassRef> = Vec.with_capacity<ClassRef>(total)
+    while heap.len() > 0 {
+        let class = heap[0].class
+        out.push(class)
+        let entry = class.entry.to_u64()
+        if next[entry] < runs[entry].len() {
+            heap[0] = runs[entry][next[entry]]
+            next[entry] = next[entry] + 1
+        } else {
+            heap[0] = heap[heap.len() - 1]
+            heap.truncate(heap.len() - 1)
+        }
+        sift_down(entries, mut heap)
+    }
+    out
+}
+
+/// Moves the first item down until none below it is smaller.
+priv fn sift_down(entries: [Entry], mut heap: Vec<Named>) {
+    let at: u64 = 0
+    while at * 2 + 1 < heap.len() {
+        let child = at * 2 + 1
+        if child + 1 < heap.len() && by_name(entries, heap[child + 1], heap[child]) == .Less { child = child + 1 }
+        if by_name(entries, heap[child], heap[at]) != .Less { return }
+        heap.swap(at, child)
+        at = child
+    }
+}
+
+priv fn sorted_entry(entries: [Entry], entry: u32) -> Vec<Named> {
+    let v: view view.Dex = entries[entry.to_u64()].dex
+    let out: Vec<Named> = Vec.with_capacity<Named>(v.class_count.to_u64())
+    for index in 0..v.class_count {
+        let (from, to) = v.string_span(v.type_string(v.class(index).ty))
+        let head: u64 = 0
+        for at in from..from + 8 { head = (head << 8) | (if at < to { v.data[at].to_u64() } else { 0 }) }
+        out.push(Named { head, from, to, class: ClassRef { entry, index } })
+    }
+    out.sort_by { (a: Named, b: Named) -> std.Ordering => by_name(entries, a, b) }
+    out
+}
+
+priv fn by_name(entries: [Entry], a: Named, b: Named) -> std.Ordering {
+    if a.head != b.head { return a.head.cmp(b.head) }
+    let c = std.bytes.cmp(name_bytes(entries, a), name_bytes(entries, b))
+    if c != .Equal { return c }
+    if a.class.entry != b.class.entry { a.class.entry.cmp(b.class.entry) } else { a.class.index.cmp(b.class.index) }
+}
+
+priv fn name_bytes(entries: [Entry], n: Named) -> [u8] {
+    entries[n.class.entry.to_u64()].dex.data.view_of()[n.from..n.to]
+}
+
+priv struct Raw { name: str, bytes: Vec<u8> }
+
+priv fn dex_buffers(path: str, apk: str, limits: Limits) -> Vec<Raw> needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+    let zip = open_zip(path) catch {
+        ZipBad { what } => {
+            // A bare DEX file has no archive around it.
+            let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { kind, .. } => fail parse_failed(apk, kind.message()) }
+            if !starts_dex(bytes) { fail parse_failed(apk, what) }
+            let name = std.path.relative(std.path.parent(path) catch { NotFound {} => "/" }, path)
+            return [Raw { name, bytes: move bytes }]
+        }
+    }
+    let result = try archive_buffers(zip, apk, limits)
+    zip.close()
+    result?
+}
+
+priv fn starts_dex(bytes: [u8]) -> bool { std.bytes.starts_with(bytes, b"dex\n") }
+
+/// Every entry whose content starts like a DEX file, whatever its name. When several things are wrong,
+/// the one that comes first in the archive is reported.
+priv fn archive_buffers(zip: ZipFile, apk: str, limits: Limits) -> Vec<Raw> needs { std.tasks.Tasks } fails { Failure } {
+    let is_dex = std.tasks.for_n_bounded(zip.entries.len(), LOAD_WORKERS) { i =>
+        zip.entries[i].size >= 0x70 && !zip.entries[i].name.ends_with("/") && zip.starts_with(i, b"dex\n")
+    }
+    let found: Vec<u64> = []
+    for i in 0..is_dex.len() { if is_dex[i] { found.push(i) } }
+    // The entries within the limit are still read when there are too many: a damaged one comes first.
+    let buffers = std.tasks.for_n_bounded(std.num.min(found.len(), limits.entries), LOAD_WORKERS) { k => try dex_buffer(zip, found[k]) }
+    let out: Vec<Raw> = []
+    for buffer in move buffers {
+        let name = zip.entries[found[out.len()]].name.clone()
+        match move buffer {
+            .Ok(bytes) => out.push(Raw { name, bytes: move bytes })
+            .Err(bad) => fail failure(
+                "DEX_PARSE_FAILED", "Could not read DEX entry '$name' in APK '$apk': ${safe_message(bad.what)}",
+                "Replace or re-obtain the APK, then retry the search.",
+            )
+        }
+    }
+    if found.len() > limits.entries { fail too_large("DEX entries", limits.entries, limits.entries + 1) }
+    out
+}
+
+/// The bytes of the DEX file in entry `i`.
+priv fn dex_buffer(zip: ZipFile, i: u64) -> Vec<u8> fails { ZipBad } { zip.read(i)? }
+
+priv linear struct Cached { path: str, stamp: Stamp, apk: std.sync.Shared<Apk> }
+
+/// The open APKs, most recently used first.
+///
+/// `loading` is held while an APK is read, so loads run one at a time and two requests for the same APK
+/// read it once. `cached` is held only to look at the list or change it, so a request for an APK that is
+/// open never waits for a load. `loading` is always taken first. It counts the loads.
+///
+/// `maps` has what `with_map` found, only for APKs that are in `cached`, which is taken first.
+pub struct Repository {
+    priv cached: std.sync.Mutex<Vec<Cached>>,
+    priv loading: std.sync.Mutex<u64>,
+    priv maps: std.sync.Mutex<Vec<CachedMap>>,
+    /// Held while two APKs are matched, which takes much memory.
+    priv matching: std.sync.Semaphore,
+    priv max: u64,
+    priv limits: Limits,
+}
+
+pub fn Repository.new(max: u64, move limits: Limits) -> Repository {
+    Repository { cached: std.sync.Mutex.new(Vec.new_linear<Cached>()), loading: std.sync.Mutex.new(0u64), maps: std.sync.Mutex.new(Vec.new_linear<CachedMap>()), matching: std.sync.Semaphore.new(1), max, limits }
+}
+
+priv fn drop_cached(move c: Cached) {
+    let Cached { apk, .. } = move c
+    std.sync.Shared.release_with(move apk) { move a => close_apk(move a) }
+}
+
+pub fn Repository.close(move r: Repository) {
+    let Repository { cached, loading, maps, .. } = move r
+    Vec.drain_with(std.sync.Mutex.into_inner(move maps)) { move m => drop_map(move m) }
+    let _ = std.sync.Mutex.into_inner(move loading)
+    Vec.drain_with(std.sync.Mutex.into_inner(move cached)) { move c => drop_cached(move c) }
+}
+
+/// How many APKs stay open.
+pub fn Repository.capacity(r: Repository) -> u64 { r.max }
+
+pub fn Repository.clear(r: Repository) {
+    let old = r.cached.with { mut list => std.mem.replace(mut list, Vec.new_linear<Cached>()) }
+    r.drop_stale_maps()
+    Vec.drain_with(move old) { move c => drop_cached(move c) }
+}
+
+/// Runs `f` on the APK at `path`, opening it first when it is not cached or has changed. `f` returns
+/// a `Result` (`{ a => try work(a) }`) because the shared handle cannot lend to a closure that fails.
+pub fn Repository.with_apk<R>(
+    r: Repository, path: str, f: (Apk) -> Result<R, Failure> from { f },
+) -> R needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+    let shared = r.share(path)?
+    let result = shared.with(f)
+    std.sync.Shared.release_with(move shared) { move a => close_apk(move a) }
+    result?
+}
+
+/// Runs `f` on the APK at `path` only if it is open and the file has not changed.
+pub fn Repository.if_open<R>(r: Repository, path: str, f: (Apk) -> R from { f }) -> Option<R> needs { std.sys.Fs } {
+    match (try r.open_handle(path)) {
+        .Ok(.Some(shared)) => {
+            let result = shared.with(f)
+            std.sync.Shared.release_with(move shared) { move a => close_apk(move a) }
+            .Some(result)
+        }
+        .Ok(.None) => .None
+        .Err(_) => .None
+    }
+}
+
+priv fn Repository.open_handle(r: Repository, name: str) -> Option<std.sync.Shared<Apk>> needs { std.sys.Fs } fails { Failure } {
+    let path = resolve(name)?
+    r.cached_apk(path, stamp(path)?)
+}
+
+priv fn Repository.share(r: Repository, name: str) -> std.sync.Shared<Apk> needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+    let path = resolve(name)?
+    let now = stamp(path)?
+    if r.cached_apk(path, now) is .Some(handle) { return handle }
+    r.loading.with { mut loads =>
+        // Another request may have opened it while this one waited.
+        if r.cached_apk(path, now) is .Some(handle) { return handle }
+        loads = loads + 1
+        let apk = load(path, name, r.limits)?
+        let after = try stamp(path)
+        if !(after is .Ok(s) && s == now) {
+            close_apk(move apk)
+            let _ = after?
+            fail Failure {
+                retryable: true,
+                ..failure(
+                    "APK_CHANGED_DURING_LOAD", "APK '$name' changed while its DEX entries were being loaded.",
+                    "Wait for the APK write to complete, then retry.",
+                )
+            }
+        }
+        apk.serial = loads
+        let fresh = std.sync.Shared.new(move apk)
+        let handle = fresh.share()
+        r.keep(Cached { path, stamp: now, apk: move fresh })
+        handle
+    }
+}
+
+/// The open APK at `path`, if the file is still the one that was read. One that has changed is dropped.
+priv fn Repository.cached_apk(r: Repository, path: str, now: Stamp) -> Option<std.sync.Shared<Apk>> {
+    r.cached.with { mut list =>
+        for i in 0..list.len_linear() {
+            if list.view_linear()[i].path != path { continue }
+            let hit = list.remove(i) catch { NotFound {} => break }
+            if hit.stamp == now {
+                let handle = hit.apk.share()
+                push_front(mut list, move hit)
+                return .Some(handle)
+            }
+            drop_cached(move hit)
+            break
+        }
+        .None
+    }
+}
+
+/// Puts `c` in the cache and drops the APKs that no longer fit.
+priv fn Repository.keep(r: Repository, move c: Cached) {
+    let dropped = r.cached.with { mut list =>
+        push_front(mut list, move c)
+        let out = Vec.new_linear<Cached>()
+        while list.len_linear() > r.max { out.push_linear(list.pop_linear() catch { NotFound {} => break }) }
+        out
+    }
+    r.drop_stale_maps()
+    // Freeing an APK takes a while, so it is not done under the lock.
+    Vec.drain_with(move dropped) { move old => drop_cached(move old) }
+}
+
+/// Puts `c` first and keeps the order of the rest.
+priv fn push_front(mut list: Vec<Cached>, move c: Cached) {
+    list.push_linear(move c)
+    let i = list.len_linear() - 1
+    while i > 0 {
+        list.swap(i, i - 1)
+        i = i - 1
+    }
+}
+
+/// What the `index_*` commands report about a cached APK.
+pub struct CachedInfo { pub path: str, pub dex_count: u64, pub class_count: u64 }
+
+pub fn Repository.info(r: Repository) -> Vec<CachedInfo> {
+    r.cached.with { mut list =>
+        let out: Vec<CachedInfo> = []
+        for c in list.view_linear() {
+            let (dex_count, class_count) = c.apk.with { a => (a.entries.len(), a.sorted.len()) }
+            out.push(CachedInfo { path: c.path.clone(), dex_count, class_count })
+        }
+        out
+    }
+}

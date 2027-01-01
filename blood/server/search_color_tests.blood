@@ -1,0 +1,36 @@
+namespace server
+
+test "colors in every accepted form" {
+    assert parse_color("#102030")? == 0xff102030
+    assert parse_color(" #80102030 ")? == 0x80102030
+    assert parse_color("0X80102030")? == 0x80102030
+    for bad in ["#12345", "0x102030", "102030", "#12345g", "#", "red"] {
+        let parsed = try parse_color(bad)
+        assert parsed.is_err()
+    }
+}
+
+test "literals show their low bits" {
+    assert color_literal(-1, 8) == "0xff"
+    assert color_literal(-16777216, 32) == "0xff000000"
+    assert color_literal(4278190080, 64) == "0x00000000ff000000"
+    assert is_raw_color(-1, 0xffffffff)
+    assert is_raw_color(4294967295, 0xffffffff)
+    assert !is_raw_color(255, 0xffffffff)
+}
+
+test "texts order by UTF-16 unit" {
+    assert cmp_utf16("a", "b") == .Less
+    assert cmp_utf16("ab", "a") == .Greater
+    // A character outside the basic plane starts with a surrogate, which is below U+FFFD.
+    assert cmp_utf16("\u{1f600}", "\u{fffd}") == .Less
+}
+
+test "strings that start with a zero character come before colors" {
+    assert sorts_before_hash(b"") && sorts_before_hash(b"\xc0\x80z") && sorts_before_hash(b"\" ")
+    assert !sorts_before_hash(b"#") && !sorts_before_hash(b"#000000") && !sorts_before_hash(b"$") && !sorts_before_hash(b"\xc3\xa9")
+}
+
+test "the opcodes that a scan has to look up are the odd ones" {
+    for op in 0..0xe3u16 { assert op_is_odd(op.to_u8()) || dexlib2_opcode_info(op).is_some() }
+}

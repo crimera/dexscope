@@ -1,0 +1,548 @@
+namespace dexscope
+
+/// Request arguments in insertion order. Values are encoded JSON.
+pub struct Args { keys: Vec<str>, values: Vec<str> }
+
+pub fn Args.new() -> Args { Args { keys: [], values: [] } }
+
+pub fn Args.find(a: Args, key: str) -> Option<u64> {
+    for i in 0..a.keys.len() { if a.keys[i] == key { return .Some(i) } }
+    .None
+}
+
+/// Sets `key`, keeping its place when it is already there.
+pub fn Args.json(mut a: Args, key: str, move value: str) {
+    if a.find(key) is .Some(i) {
+        a.values[i] = move value
+    } else {
+        a.keys.push(key.clone())
+        a.values.push(move value)
+    }
+}
+
+pub fn Args.text(mut a: Args, key: str, value: str) { a.json(key, std.json.encode<str>(value)) }
+pub fn Args.int(mut a: Args, key: str, value: i64) { a.json(key, "$value") }
+pub fn Args.bool(mut a: Args, key: str, value: bool) { a.json(key, if value { "true" } else { "false" }) }
+pub fn Args.list(mut a: Args, key: str, values: [str]) { a.json(key, json_list(values)) }
+
+pub fn Args.opt_int(mut a: Args, key: str, value: Option<i64>) {
+    a.json(key, if value is .Some(n) { "$n" } else { "null" })
+}
+
+/// Sends `option` as `key` when it was given.
+pub fn Args.option(mut a: Args, o: Options, option: str, key: str) {
+    if o.value(option) is .Some(v) { a.text(key, v) }
+}
+
+/// Sends `option` as `key` when it is an integer; anything else is ignored, as it always has been.
+pub fn Args.lenient_int(mut a: Args, o: Options, option: str, key: str) {
+    if o.value(option) is .Some(v) { if parse_int(v, 10) is .Some(n) { a.int(key, n) } }
+}
+
+pub fn Args.set_flag(mut a: Args, o: Options, option: str, key: str) {
+    if o.flag(option) { a.bool(key, true) }
+}
+
+pub fn Args.encode(a: Args) -> str {
+    let out = "{"
+    for i in 0..a.keys.len() {
+        if i > 0 { out.push(",") }
+        out.push(std.json.encode<str>(a.keys[i]))
+        out.push(":")
+        out.push(a.values[i])
+    }
+    out.push("}")
+    out
+}
+
+priv fn json_list(values: [str]) -> str {
+    let out = "["
+    for i in 0..values.len() {
+        if i > 0 { out.push(",") }
+        out.push(std.json.encode<str>(values[i]))
+    }
+    out.push("]")
+    out
+}
+
+pub struct Request { pub cmd: str, pub json: bool, pub apk: Option<str>, priv args: Args }
+
+pub fn Request.encode(r: Request) -> str {
+    let out = "{\"id\":\"1\",\"cmd\":${std.json.encode<str>(r.cmd)},\"format\":\"${if r.json { "json" } else { "compact" }}\""
+    if r.apk is .Some(apk) {
+        out.push(",\"apk\":")
+        out.push(std.json.encode<str>(apk))
+    }
+    out.push(",\"args\":")
+    out.push(r.args.encode())
+    out.push("}\n")
+    out
+}
+
+/// Asks for `next:` hints, which would corrupt an XML listing.
+pub fn Request.allow_hints(mut r: Request) {
+    if r.args.find("type") is .Some(i) { if r.args.values[i] == "\"xml\"" { return } }
+    r.args.bool("hints", true)
+}
+
+priv fn request(cmd: str, apks: [str], move args: Args, json: bool) -> Request {
+    if apks.len() > 1 { args.list("apks", apks) }
+    Request { cmd: cmd.clone(), json, apk: if apks.len() == 1 { .Some(apks[0].clone()) } else { .None }, args: move args }
+}
+
+priv const DEFAULT_HOOK_PREFIX: str = "Lapp/morphe/extension/"
+priv const MAX_STACK_TEXT_CHARS: u64 = 16384
+
+priv fn bad(message: str) -> Fail { Fail { message: message.clone() } }
+
+priv fn has_analysis_options(o: Options) -> bool {
+    for name in ["--mode", "--at-index", "--at-offset", "--exclude-registers", "--simulate-alloc"] {
+        if o.value(name).is_some() { return true }
+    }
+    o.flag("--liveness")
+}
+
+priv fn analysis_args(o: Options, method: str) -> Args fails { Fail } {
+    let args = Args.new()
+    args.text("method", method)
+    if !has_analysis_options(o) { return args }
+    let mode = o.value("--mode") ?? "sound"
+    if mode != "register_provider" && mode != "sound" { fail bad("--mode must be register_provider or sound") }
+    let at_index: Option<i64> = if o.value("--at-index") is .Some(v) { .Some(non_negative(v, "--at-index")?) } else { .None }
+    let at_offset: Option<i64> = if o.value("--at-offset") is .Some(v) { .Some(parse_offset(v, "--at-offset")?) } else { .None }
+    let raw = comma_parts(o.all("--exclude-registers"))
+    let excluded = "["
+    for i in 0..raw.len() {
+        if i > 0 { excluded.push(",") }
+        excluded.push("${parse_register(raw[i], "--exclude-registers")?}")
+    }
+    excluded.push("]")
+    let alloc: Option<i64> = .None
+    if o.value("--simulate-alloc") is .Some(v) {
+        alloc = parse_int(v, 10)
+        if (alloc ?? 0) <= 0 { fail bad("--simulate-alloc must be at least 1") }
+        if mode != "register_provider" { fail bad("--simulate-alloc requires --mode register_provider") }
+    }
+    args.text("mode", mode)
+    args.opt_int("at_index", at_index)
+    args.opt_int("at_offset_code_units", at_offset)
+    args.json("exclude_registers", move excluded)
+    args.list("exclude_registers_raw", raw)
+    args.opt_int("simulate_alloc", alloc)
+    args.bool("liveness", o.flag("--liveness"))
+    args
+}
+
+/// Every non-empty trimmed part of comma-separated values.
+priv fn comma_parts(values: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for value in values {
+        for part in value.split(",") {
+            let part = part.trim()
+            if part != "" { out.push(part) }
+        }
+    }
+    out
+}
+
+/// A request that takes one class or method after the APK and an optional `--table`.
+priv fn member_request(cmd: str, tokens: [str], json: bool, key: str, exact: bool, message: str) -> Request
+needs { std.sys.Fs } fails { Fail } {
+    let o = parse_options(tokens, ["--apk", "--apks"], ["--table"])?
+    let i = inputs(o, 2)?
+    let name = if exact { i.only(message)? } else { i.last(message)? }
+    let args = Args.new()
+    args.text(key, if key == "class" { class_descriptor(name) } else { method_signature(name) })
+    args.set_flag(o, "--table", "table")
+    request(cmd, i.apks, move args, json)
+}
+
+pub fn build(command: str, tokens: [str], json: bool) -> Request needs { std.sys.Fs, std.sys.Stdio } fails { Fail } {
+    let args = Args.new()
+    match command {
+        "ping" => {
+            if tokens.len() > 0 { fail bad("ping does not take arguments") }
+            request("ping", [], move args, json)
+        }
+        "search-classes" => {
+            let o = parse_options(tokens, ["--prefix", "--query", "--name", "--super", "--implements", "--limit", "--apk", "--apks"], ["--table"])?
+            let i = inputs(o, 1)?
+            if o.value("--prefix") is .Some(p) { args.text("package_filter", package_prefix(p)) }
+            args.option(o, "--query", "query")
+            args.option(o, "--name", "real_name")
+            args.option(o, "--super", "superclass")
+            args.option(o, "--implements", "implements_interface")
+            args.lenient_int(o, "--limit", "limit")
+            args.set_flag(o, "--table", "table")
+            request("search_classes", i.apks, move args, json)
+        }
+        "inspect-class" => {
+            let o = parse_options(tokens, ["--filter", "--limit", "--apk", "--apks"], ["--methods", "--fields", "--table"])?
+            if o.flag("--methods") && o.flag("--fields") { fail bad("--methods and --fields are mutually exclusive") }
+            let i = inputs(o, 2)?
+            args.text("class", class_descriptor(i.last("inspect-class requires class")?))
+            args.bool("include_fields", !o.flag("--methods"))
+            args.bool("include_methods", !o.flag("--fields"))
+            args.option(o, "--filter", "member_filter")
+            args.lenient_int(o, "--limit", "limit")
+            args.set_flag(o, "--table", "table")
+            request("inspect_class", i.apks, move args, json)
+        }
+        "smali" => {
+            let o = parse_options(tokens, ["--apk", "--apks", "--color"], [])?
+            let i = inputs(o, 2)?
+            if i.apks.len() != 1 { fail bad("smali accepts exactly one APK") }
+            args.text("class", class_descriptor(i.only("smali requires exactly one class")?))
+            request("smali", i.apks, move args, json)
+        }
+        "manifest" => build_manifest(tokens, json)?
+        "inspect-method" => build_inspect_method(tokens, json)?
+        "enum" => member_request("enum", tokens, json, "class", true, "enum requires exactly one class")?
+        "ctor-fields" => member_request("ctor_fields", tokens, json, "class", true, "ctor-fields requires exactly one class")?
+        "data-class" => member_request("introspect_data_class", tokens, json, "class", false, "data-class requires class")?
+        "verify-class" => member_request("verify_class", tokens, json, "class", false, "verify-class requires class")?
+        "verify-method" => member_request("verify_method", tokens, json, "method", false, "verify-method requires method")?
+        "trace-arg" => {
+            let o = parse_options(tokens, ["--at-offset", "--at-index", "--reg", "--apk", "--apks"], ["--table"])?
+            let i = inputs(o, 2)?
+            let method = i.only("trace-arg requires exactly one method")?
+            let index: Option<i64> = if o.value("--at-index") is .Some(v) { .Some(non_negative(v, "--at-index")?) } else { .None }
+            let offset: Option<i64> = if o.value("--at-offset") is .Some(v) { .Some(parse_offset(v, "--at-offset")?) } else { .None }
+            if index.is_some() == offset.is_some() { fail bad("trace-arg requires exactly one of --at-offset or --at-index") }
+            args.text("method", method_signature(method))
+            args.int("register", parse_register(o.required("--reg", "trace-arg requires --reg vN")?, "--reg")?)
+            if index is .Some(n) { args.int("at_index", n) }
+            if offset is .Some(n) { args.int("at_offset_code_units", n) }
+            args.set_flag(o, "--table", "table")
+            request("trace_arg", i.apks, move args, json)
+        }
+        "grep-insns" => {
+            let o = parse_options(tokens, ["--package", "--class-filter", "--method-name", "--pattern", "--limit", "--apk", "--apks"], ["--allow-broad", "--table"])?
+            let i = inputs(o, 1)?
+            if i.rest.len() > 0 { fail bad("grep-insns takes no positional arguments after APK") }
+            args.text("package_prefix", package_prefix(o.required("--package", "grep-insns requires --package PREFIX")?))
+            args.text("pattern", o.required("--pattern", "grep-insns requires --pattern REGEX")?)
+            args.bool("allow_broad", o.flag("--allow-broad"))
+            args.option(o, "--class-filter", "class_filter")
+            args.option(o, "--method-name", "method_name")
+            if o.value("--limit") is .Some(v) {
+                let limit = non_negative(v, "--limit")?
+                if limit == 0 { fail bad("--limit must be at least 1") }
+                args.int("limit", limit)
+            }
+            args.set_flag(o, "--table", "table")
+            request("grep_insns", i.apks, move args, json)
+        }
+        "diff" => {
+            if tokens.len() < 3 { fail bad("diff requires APK1, APK2, and method signature") }
+            args.text("source_apk", apk_path(tokens[0])?)
+            args.text("target_apk", apk_path(tokens[1])?)
+            args.text("source_method", method_signature(tokens[2]))
+            args.text("target_method", method_signature(tokens[2]))
+            request("diff_methods", [], move args, json)
+        }
+        "anchors" => {
+            let o = parse_options(tokens, ["--string", "--method", "--int", "--type", "--limit", "--cursor", "--apk", "--apks"], ["--table"])?
+            let i = inputs(o, 1)?
+            let given: u64 = 0
+            for option in ["--string", "--method", "--int", "--type"] {
+                if o.value(option) is .Some(v) {
+                    given = given + 1
+                    args.text("kind", if option == "--int" { "integer" } else { option[2..option.len()].clone() })
+                    args.text("anchor", if option == "--type" { class_descriptor(v) } else if option == "--method" { method_signature(v) } else { v })
+                }
+            }
+            if given != 1 { fail bad("anchors requires exactly one of --string, --method, --int, --type") }
+            args.lenient_int(o, "--limit", "limit")
+            args.option(o, "--cursor", "cursor")
+            args.set_flag(o, "--table", "table")
+            request("search_anchors", i.apks, move args, json)
+        }
+        "find" => {
+            let o = parse_options(tokens, ["--limit", "--apk", "--apks"], ["--exact"])?
+            let i = inputs(o, 2)?
+            args.text("text", i.only("find requires APK and TEXT (quote text that contains spaces)")?)
+            args.set_flag(o, "--exact", "exact")
+            if o.value("--limit") is .Some(v) {
+                let .Some(limit) = parse_int(v, 10) else { fail bad("find --limit requires an integer") }
+                args.int("limit", limit)
+            }
+            request("find_text", i.apks, move args, json)
+        }
+        "xref" => build_xref(tokens, json)?
+        "check-stability" => {
+            let o = parse_options(tokens, ["--kind"], [])?
+            if o.positionals.len() < 2 { fail bad("check-stability requires TARGET and at least one APK") }
+            args.text("anchor", o.positionals[0])
+            args.text("kind", o.value("--kind") ?? "string")
+            args.list("apks", apk_paths(o.positionals.slice(1, o.positionals.len()))?)
+            request("check_anchor_stability", [], move args, json)
+        }
+        "dry-run" => {
+            check_token_limits(tokens)?
+            let o = parse_options(tokens, DRY_RUN_VALUES, DRY_RUN_FLAGS)?
+            reject_repeated_flag(tokens, "--table")?
+            let given = apk_options(o)?
+            if given.len() == 0 && o.positionals.len() == 0 { fail bad("dry-run requires at least one APK") }
+            if given.len() > 0 && o.positionals.len() > 0 {
+                fail bad("dry-run takes APKs either positionally or with --apk, not both")
+            }
+            args = fingerprint_args(tokens, o)?
+            args.list("apks", apk_paths(if given.len() > 0 { given } else { o.positionals.clone() })?)
+            request("dry_run_fingerprint", [], move args, json)
+        }
+        "registers" => {
+            let o = parse_options(tokens, ["--param", "--value", "--mode", "--at-index", "--at-offset", "--exclude-registers", "--simulate-alloc", "--apk", "--apks"], ["--liveness"])?
+            let i = inputs(o, 2)?
+            args = analysis_args(o, method_signature(i.last("registers requires method")?))?
+            args.lenient_int(o, "--param", "target_param_index")
+            args.option(o, "--value", "override_value")
+            request("analyze_registers", i.apks, move args, json)
+        }
+        "res" => build_res(tokens, json)?
+        "color" => {
+            let o = parse_options(tokens, ["--limit"], ["--table"])?
+            if o.positionals.len() != 2 { fail bad("color requires APK and COLOR") }
+            args.text("color", o.positionals[1])
+            args.lenient_int(o, "--limit", "limit")
+            args.set_flag(o, "--table", "table")
+            request("search_color", [apk_path(o.positionals[0])?], move args, json)
+        }
+        "verify-hook" => {
+            let o = parse_options(tokens, ["--expect", "--at-index", "--apk", "--apks"], [])?
+            let i = inputs(o, 2)?
+            args.text("method", method_signature(i.only("verify-hook requires APK and method")?))
+            let expect = o.all("--expect")
+            if expect.len() == 0 { fail bad("verify-hook requires at least one --expect") }
+            args.list("expect", expect)
+            if o.value("--at-index") is .Some(v) { args.int("at_index", non_negative(v, "--at-index")?) }
+            request("verify_hook", i.apks, move args, json)
+        }
+        "stack" => {
+            let o = parse_options(tokens, ["--apk", "--apks"], [])?
+            let i = inputs(o, 1)?
+            if i.rest.len() > 1 { fail bad("stack accepts only one optional FILE|- argument") }
+            args.text("stack_trace", stack_text(if i.rest.len() == 1 { i.rest[0].clone() } else { "-" })?)
+            request("stack", i.apks, move args, json)
+        }
+        "verify-diff" => {
+            let o = parse_options(tokens, [], ["--table"])?
+            if o.positionals.len() != 2 { fail bad("verify-diff requires source APK and target APK") }
+            args.text("source_apk", apk_path(o.positionals[0])?)
+            args.text("target_apk", apk_path(o.positionals[1])?)
+            args.set_flag(o, "--table", "table")
+            request("verify_diff", [], move args, json)
+        }
+        "map" => build_map(tokens, json)?
+        "churn" => build_churn(tokens, json)?
+        "hook-diff" => {
+            let o = parse_options(tokens, ["--map", "--hook-prefix", "--exclude-hook", "--limit"], [])?
+            if o.positionals.len() != 2 { fail bad("hook-diff requires baseline-patched APK and churned-patched APK") }
+            let map = o.required("--map", "hook-diff requires --map")?
+            args.text("baseline_apk", apk_path(o.positionals[0])?)
+            args.text("churned_apk", apk_path(o.positionals[1])?)
+            args.text("map", apk_path(map)?)
+            args.text("hook_prefix", o.value("--hook-prefix") ?? DEFAULT_HOOK_PREFIX.clone())
+            args.list("exclude_hooks", o.all("--exclude-hook"))
+            if o.value("--limit") is .Some(v) {
+                let limit = non_negative(v, "--limit")?
+                if limit == 0 { fail bad("--limit must be positive") }
+                args.int("limit", limit)
+            }
+            request("hook_diff", [], move args, json)
+        }
+        "test-patch" => {
+            let o = parse_options(tokens, ["--patch", "--apk"], [])?
+            let patch = o.required("--patch", "test-patch requires --patch")?
+            let apk = o.required("--apk", "test-patch requires --apk")?
+            args.text("patch", apk_path(patch)?)
+            args.text("apk", apk_path(apk)?)
+            request("test_patch", [], move args, json)
+        }
+        "index" => build_index(tokens, json)?
+        _ => fail bad("unsupported command '$command'")
+    }
+}
+
+priv fn build_manifest(tokens: [str], json: bool) -> Request needs { std.sys.Fs } fails { Fail } {
+    let targets: [str; 6] = ["--activities", "--services", "--receivers", "--schemes", "--package", "--xml"]
+    let o = parse_options(
+        tokens,
+        ["--action", "--scheme", "--query", "--apk", "--apks"],
+        ["--activities", "--services", "--receivers", "--schemes", "--package", "--xml", "--table"],
+    )?
+    let i = inputs(o, 1)?
+    let args = Args.new()
+    for target in targets {
+        if o.flag(target) {
+            if args.find("type").is_some() { fail bad("manifest target options are mutually exclusive") }
+            args.text("type", target[2..target.len()].clone())
+        }
+    }
+    args.option(o, "--action", "action")
+    args.option(o, "--scheme", "scheme")
+    args.option(o, "--query", "query")
+    args.set_flag(o, "--table", "table")
+    request("manifest", i.apks, move args, json)
+}
+
+priv fn build_inspect_method(tokens: [str], json: bool) -> Request needs { std.sys.Fs } fails { Fail } {
+    let o = parse_options(
+        tokens,
+        ["--around-offset", "--limit", "-p", "--pattern", "--filter", "-C", "--context", "--mode", "--at-index", "--at-offset", "--exclude-registers", "--simulate-alloc", "--apk", "--apks"],
+        ["--table", "--liveness", "--all", "--enum-cases"],
+    )?
+    let i = inputs(o, 2)?
+    let method = method_signature(i.last("inspect-method requires method")?)
+    if has_analysis_options(o) {
+        if o.flag("--all") { fail bad("--all cannot be combined with register analysis options") }
+        return request("analyze_registers", i.apks, analysis_args(o, method)?, json)
+    }
+    let args = Args.new()
+    args.text("method", method)
+    if o.value("--around-offset") is .Some(v) { args.int("around_offset", parse_offset(v, "--around-offset")?) }
+    args.lenient_int(o, "--limit", "limit")
+    let pattern = o.value("-p")
+    if pattern.is_none() { pattern = o.value("--pattern") }
+    if pattern.is_none() { pattern = o.value("--filter") }
+    if pattern is .Some(p) {
+        args.text("pattern", p)
+        let context = o.value("-C")
+        if context.is_none() { context = o.value("--context") }
+        args.int("context_lines", if context is .Some(c) { parse_int(c, 10) ?? 5 } else { 5 })
+    }
+    args.set_flag(o, "--all", "all")
+    args.set_flag(o, "--enum-cases", "enum_cases")
+    args.set_flag(o, "--table", "table")
+    request("inspect_method", i.apks, move args, json)
+}
+
+priv fn build_xref(tokens: [str], json: bool) -> Request needs { std.sys.Fs } fails { Fail } {
+    let o = parse_options(
+        tokens,
+        ["--direction", "--kind", "--opcode", "--package", "--offset", "--limit", "--depth", "--apk", "--apks"],
+        ["--table"],
+    )?
+    let i = inputs(o, 2)?
+    let target = i.last("xref requires target")?
+    let given = o.value("--direction") ?? "in"
+    let direction = if given == "in" || given == "incoming" { "incoming" }
+        else if given == "out" || given == "outgoing" { "outgoing" }
+        else { fail bad("invalid direction '$given', must be in or out") }
+    let args = Args.new()
+    args.text("target", xref_target(target, o.value("--kind")))
+    args.text("direction", direction)
+    args.option(o, "--kind", "kind")
+    if o.value("--package") is .Some(p) { args.text("package_filter", package_prefix(p)) }
+    if o.value("--opcode") is .Some(v) { args.list("opcode_filter", [part.trim() for part in v.split(",")]) }
+    if o.value("--offset") is .Some(v) { args.int("offset", parse_offset(v, "--offset")?) }
+    args.lenient_int(o, "--limit", "limit")
+    if o.value("--depth") is .Some(v) {
+        let depth = parse_int(v, 10) ?? 0
+        if depth < 1 || depth > 6 { fail bad("invalid --depth '$v', must be an integer from 1 to 6") }
+        if depth > 1 && direction == "outgoing" { fail bad("--depth greater than 1 is only available with --direction in") }
+        args.int("depth", depth)
+    }
+    args.set_flag(o, "--table", "table")
+    request("find_references", i.apks, move args, json)
+}
+
+priv fn build_res(tokens: [str], json: bool) -> Request needs { std.sys.Fs } fails { Fail } {
+    let operation = if tokens.len() > 0 && listed(["values", "refs", "references", "search"], tokens[0]) { tokens[0].clone() } else { "" }
+    let names: Vec<str> = ["--apk", "--apks"]
+    if operation == "search" { names.push("--type") }
+    let o = parse_options(if operation == "" { tokens } else { tokens[1..tokens.len()] }, names, ["--table", "--flatten"])?
+    let i = inputs(o, 2)?
+    if i.rest.len() == 0 { fail bad("res requires at least one query") }
+    let args = Args.new()
+    if operation == "" {
+        if o.flag("--flatten") { fail bad("--flatten requires a res values operation") }
+        args.list("queries", i.rest)
+    } else {
+        let query = i.only("res $operation requires exactly one resource or value")?
+        if o.flag("--flatten") && operation != "values" { fail bad("--flatten is supported only by res values") }
+        args.text("operation", operation)
+        args.text(if operation == "search" { "value" } else { "target" }, query)
+        args.option(o, "--type", "type")
+        args.set_flag(o, "--flatten", "flatten")
+    }
+    args.set_flag(o, "--table", "table")
+    request("resolve_resource", i.apks, move args, json)
+}
+
+priv fn build_churn(tokens: [str], json: bool) -> Request needs { std.sys.Fs } fails { Fail } {
+    let o = parse_options(tokens, ["-o", "--output", "--mode", "--scope", "--touched-from", "--seed", "--repack-to", "--map"], [])?
+    if o.positionals.len() != 1 { fail bad("churn requires one APK") }
+    let output = o.value("-o")
+    if output.is_none() { output = o.value("--output") }
+    let .Some(output) = output else { fail bad("churn requires -o OUT_APK") }
+    let modes = comma_parts(o.all("--mode"))
+    if modes.len() == 0 { fail bad("churn requires at least one --mode") }
+    let args = Args.new()
+    args.text("output", apk_path(output)?)
+    args.list("modes", modes)
+    args.list("scopes", o.all("--scope"))
+    if o.value("--seed") is .Some(v) {
+        let .Some(seed) = parse_int(v, 10) else { fail bad("--seed must be a 64-bit integer") }
+        args.int("seed", seed)
+    }
+    if o.value("--touched-from") is .Some(v) { args.text("touched_from", apk_path(v)?) }
+    args.option(o, "--repack-to", "repack_to")
+    if o.value("--map") is .Some(v) { args.text("map", apk_path(v)?) }
+    request("churn", [apk_path(o.positionals[0])?], move args, json)
+}
+
+priv fn build_index(tokens: [str], json: bool) -> Request needs { std.sys.Fs } fails { Fail } {
+    if tokens.len() == 0 { fail bad("index requires stats, list, verify, gc, or prewarm") }
+    let action = std.text.lower(tokens[0]).replace("_", "-")
+    let rest = tokens[1..tokens.len()]
+    let args = Args.new()
+    match action {
+        "stats" | "list" => {
+            let o = parse_options(rest, ["--apk"], [])?
+            if action == "stats" { if o.value("--apk") is .Some(v) { args.text("apk", apk_path(v)?) } }
+        }
+        "verify" => {
+            let o = parse_options(rest, ["--apk", "--scope"], [])?
+            if o.value("--apk") is .Some(v) { args.text("apk", apk_path(v)?) }
+            args.option(o, "--scope", "scope")
+        }
+        "gc" => {
+            let o = parse_options(rest, [], ["--dry-run", "--legacy", "--stale-temp"])?
+            args.bool("dry_run", o.flag("--dry-run"))
+            args.bool("legacy", o.flag("--legacy"))
+            args.bool("stale_temp", o.flag("--stale-temp"))
+        }
+        "prewarm" => {
+            let o = parse_options(rest, ["--apk", "--scope"], [])?
+            args.text("apk", apk_path(o.required("--apk", "index prewarm requires --apk")?)?)
+            args.list("scopes", o.all("--scope"))
+        }
+        _ => fail bad("unknown index command '$action'")
+    }
+    request("index_$action", [], move args, json)
+}
+
+priv fn stack_text(source: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { Fail } {
+    let limit = MAX_STACK_TEXT_CHARS * 4
+    let raw = std.bytes.Bytes.new()
+    let label = if source == "-" { "stdin" } else { "'$source'" }
+    try {
+        if source == "-" {
+            raw = std.sys.Stdio.read_all_bytes(limit)?
+        } else {
+            raw = std.sys.Fs.read_regular_bounded(apk_path(source)?, limit)?
+        }
+    } catch {
+        std.sys.IoError { kind: .Invalid, .. } => fail bad("stack trace exceeds $MAX_STACK_TEXT_CHARS characters")
+        std.sys.IoError { kind, .. } => fail bad("cannot read stack trace from $label: ${kind.message()}")
+        Fail { message } => fail Fail { message }
+    }
+    let text = raw.to_str() catch {
+        std.Malformed { .. } => fail bad("cannot read stack trace from $label: stream did not contain valid UTF-8")
+    }
+    let chars: u64 = 0
+    for _ in text.chars() { chars = chars + 1 }
+    if chars > MAX_STACK_TEXT_CHARS { fail bad("stack trace exceeds $MAX_STACK_TEXT_CHARS characters") }
+    text
+}

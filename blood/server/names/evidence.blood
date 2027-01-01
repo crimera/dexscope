@@ -1,0 +1,402 @@
+namespace server
+
+// What the code of one class says about names: its own, and those of the classes it has serializers for.
+
+/// The most classes one class is asked about for its serializer.
+priv const MAX_SERIALIZER_LINKS: u64 = 32
+
+/// The full name that a serializer gives a class.
+priv struct Claim { target: ClassRef, full: str, labels: Vec<FieldName> }
+
+/// `printed` is the name in `toString`, and how much it is worth.
+pub struct Evidence {
+    class: ClassRef,
+    printed: Option<(str, Confidence)>,
+    /// From `toString`, in the order it prints them, then the others.
+    fields: Vec<FieldName>,
+    /// The full name of the class that this class is the serializer of.
+    serializes: Option<str>,
+    claims: Vec<Claim>,
+    /// `lateinit` fields of other classes that this one checks.
+    others: Vec<(ClassRef, FieldName)>,
+}
+
+pub fn Evidence.new(class: ClassRef) -> Evidence {
+    Evidence { class, printed: .None, fields: [], serializes: .None, claims: [], others: [] }
+}
+
+pub fn Evidence.is_empty(e: Evidence) -> bool {
+    e.printed.is_none() && e.fields.len() == 0 && e.serializes.is_none() && e.claims.len() == 0 && e.others.len() == 0
+}
+
+/// Which static `(String)V` methods throw for a `lateinit` field that is not set, by entry and method index.
+pub struct LateChecks { known: Map<u64, bool> }
+
+pub fn LateChecks.new() -> LateChecks { LateChecks { known: Map.new<u64, bool>() } }
+
+priv fn LateChecks.has(mut l: LateChecks, a: Apk, entry: u64, method: u32) -> bool {
+    let key = (entry << 32) | method.to_u64()
+    if l.known.lookup(key) is .Some(known) { return known }
+    let found = is_late_check(a, entry, method)
+    l.known.insert(key, found)
+    found
+}
+
+/// Whether a method is Kotlin's `throwUninitializedPropertyAccessException`, which keeps its message when it is renamed.
+priv fn is_late_check(a: Apk, entry: u64, method: u32) -> bool {
+    let v: view view.Dex = a.entries[entry].dex
+    let proto = v.method(method).proto
+    let params = v.params(proto)
+    if params.len() != 1 || !std.bytes.eq(v.type_bytes(params[0]), b"Ljava/lang/String;") { return false }
+    if !std.bytes.eq(v.type_bytes(v.proto(proto).ret), b"V") { return false }
+    let .Some((c, m)) = find_body(a, entry, method, .None) else { return false }
+    let o = a.dex(c)
+    let code = o.code(m.code) catch { dex.Bad { .. } => return false }
+    let d = o.data.view_of()
+    let left = std.num.min(code.units.to_u64(), 64)
+    let at = code.insns
+    while left > 0 {
+        let units = units_at(d, at, left)
+        if units == 0 { return false }
+        let kind = op_ref(d[at])
+        if kind == REF_STRING || kind == REF_JUMBO {
+            if std.bytes.eq(o.string_bytes(ref_at(d, at, kind).to_u32()), b"lateinit property ") { return true }
+        }
+        at = at + units * 2
+        left = left - units
+    }
+    false
+}
+
+/// Whether a text is a full class name such as `com.x.models.User.Name`: packages in lower case, then classes that
+/// start with a capital.
+priv fn is_full_name(text: [u8]) -> bool {
+    if text.len() == 0 || text[0] < 'a' || text[0] > 'z' { return false }
+    let parts: u64 = 0
+    let classes: u64 = 0
+    let start: u64 = 0
+    for i in 0..text.len() + 1 {
+        if i < text.len() && (std.text.is_ascii_alnum(text[i]) || text[i] == '_') { continue }
+        if i == start { return false }
+        if i < text.len() && text[i] != '.' && !(text[i] == '$' && is_upper(text[start])) { return false }
+        if is_upper(text[start]) {
+            classes = classes + 1
+        } else if classes > 0 || text[start] < 'a' || text[start] > 'z' {
+            return false
+        }
+        parts = parts + 1
+        start = i + 1
+    }
+    classes > 0 && parts > classes
+}
+
+/// Where the package of a class descriptor ends: at its last slash, or at 1 for the default package.
+priv fn package_end(descriptor: [u8]) -> u64 {
+    let end: u64 = 1
+    for i in 1..descriptor.len() { if descriptor[i] == '/' { end = i } }
+    end
+}
+
+/// Reads all that the code of one class says.
+priv fn read_evidence(a: Apk, c: ClassRef, mut late: LateChecks) -> Evidence {
+    let out = Evidence.new(c)
+    let v = a.dex(c)
+    let members = v.members(a.class(c)) catch { dex.Bad { .. } => return out }
+    read_printed(a, c, members, mut out)
+    let found: Vec<Seen> = []
+    for list in [members.direct_methods.view_of(), members.virtual_methods.view_of()] {
+        for m in list {
+            if m.code == 0 || !worth_watching(a, c, m.code, mut late) { continue }
+            let args: Vec<Val> = []
+            if m.flags & 8 == 0 { args.push(bare(.This, 0)) }
+            watch_body(a, c, m, args, mut found)
+        }
+    }
+    use_seen(a, c, members, found, mut out)
+    if std.bytes.eq(v.type_bytes(a.class(c).super), b"Ljava/lang/Enum;") { read_constants(a, c, members, mut out.fields) }
+    out
+}
+
+/// Walks a method with the parameter registers after `args` unknown, and keeps what it shows. Only the class initializer
+/// of a serializer makes its descriptor.
+priv fn watch_body(a: Apk, c: ClassRef, m: view.Member, args: [Val], mut found: Vec<Seen>) {
+    let code = a.dex(c).code(m.code) catch { dex.Bad { .. } => return }
+    let all = args.to_vec()
+    while all.len() < code.ins.to_u64() { all.push(UNKNOWN) }
+    let w = Walk.new(c, true)
+    let _ = w.body(a, c.entry.to_u64(), m.code, all, [], 0)
+    if w.failed { return }
+    let starts = std.bytes.eq(a.dex(c).string_bytes(a.dex(c).method(m.id).name), b"<clinit>")
+    for s in std.mem.take(mut w.seen) { if starts || !(s is .Descriptor { .. } || s is .Element { .. }) { found.push(s.clone()) } }
+}
+
+/// Whether a body loads a full class name or checks a `lateinit` field.
+priv fn worth_watching(a: Apk, c: ClassRef, off: u32, mut late: LateChecks) -> bool {
+    let v = a.dex(c)
+    let code = v.code(off) catch { dex.Bad { .. } => return false }
+    let d = v.data.view_of()
+    let left = code.units.to_u64()
+    let at = code.insns
+    let loaded = false
+    while left > 0 {
+        let units = units_at(d, at, left)
+        if units == 0 { return false }
+        let op = d[at]
+        if op == 0x1a || op == 0x1b {
+            if is_full_name(v.string_bytes(ref_at(d, at, op_ref(op)).to_u32())) { return true }
+            loaded = true
+        } else if loaded && op == 0x71 && d[at + 1] >> 4 == 1 {
+            // `throwUninitializedPropertyAccessException("name")`
+            if late.has(a, c.entry.to_u64(), ref_at(d, at, REF_METHOD).to_u32()) { return true }
+        }
+        at = at + units * 2
+        left = left - units
+    }
+    false
+}
+
+/// Reads the class's own `toString`.
+priv fn read_printed(a: Apk, c: ClassRef, members: view.Members, mut out: Evidence) {
+    let v = a.dex(c)
+    let own: Option<view.Member> = .None
+    let equality: u64 = 0
+    for m in members.virtual_methods {
+        let id = v.method(m.id)
+        let name = v.string_bytes(id.name)
+        if std.bytes.eq(name, b"toString") {
+            if v.proto_text(id.proto) == "()Ljava/lang/String;" { own = .Some(m) }
+        } else if std.bytes.eq(name, b"equals") {
+            if v.proto_text(id.proto) == "(Ljava/lang/Object;)Z" { equality = equality | 1 }
+        } else if std.bytes.eq(name, b"hashCode") {
+            if v.proto_text(id.proto) == "()I" { equality = equality | 2 }
+        }
+    }
+    let .Some(m) = own else { return }
+    if m.code == 0 { return }
+    let .Some(printed) = read_to_string(a, c, m) else { return }
+    let bad: Vec<u32> = []
+    for l in printed.labels {
+        if l.field.how == DEEP { continue }
+        let .Some(field) = own_field(a, c, members, l.field) else { continue }
+        let known = false
+        for f in out.fields {
+            if f.field != field { continue }
+            known = true
+            if f.label != l.label { bad.push(field) }
+        }
+        if !known { out.fields.push(FieldName { field, label: l.label.clone(), source: .ToString }) }
+    }
+    let all = members.instance_fields.len() > 0
+    for f in members.instance_fields {
+        let labelled = false
+        for known in out.fields { if known.field == f.id { labelled = true } }
+        if !labelled { all = false }
+    }
+    // Two labels for one field mean that the paths are for different classes, or that the value is not the field.
+    if bad.len() > 0 {
+        let kept: Vec<FieldName> = []
+        for f in std.mem.take(mut out.fields) { if !bad.contains(f.field) { kept.push(f.clone()) } }
+        out.fields = move kept
+    }
+    if printed.name is .Some((name, shape)) {
+        let like = PrintedClass { fields: members.instance_fields.len() > 0, some: out.fields.len() > 0, all, equality: equality == 3 }
+        if printed_confidence(name, shape, like) is .Some(confidence) {
+            out.printed = .Some((simple_name(name), confidence))
+        }
+    }
+}
+
+/// The index, in the class's DEX file, of a field the class defines. Code in another DEX file has its own index for it.
+priv fn own_field(a: Apk, c: ClassRef, members: view.Members, x: Val) -> Option<u32> {
+    let v = a.dex(c)
+    let o: view view.Dex = a.entries[x.dex.to_u64()].dex
+    for list in [members.instance_fields.view_of(), members.static_fields.view_of()] {
+        for f in list { if if x.dex == c.entry { f.id == x.id } else { v.field_text(f.id) == o.field_text(x.id) } { return .Some(f.id) } }
+    }
+    .None
+}
+
+/// The class that defines a field some code names, and the field's index there.
+priv fn defined_field(a: Apk, x: Val) -> Option<(ClassRef, u32)> {
+    let o: view view.Dex = a.entries[x.dex.to_u64()].dex
+    let at = first_definition(a, o.type_bytes(o.field(x.id).class)) ?? return .None
+    for _ in 0..MAX_SUPER_DEPTH {
+        let v = a.dex(at)
+        let members = v.members(a.class(at)) catch { dex.Bad { .. } => return .None }
+        for f in members.instance_fields {
+            let here = v.field(f.id)
+            let there = o.field(x.id)
+            if !std.bytes.eq(v.string_bytes(here.name), o.string_bytes(there.name)) { continue }
+            if std.bytes.eq(v.type_bytes(here.ty), o.type_bytes(there.ty)) { return .Some((at, f.id)) }
+        }
+        at = first_definition(a, v.type_bytes(a.class(at).super)) ?? return .None
+    }
+    .None
+}
+
+/// The original names of an enum's constants, where the field has another.
+priv fn read_constants(a: Apk, c: ClassRef, members: view.Members, mut out: Vec<FieldName>) {
+    let v = a.dex(c)
+    for constant in constants(a, c, a.descriptor(c)) catch { Failure { .. } => return } {
+        if constant.field == constant.name || !is_label(constant.name) { continue }
+        for f in members.static_fields {
+            let id = v.field(f.id)
+            // Another static field can hold a constant too, such as `DEFAULT = ALL`.
+            if f.flags & 0x4000 == 0 || id.ty != id.class || v.string(id.name) != constant.field { continue }
+            out.push(FieldName { field: f.id, label: constant.name.clone(), source: .EnumConstant })
+        }
+    }
+}
+
+priv fn add_label(mut fields: Vec<FieldName>, field: u32, label: str, source: NameSource) {
+    for f in fields { if f.field == field { return } }
+    fields.push(FieldName { field, label: label.clone(), source })
+}
+
+/// The class a type value stands for. For an array it is the class of the elements.
+priv fn class_of(a: Apk, x: Val) -> Option<ClassRef> {
+    let v: view view.Dex = a.entries[x.dex.to_u64()].dex
+    let ty = match x.kind {
+        .Typed | .Class | .New => x.id
+        .Static => v.field(x.id).ty
+        _ => return .None
+    }
+    let name = v.type_bytes(ty)
+    let from: u64 = 0
+    while from < name.len() && name[from] == '[' { from = from + 1 }
+    first_definition(a, name[from..name.len()])
+}
+
+priv fn use_seen(a: Apk, c: ClassRef, members: view.Members, found: [Seen], mut out: Evidence) {
+    let own: Vec<(str, u32)> = []
+    let elements: Vec<str> = []
+    let late: Vec<(u32, str)> = []
+    for s in found {
+        match s {
+            .Descriptor { name, count } => if is_full_name(text_bytes(a, name)) { own.push((view.text(text_bytes(a, name)), count)) }
+            .Element { name } => elements.push(view.text(text_bytes(a, name)))
+            .Target { target, name } => {
+                if !is_full_name(text_bytes(a, name)) { continue }
+                let .Some(class) = class_of(a, target) else { continue }
+                out.claims.push(Claim { target: class, full: view.text(text_bytes(a, name)), labels: [] })
+            }
+            .Late { name, field } => {
+                if !is_label(text_bytes(a, name)) { continue }
+                let label = view.text(text_bytes(a, name))
+                if own_field(a, c, members, field) is .Some(f) { late.push((f, label)) } else if defined_field(a, field) is .Some((class, f)) {
+                    if class != c { out.others.push((class, FieldName { field: f, label, source: .LateInit })) }
+                }
+            }
+            _ => {}
+        }
+    }
+    for (field, label) in late {
+        let clash = false
+        for (other, text) in late { if other == field && text != label { clash = true } }
+        if !clash { add_label(mut out.fields, field, label, .LateInit) }
+    }
+    if own.len() != 1 { return }
+    let (full, count) = own[0]
+    out.serializes = .Some(full.clone())
+    if elements.len() != count.to_u64() { elements.clear() }
+    if serialized_class(a, c, members, full, elements) is .Some(claim) { out.claims.push(move claim) }
+}
+
+/// The class a serializer is for: the one that its `serialize(Encoder, Object)` casts the value to. The field it encodes
+/// as element `n` gets the name of that element.
+priv fn serialized_class(a: Apk, c: ClassRef, members: view.Members, full: str, elements: [str]) -> Option<Claim> {
+    let v = a.dex(c)
+    let found: Vec<Seen> = []
+    for m in members.virtual_methods {
+        let id = v.method(m.id)
+        let params = v.params(id.proto)
+        if m.code == 0 || params.len() != 2 || !std.bytes.eq(v.type_bytes(params[1]), b"Ljava/lang/Object;") { continue }
+        if !std.bytes.eq(v.type_bytes(v.proto(id.proto).ret), b"V") { continue }
+        watch_body(a, c, m, [bare(.This, 0), UNKNOWN, bare(.Param, 2)], mut found)
+    }
+    let target: Option<ClassRef> = .None
+    for s in found {
+        let .Cast { ty } = s else { continue }
+        let .Some(class) = class_of(a, ty) else { continue }
+        if target is .Some(other) { if other != class { return .None } }
+        target = .Some(class)
+    }
+    let .Some(class) = target else { return .None }
+    let labels: Vec<FieldName> = []
+    let owner = a.dex(class).members(a.class(class)) catch { dex.Bad { .. } => return .None }
+    let bad: Vec<u32> = []
+    for s in found {
+        let .Encoded { index, field } = s else { continue }
+        if index.to_u64() >= elements.len() || !is_label(elements[index.to_u64()]) { continue }
+        let .Some(f) = own_field(a, class, owner, field) else { continue }
+        for l in labels { if l.field == f && l.label != elements[index.to_u64()] { bad.push(f) } }
+        add_label(mut labels, f, elements[index.to_u64()], .Serializer)
+    }
+    let kept: Vec<FieldName> = []
+    for l in move labels { if !bad.contains(l.field) { kept.push(l) } }
+    .Some(Claim { target: class, full: full.clone(), labels: move kept })
+}
+
+/// The name that the serializer of `c` gives it, if the class's own code leads there: a constructor that takes the bit
+/// mask of the fields it got asks the serializer for its descriptor, and the companion's `serializer()` returns it.
+priv fn linked_claim(a: Apk, c: ClassRef, own: [Claim]) -> Option<Claim> {
+    for claim in own { if claim.target == c { return .Some(claim.clone()) } }
+    let v = a.dex(c)
+    let members = v.members(a.class(c)) catch { dex.Bad { .. } => return .None }
+    let links: Vec<ClassRef> = []
+    for m in members.direct_methods {
+        let id = v.method(m.id)
+        if m.code == 0 || !std.bytes.eq(v.string_bytes(id.name), b"<init>") { continue }
+        let params = v.params(id.proto)
+        if params.len() > 0 && std.bytes.eq(v.type_bytes(params[0]), b"I") { static_owners(a, c, m.code, mut links) }
+    }
+    for f in members.static_fields {
+        if links.len() >= MAX_SERIALIZER_LINKS { break }
+        let .Some(companion) = first_definition(a, v.type_bytes(v.field(f.id).ty)) else { continue }
+        if companion == c { continue }
+        let methods: Vec<view.Member> = []
+        methods_into(a.dex(companion), companion.index, mut methods) catch { dex.Bad { .. } => continue }
+        for m in methods {
+            if m.code == 0 || a.dex(companion).params(a.dex(companion).method(m.id).proto).len() > 0 { continue }
+            static_owners(a, companion, m.code, mut links)
+        }
+    }
+    for link in links { if serializer_claim(a, link) is .Some(claim) { if claim.target == c { return .Some(claim.clone()) } } }
+    .None
+}
+
+/// Adds the other classes whose static fields a small body reads.
+priv fn static_owners(a: Apk, c: ClassRef, off: u32, mut out: Vec<ClassRef>) {
+    let v = a.dex(c)
+    let code = v.code(off) catch { dex.Bad { .. } => return }
+    let d = v.data.view_of()
+    let left = std.num.min(code.units.to_u64(), 2000)
+    let at = code.insns
+    while left > 0 && out.len() < MAX_SERIALIZER_LINKS {
+        let units = units_at(d, at, left)
+        if units == 0 { return }
+        if d[at] == 0x62 {
+            let class = v.field(ref_at(d, at, REF_FIELD).to_u32()).class
+            if class != a.class(c).ty { if first_definition(a, v.type_bytes(class)) is .Some(owner) { if !out.contains(owner) { out.push(owner) } } }
+        }
+        at = at + units * 2
+        left = left - units
+    }
+}
+
+/// What a generated serializer says about its class, from its class initializer alone.
+priv fn serializer_claim(a: Apk, c: ClassRef) -> Option<Claim> {
+    let v = a.dex(c)
+    let members = v.members(a.class(c)) catch { dex.Bad { .. } => return .None }
+    let found: Vec<Seen> = []
+    let late = LateChecks.new()
+    for m in members.direct_methods {
+        if m.code == 0 || !std.bytes.eq(v.string_bytes(v.method(m.id).name), b"<clinit>") { continue }
+        if worth_watching(a, c, m.code, mut late) { watch_body(a, c, m, [], mut found) }
+    }
+    let out = Evidence.new(c)
+    use_seen(a, c, members, found, mut out)
+    let .Some(full) = out.serializes else { return .None }
+    for claim in out.claims { if claim.full == full { return .Some(claim.clone()) } }
+    .None
+}

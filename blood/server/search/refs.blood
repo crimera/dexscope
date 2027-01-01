@@ -1,0 +1,508 @@
+// Copyright (C) 2026 Reseam contributors, AGPL-3.0-or-later.
+namespace server
+
+/// What the scans need to know about each opcode byte: its units in the low three bits, the pool it
+/// refers to in the next three (`REF_*`), then whether dexlib2's API 20 table frames it differently
+/// from modern DEX, and whether it has a literal.
+priv const OPS: [u8; 256] = [
+    0x01, 0x01, 0x02, 0x03, 0x01, 0x02, 0x03, 0x01, 0x02, 0x03, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+    0x01, 0x01, 0x81, 0x82, 0x83, 0x82, 0x82, 0x83, 0x85, 0x82, 0x0a, 0x13, 0x1a, 0x01, 0x01, 0x1a,
+    0x1a, 0x01, 0x1a, 0x1a, 0x1b, 0x1b, 0x03, 0x01, 0x01, 0x02, 0x03, 0x03, 0x03, 0x02, 0x02, 0x02,
+    0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x41, 0x41,
+    0x41, 0x41, 0x41, 0x41, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02,
+    0x02, 0x02, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22,
+    0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x2b, 0x2b,
+    0x2b, 0x2b, 0x2b, 0x41, 0x2b, 0x2b, 0x2b, 0x2b, 0x2b, 0x41, 0x41, 0x01, 0x01, 0x01, 0x01, 0x01,
+    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+    0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02,
+    0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02,
+    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+    0x82, 0x82, 0x82, 0x82, 0x82, 0x82, 0x82, 0x82, 0x82, 0x82, 0x82, 0x82, 0x82, 0x82, 0x82, 0x82,
+    0x82, 0x82, 0x82, 0x62, 0x62, 0x62, 0x62, 0x62, 0x62, 0x62, 0x62, 0x62, 0x41, 0x42, 0x43, 0x43,
+    0x6b, 0x41, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x43, 0x43, 0x2c, 0x2c, 0x03, 0x03, 0x02, 0x02,
+]
+
+pub const REF_STRING: u8 = 1
+pub const REF_JUMBO: u8 = 2
+pub const REF_TYPE: u8 = 3
+pub const REF_FIELD: u8 = 4
+pub const REF_METHOD: u8 = 5
+
+@inline
+pub fn op_ref(op: u8) -> u8 { (OPS[op.to_u64()] >> 3) & 7 }
+
+/// ODEX instructions and unknown bytes.
+@inline
+pub fn op_is_odd(op: u8) -> bool { (OPS[op.to_u64()] & 0x40) != 0 }
+
+@inline
+pub fn op_has_literal(op: u8) -> bool { OPS[op.to_u64()] >= 0x80 }
+
+/// The size of the instruction at byte `at`, where `left` units of code remain. Zero when it is cut off.
+@inline
+pub fn units_at(d: [u8], at: u64, left: u64) -> u64 {
+    let unit = std.bytes.load_u16_le(d, at)
+    let units = if unit == 0x0100 || unit == 0x0200 || unit == 0x0300 {
+        payload_units(d, at, left)
+    } else {
+        (OPS[(unit & 0xff).to_u64()] & 7).to_u64()
+    }
+    if units > left { 0 } else { units }
+}
+
+@cold
+priv fn payload_units(d: [u8], at: u64, left: u64) -> u64 {
+    let unit = std.bytes.load_u16_le(d, at)
+    if left < 2 || (unit == 0x0300 && left < 4) { return 0 }
+    let count = std.bytes.load_u16_le(d, at + 2).to_u64()
+    if unit == 0x0100 { return 4 + count * 2 }
+    if unit == 0x0200 { return 2 + count * 4 }
+    4 + (count * std.bytes.load_u32_le(d, at + 4).to_u64() + 1) / 2
+}
+
+/// Appends the methods a class defines, direct ones first.
+pub fn methods_into(v: view.Dex, class: u32, mut out: Vec<view.Member>) -> () fails { dex.Bad } {
+    let off = v.class(class).data
+    if off == 0 { return }
+    let d = v.data.view_of()
+    let at = off.to_u64()
+    let fields = dex.get_uleb(d, mut at)?.to_u64() + dex.get_uleb(d, mut at)?.to_u64()
+    let directs = dex.get_uleb(d, mut at)?
+    let virtuals = dex.get_uleb(d, mut at)?
+    for _ in 0..fields {
+        let _ = dex.get_uleb(d, mut at)?
+        let _ = dex.get_uleb(d, mut at)?
+    }
+    for count in [directs, virtuals] {
+        let id: u64 = 0
+        for _ in 0..count {
+            id = id + dex.get_uleb(d, mut at)?.to_u64()
+            if id >= v.method_count.to_u64() { fail dex.Bad { at, what: "method index out of range" } }
+            let flags = dex.get_uleb(d, mut at)?
+            out.push(view.Member { id: id.to_u32(), flags, code: dex.get_uleb(d, mut at)? })
+        }
+    }
+}
+
+/// The methods of one DEX file that use each method, field, string, and type. A method is named by its
+/// slot: its position when the classes are listed in file order.
+pub struct DexRefs {
+    /// The first slot of each class, and the slot count.
+    priv first: Vec<u32>,
+    /// Where the users of each key end in `slots`. Keys number methods, fields, strings, then types.
+    priv ends: Vec<u32>,
+    priv slots: Vec<u16>,
+    /// Some method holds an odd opcode, see `op_is_odd`.
+    pub odd: bool,
+    /// The method table can be searched by class, see `searchable_methods`.
+    pub searchable: bool,
+    /// Why reference searches must not use the file. The index still covers what could be read.
+    pub problem: Option<str>,
+}
+
+@derive(Copy)
+priv struct Keys { fields: u64, strings: u64, types: u64, end: u64 }
+
+priv fn keys_of(v: view.Dex) -> Keys {
+    let fields = v.method_count.to_u64()
+    let strings = fields + v.field_count.to_u64()
+    let types = strings + v.string_count.to_u64()
+    Keys { fields, strings, types, end: types + v.type_count.to_u64() }
+}
+
+/// The key of a reference, or `end` when its index is outside the pool.
+@inline
+priv fn key_of(k: Keys, kind: u8, index: u64) -> u64 {
+    if kind == REF_METHOD { return if index < k.fields { index } else { k.end } }
+    let (from, to) = if kind == REF_FIELD { (k.fields, k.strings) } else if kind == REF_TYPE { (k.types, k.end) } else { (k.strings, k.types) }
+    if from + index < to { from + index } else { k.end }
+}
+
+priv const NO_SLOT: u32 = 0xffffffff
+
+pub fn index_refs(v: view.Dex) -> DexRefs {
+    let out = DexRefs {
+        first: Vec.with_capacity<u32>(v.class_count.to_u64() + 1), ends: [], slots: [], odd: false,
+        searchable: searchable_methods(v), problem: .None,
+    }
+    fill_refs(v, mut out) catch { dex.Bad { what, .. } => { out.problem = .Some(what) } }
+    out
+}
+
+/// Whether types are in the order of their descriptors and methods in the order of their classes, as the
+/// format wants. A damaged file may have them in any order, repeat a type, or have an arrow in a
+/// descriptor, so that a method's text does not tell where its class ends.
+priv fn searchable_methods(v: view.Dex) -> bool {
+    let last: [u8] = v.data.view_of()[0..0]
+    for i in 0..v.type_count {
+        let name = v.type_bytes(i)
+        if i > 0 && dex.cmp_mutf8(last, name) != .Less { return false }
+        if std.bytes.find_byte(name, 0, name.len(), '>') < name.len() { return false }
+        last = name
+    }
+    let class: u32 = 0
+    for i in 0..v.method_count {
+        let next = v.method(i).class
+        if next < class || next >= v.type_count { return false }
+        class = next
+    }
+    true
+}
+
+/// Walks the code twice, to count and then to place, so that nothing larger than the result is kept.
+priv fn fill_refs(v: view.Dex, mut out: DexRefs) -> () fails { dex.Bad } {
+    let keys = keys_of(v)
+    let methods: Vec<view.Member> = Vec.with_capacity<view.Member>(v.method_count.to_u64())
+    for class in 0..v.class_count {
+        out.first.push(methods.len().to_u32())
+        methods_into(v, class, mut methods)?
+        if methods.len() > 0x10000 { fail dex.Bad { at: 0, what: "a DEX defines more than 65536 methods" } }
+    }
+    out.first.push(methods.len().to_u32())
+    out.ends = Vec.filled<u32>(keys.end, 0)
+    let last = Vec.filled<u32>(keys.end, NO_SLOT)
+    for slot in 0..methods.len() {
+        if methods[slot].code == 0 { continue }
+        if count_body(v, v.code(methods[slot].code)?, keys, slot.to_u32(), mut last, mut out.ends, mut out.problem) { out.odd = true }
+    }
+    let total: u32 = 0
+    for key in 0..keys.end {
+        let n = out.ends[key]
+        out.ends[key] = total
+        total = total + n
+        last[key] = NO_SLOT
+    }
+    out.slots = Vec.filled<u16>(total.to_u64(), 0)
+    for slot in 0..methods.len() {
+        if methods[slot].code == 0 { continue }
+        place_body(v, v.code(methods[slot].code)?, keys, slot.to_u32(), mut last, mut out.ends, mut out.slots)
+    }
+}
+
+/// Counts each key a body uses once. Returns whether it holds an odd opcode. The problem is set when
+/// the body is cut off.
+priv fn count_body(
+    v: view.Dex, code: view.Code, keys: Keys, slot: u32, mut last: [u32], mut counts: [u32], mut problem: Option<str>,
+) -> bool {
+    let d = v.data.view_of()
+    let odd = false
+    let left = code.units.to_u64()
+    let at = code.insns
+    while left > 0 {
+        let units = units_at(d, at, left)
+        if units == 0 {
+            if problem.is_none() { problem = .Some(cut_off_text(d, at, left)) }
+            return odd
+        }
+        let op = d[at]
+        let bits = OPS[op.to_u64()]
+        if (bits & 0x40) != 0 || (op == 0 && d[at + 1] > 3) { odd = true }
+        let kind = (bits >> 3) & 7
+        if kind != 0 {
+            let key = key_of(keys, kind, ref_at(d, at, kind))
+            if key < counts.len() && last[key] != slot {
+                last[key] = slot
+                counts[key] = counts[key] + 1
+            }
+        }
+        at = at + units * 2
+        left = left - units
+    }
+    if odd && problem.is_none() { problem = modern_frame_problem(d, code) }
+    odd
+}
+
+priv fn cut_off_text(d: [u8], at: u64, left: u64) -> str {
+    let need = std.num.max(OPS[d[at].to_u64()] & 7, 2).to_u64() * 2
+    "truncated code item instruction at offset 0x${short_hex(at)}: need $need bytes, have ${left * 2}"
+}
+
+/// What is wrong when an odd body does not end where an instruction does for a reader without the ODEX
+/// instructions, which takes each for one unit. Reference searches refuse such a DEX file.
+priv fn modern_frame_problem(d: [u8], code: view.Code) -> Option<str> {
+    let left = code.units.to_u64()
+    let at = code.insns
+    while left > 0 {
+        let units: u64 = if op_is_odd(d[at]) { 1 } else { units_at(d, at, left) }
+        if units == 0 { return .Some(cut_off_text(d, at, left)) }
+        at = at + units * 2
+        left = left - units
+    }
+    .None
+}
+
+priv fn place_body(v: view.Dex, code: view.Code, keys: Keys, slot: u32, mut last: [u32], mut ends: [u32], mut slots: [u16]) {
+    let d = v.data.view_of()
+    let left = code.units.to_u64()
+    let at = code.insns
+    while left > 0 {
+        let units = units_at(d, at, left)
+        if units == 0 { return }
+        let kind = (OPS[d[at].to_u64()] >> 3) & 7
+        if kind != 0 {
+            let key = key_of(keys, kind, ref_at(d, at, kind))
+            if key < ends.len() && last[key] != slot {
+                last[key] = slot
+                slots[ends[key].to_u64()] = slot.to_u16()
+                ends[key] = ends[key] + 1
+            }
+        }
+        at = at + units * 2
+        left = left - units
+    }
+}
+
+/// The index operand of an instruction whose size was checked.
+@inline
+pub fn ref_at(d: [u8], at: u64, kind: u8) -> u64 {
+    if kind == REF_JUMBO { std.bytes.load_u32_le(d, at + 2).to_u64() } else { std.bytes.load_u16_le(d, at + 2).to_u64() }
+}
+
+/// The slots of the methods that use an entry of a pool, in order.
+pub fn DexRefs.users(r: DexRefs, v: view.Dex, kind: u8, index: u32) -> [u16] {
+    let keys = keys_of(v)
+    let key = key_of(keys, kind, index.to_u64())
+    if key >= r.ends.len() { return r.slots.view_of()[0..0] }
+    let from: u64 = if key == 0 { 0 } else { r.ends[key - 1].to_u64() }
+    r.slots.view_of()[from..r.ends[key].to_u64()]
+}
+
+/// The class a slot belongs to, and its position in the class.
+pub fn DexRefs.locate(r: DexRefs, slot: u32) -> (u32, u64) {
+    let lo: u64 = 0
+    let hi = r.first.len() - 1
+    // The last class that starts at or before the slot. Classes without methods share a start.
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if r.first[mid] <= slot { lo = mid } else { hi = mid }
+    }
+    (lo.to_u32(), (slot - r.first[lo]).to_u64())
+}
+
+pub fn DexRefs.first_slot(r: DexRefs, class: u32) -> u32 { r.first[class.to_u64()] }
+pub fn DexRefs.slot_count(r: DexRefs) -> u64 { r.first[r.first.len() - 1].to_u64() }
+
+/// A method found by slot.
+@derive(Copy)
+pub struct Found { pub class: u32, pub slot: u32, pub method: view.Member }
+
+/// The methods at sorted `slots`.
+pub fn DexRefs.methods(r: DexRefs, v: view.Dex, slots: [u16]) -> Vec<Found> {
+    let out: Vec<Found> = Vec.with_capacity<Found>(slots.len())
+    let members: Vec<view.Member> = []
+    let current: u32 = NO_SLOT
+    for i in 0..slots.len() {
+        let (class, position) = r.locate(slots[i].to_u32())
+        if class != current {
+            members.clear()
+            methods_into(v, class, mut members) catch { dex.Bad { .. } => {} }
+            current = class
+        }
+        if position < members.len() { out.push(Found { class, slot: slots[i].to_u32(), method: members[position] }) }
+    }
+    out
+}
+
+/// The indexes of every DEX file of an APK, in entry order.
+pub struct ApkRefs {
+    pub dexes: Vec<DexRefs>,
+    /// Per DEX file, where each class comes among all classes ordered by descriptor. Several definitions
+    /// of one class share a rank.
+    pub ranks: Vec<Vec<u32>>,
+    pub odd: bool,
+    pub problem: Option<str>,
+}
+
+pub fn index_apk_refs(a: Apk) -> ApkRefs needs { std.tasks.Tasks } {
+    let dexes = std.tasks.par_map_dynamic(a.entries, 1) { e => index_refs(e.dex) }
+    let out = ApkRefs { dexes: [], ranks: [], odd: false, problem: .None }
+    for e in a.entries { out.ranks.push(Vec.filled<u32>(e.dex.class_count.to_u64(), 0)) }
+    let rank: u32 = 0
+    for i in 0..a.sorted.len() {
+        let c = a.sorted[i]
+        if i > 0 && !std.bytes.eq(a.descriptor_bytes(a.sorted[i - 1]), a.descriptor_bytes(c)) { rank = i.to_u32() }
+        out.ranks[c.entry.to_u64()][c.index.to_u64()] = rank
+    }
+    for d in dexes {
+        if d.odd { out.odd = true }
+        if out.problem.is_none() { out.problem = d.problem.clone() }
+    }
+    out.dexes = move dexes
+    out
+}
+
+/// Runs `f` on the reference index of an APK. The index is made once and kept with the APK.
+pub fn Apk.with_refs<R>(a: Apk, f: (ApkRefs) -> R from { f }) -> R needs { std.tasks.Tasks } { a.refs.with({ => index_apk_refs(a) }, f) }
+
+/// An instruction that refers to a wanted pool entry or loads a wanted literal.
+@derive(Copy)
+pub struct Hit {
+    /// Which of the wanted things it is, by position.
+    pub group: u32,
+    /// Code units from the start of the body, and the instruction's position in it.
+    pub offset: u32,
+    pub index: u32,
+    pub op: u16,
+    /// For literals: the value, its width in bits, and the position within an array payload.
+    pub bits: u8,
+    pub seq: u32,
+    pub value: i64,
+}
+
+/// The literal of an instruction for which `op_has_literal` holds, widened to the value it loads.
+@inline
+pub fn literal_at(d: [u8], at: u64) -> i64 {
+    let op = d[at]
+    if op == 0x12 {
+        let n = (d[at + 1] >> 4).to_i64()
+        return if n >= 8 { n - 16 } else { n }
+    }
+    if op >= 0xd8 {
+        let n = d[at + 3].to_i64()
+        return if n >= 128 { n - 256 } else { n }
+    }
+    if op == 0x18 { return std.bytes.load_u64_le(d, at + 2).to_i64() }
+    if op == 0x14 || op == 0x17 { return std.bytes.load_u32_le(d, at + 2).to_i32().to_i64() }
+    let n = std.bytes.load_u16_le(d, at + 2)
+    if op == 0x19 { return (n.to_u64() << 48).to_i64() }
+    let wide = n.to_i16().to_i64()
+    if op == 0x15 { wide * 65536 } else { wide }
+}
+
+/// The position of `value` in a sorted list.
+@inline
+pub fn position_of(sorted: [i64], value: i64) -> Option<u64> {
+    if sorted.len() == 1 { return if sorted[0] == value { .Some(0) } else { .None } }
+    let lo: u64 = 0
+    let hi = sorted.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if sorted[mid] < value { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < sorted.len() && sorted[lo] == value { .Some(lo) } else { .None }
+}
+
+/// Appends the instructions of a body that load one of `values`, which are sorted, and the elements of
+/// array payloads that equal one.
+pub fn literal_hits(v: view.Dex, code: view.Code, values: [i64], mut out: Vec<Hit>) -> () fails { dex.Bad } {
+    let d = v.data.view_of()
+    let left = code.units.to_u64()
+    let at = code.insns
+    let index: u32 = 0
+    while left > 0 {
+        let units = units_at(d, at, left)
+        if units == 0 { fail dex.Bad { at, what: "truncated instruction" } }
+        let op = d[at]
+        if op_has_literal(op) {
+            let value = literal_at(d, at)
+            if position_of(values, value) is .Some(group) {
+                out.push(Hit {
+                    group: group.to_u32(), offset: ((at - code.insns) / 2).to_u32(), index, op: op.to_u16(),
+                    bits: if op >= 0x16 && op <= 0x19 { 64 } else { 32 }, seq: 0, value,
+                })
+            }
+        } else if op == 0 && d[at + 1] == 3 {
+            payload_hits(d, at, ((at - code.insns) / 2).to_u32(), index, values, mut out)
+        }
+        at = at + units * 2
+        left = left - units
+        index = index + 1
+    }
+}
+
+priv fn payload_hits(d: [u8], at: u64, offset: u32, index: u32, values: [i64], mut out: Vec<Hit>) {
+    let width = std.bytes.load_u16_le(d, at + 2).to_u64()
+    if width != 1 && width != 2 && width != 4 && width != 8 { return }
+    for i in 0..std.bytes.load_u32_le(d, at + 4) {
+        let p = at + 8 + i.to_u64() * width
+        let value: i64 = match width {
+            1 => d[p].to_i8().to_i64()
+            2 => std.bytes.load_u16_le(d, p).to_i16().to_i64()
+            4 => std.bytes.load_u32_le(d, p).to_i32().to_i64()
+            _ => std.bytes.load_u64_le(d, p).to_i64()
+        }
+        if position_of(values, value) is .Some(group) {
+            out.push(Hit { group: group.to_u32(), offset, index, op: 0x0300, bits: (width * 8).to_u8(), seq: i, value })
+        }
+    }
+}
+
+/// A wanted pool entry and the group its hits belong to.
+@derive(Copy)
+pub struct Wanted { pub id: u32, pub group: u32 }
+
+/// Appends the instructions of a body that refer to one of `wanted`, which is sorted by index.
+/// `kind` is a `REF_*`; for strings it covers both forms.
+pub fn ref_hits(v: view.Dex, code: view.Code, kind: u8, wanted: [Wanted], mut out: Vec<Hit>) -> () fails { dex.Bad } {
+    let d = v.data.view_of()
+    let left = code.units.to_u64()
+    let at = code.insns
+    let index: u32 = 0
+    while left > 0 {
+        let units = units_at(d, at, left)
+        if units == 0 { fail dex.Bad { at, what: "truncated instruction" } }
+        let op = d[at]
+        let k = op_ref(op)
+        if k != 0 && (k == kind || (kind == REF_STRING && k == REF_JUMBO)) {
+            let id = ref_at(d, at, k).to_u32()
+            if find_wanted(wanted, id) is .Some(group) {
+                out.push(Hit {
+                    group, offset: ((at - code.insns) / 2).to_u32(), index, op: op.to_u16(), bits: 0, seq: 0, value: id.to_i64(),
+                })
+            }
+        }
+        at = at + units * 2
+        left = left - units
+        index = index + 1
+    }
+}
+
+@inline
+priv fn find_wanted(wanted: [Wanted], id: u32) -> Option<u32> {
+    if wanted.len() == 1 { return if wanted[0].id == id { .Some(wanted[0].group) } else { .None } }
+    let lo: u64 = 0
+    let hi = wanted.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if wanted[mid].id < id { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < wanted.len() && wanted[lo].id == id { .Some(wanted[lo].group) } else { .None }
+}
+
+/// The methods that use any of `wanted`, in slot order.
+pub fn DexRefs.users_of_any(r: DexRefs, v: view.Dex, kind: u8, wanted: [Wanted]) -> Vec<Found> {
+    if wanted.len() == 1 { return r.methods(v, r.users(v, kind, wanted[0].id)) }
+    let used = Vec.filled<bool>(r.slot_count(), false)
+    let count: u64 = 0
+    for w in wanted {
+        for slot in r.users(v, kind, w.id) {
+            if !used[slot.to_u64()] {
+                used[slot.to_u64()] = true
+                count = count + 1
+            }
+        }
+    }
+    let slots: Vec<u16> = Vec.with_capacity<u16>(count)
+    for i in 0..used.len() { if used[i] { slots.push(i.to_u16()) } }
+    r.methods(v, slots)
+}
+
+/// A run of classes in one DEX file, as one task of a parallel scan.
+@derive(Copy)
+pub struct ClassRun { pub entry: u64, pub from: u32, pub to: u32 }
+
+/// Every class, in runs small enough to spread over the cores.
+pub fn class_runs(a: Apk) -> Vec<ClassRun> {
+    let out: Vec<ClassRun> = []
+    for entry in 0..a.entries.len() {
+        let count = a.entries[entry].dex.class_count
+        let from: u32 = 0
+        while from < count {
+            let to = std.num.min(from + 512, count)
+            out.push(ClassRun { entry, from, to })
+            from = to
+        }
+    }
+    out
+}

@@ -1,0 +1,397 @@
+// Copyright (C) 2026 Reseam contributors, AGPL-3.0-or-later.
+namespace server
+
+priv const DEFAULT_METHOD_LIMIT: i32 = 50
+priv const MAX_METHOD_LIMIT: i32 = 100
+/// Longest string shown in full, in UTF-16 units.
+priv const MAX_VALUE_UNITS: u64 = 4096
+
+/// A flag, and whether a class, a method, and a field can have it.
+priv struct ClassFlag { name: str, bit: u32, on: [bool; 3] }
+
+priv const ON_CLASS: u64 = 0
+priv const ON_METHOD: u64 = 1
+priv const ON_FIELD: u64 = 2
+
+/// In dexlib2's order.
+priv const CLASS_FLAGS: [ClassFlag; 19] = [
+    ClassFlag { name: "public", bit: 0x1, on: [true, true, true] },
+    ClassFlag { name: "private", bit: 0x2, on: [true, true, true] },
+    ClassFlag { name: "protected", bit: 0x4, on: [true, true, true] },
+    ClassFlag { name: "static", bit: 0x8, on: [true, true, true] },
+    ClassFlag { name: "final", bit: 0x10, on: [true, true, true] },
+    ClassFlag { name: "synchronized", bit: 0x20, on: [false, true, false] },
+    ClassFlag { name: "volatile", bit: 0x40, on: [false, false, true] },
+    ClassFlag { name: "bridge", bit: 0x40, on: [false, true, false] },
+    ClassFlag { name: "transient", bit: 0x80, on: [false, false, true] },
+    ClassFlag { name: "varargs", bit: 0x80, on: [false, true, false] },
+    ClassFlag { name: "native", bit: 0x100, on: [false, true, false] },
+    ClassFlag { name: "interface", bit: 0x200, on: [true, false, false] },
+    ClassFlag { name: "abstract", bit: 0x400, on: [true, true, false] },
+    ClassFlag { name: "strictfp", bit: 0x800, on: [false, true, false] },
+    ClassFlag { name: "synthetic", bit: 0x1000, on: [true, true, true] },
+    ClassFlag { name: "annotation", bit: 0x2000, on: [true, false, false] },
+    ClassFlag { name: "enum", bit: 0x4000, on: [true, false, true] },
+    ClassFlag { name: "constructor", bit: 0x10000, on: [false, true, false] },
+    ClassFlag { name: "declared-synchronized", bit: 0x20000, on: [false, true, false] },
+]
+
+priv fn class_flag_names(flags: u32, on: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in CLASS_FLAGS { if f.on[on] && flags & f.bit != 0 { out.push(f.name.clone()) } }
+    out
+}
+
+/// The flags, each followed by a space.
+priv fn class_flag_prefix(flags: u32, on: u64) -> str {
+    let out = ""
+    for f in CLASS_FLAGS {
+        if f.on[on] && flags & f.bit != 0 {
+            out.push(f.name)
+            out.push(" ")
+        }
+    }
+    out
+}
+
+priv struct ClassRequest { class: str, fields: bool, methods: bool, filter: Option<CompatRegex>, offset: i32, limit: i32 }
+
+/// One class declaration, its member lists, and one page of its methods.
+pub fn inspect_class(ctx: Ctx, args: Args) -> Answer needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+    let apk = args.required_string(["apk"])?
+    let class = smali_descriptor(args.required_string(["class_descriptor", "class", "descriptor"])?)
+    let fields = args.bool("include_fields", true)?
+    let methods = args.bool("include_methods", true)?
+    let filter = args.optional_string(["member_filter"])?
+    let offset = args.int("offset", 0)?
+    let limit = args.int("limit", DEFAULT_METHOD_LIMIT)?
+    check_class_descriptor(class)?
+    if offset < 0 {
+        fail failure("INVALID_ARGUMENT", "offset must be non-negative.", "Use a 0-based offset greater than or equal to zero.")
+    }
+    if limit < 1 || limit > MAX_METHOD_LIMIT {
+        fail failure(
+            "INVALID_ARGUMENT", "limit must be between 1 and $MAX_METHOD_LIMIT.",
+            "Use a limit in the documented range 1..$MAX_METHOD_LIMIT.",
+        )
+    }
+    let request = ClassRequest { class, fields, methods, filter: .None, offset, limit }
+    if filter is .Some(pattern) {
+        request.filter = .Some(
+            compile_or_invalid(pattern, false, "Correct the regular expression or use a plain member name substring.")?,
+        )
+    }
+    ctx.repo.with_apk(apk) { a => try class_answer(a, request, apk) }?
+}
+
+priv fn class_answer(a: Apk, r: ClassRequest, apk: str) -> Answer fails { Failure } {
+    let found = a.find(r.class)
+    if found.len() == 0 {
+        fail failure(
+            "CLASS_NOT_FOUND", "Class '${r.class}' was not found in APK '$apk'.",
+            "Check the package prefix and spelling, then use search_anchors with a known string, type, method, or resource ID to discover the exact class descriptor.",
+        )
+    }
+    if found.len() > 1 {
+        fail failure(
+            "CLASS_AMBIGUOUS", "Class '${r.class}' appears in multiple DEX entries in APK '$apk'.",
+            "Inspect APK packaging and use an APK with one unique definition for the requested class.",
+        )
+    }
+    class_page(a, found[0], r) catch {
+        dex.Bad { what, .. } => fail failure(
+            "DEX_PARSE_FAILED", "Could not inspect class '${r.class}' in APK '$apk': ${safe_message(what)}",
+            "Replace or re-obtain the APK, then retry inspection.",
+        )
+        _ => ?
+    }
+}
+
+/// `position` is the field's place among the static ones, or past them.
+priv struct FieldRow { position: u64, flags: u32, name: str, ty: str }
+priv struct MethodRow { signature: str, flags: u32, code: u32 }
+
+priv fn is_static_field(f: FieldRow) -> bool { f.flags & 0x8 != 0 }
+/// Static, private, and constructor methods.
+priv fn is_direct_method(flags: u32) -> bool { flags & 0x1000a != 0 }
+
+priv fn is_selected(filter: Option<CompatRegex>, name: str) -> bool { if filter is .Some(f) { f.is_match(name) } else { true } }
+
+priv fn class_page(a: Apk, class: ClassRef, r: ClassRequest) -> Answer fails { Failure, dex.Bad } {
+    let v = a.dex(class)
+    let c = a.class(class)
+    let members = v.members(c)?
+    let fields: Vec<FieldRow> = []
+    let statics = members.static_fields.len()
+    for i in 0..statics + members.instance_fields.len() {
+        let m = if i < statics { members.static_fields[i] } else { members.instance_fields[i - statics] }
+        let id = v.field(m.id)
+        let name = v.string(id.name)
+        if is_selected(r.filter, name) { fields.push(FieldRow { position: i, flags: m.flags, name, ty: v.type_text(id.ty) }) }
+    }
+    fields.sort_by { (x: FieldRow, y: FieldRow) -> std.Ordering =>
+        if is_static_field(x) != is_static_field(y) { return if is_static_field(x) { .Less } else { .Greater } }
+        if x.name != y.name { x.name.cmp(y.name) } else { x.ty.cmp(y.ty) }
+    }
+
+    let name = a.descriptor(class)
+    let flags = class_flag_names(c.flags, ON_CLASS)
+    let superclass = if c.super == dex.NO_INDEX || c.flags & 0x200 != 0 { Option.None<str> } else { Option.Some(v.type_text(c.super)) }
+    let source = if c.source == dex.NO_INDEX { Option.None<str> } else { Option.Some(v.string(c.source)) }
+    let interfaces: Vec<str> = []
+    for ty in v.type_list(c.interfaces) { interfaces.push(v.type_text(ty)) }
+    interfaces.sort()
+
+    let o = Obj.new()
+    o.text("class", name)
+    o.texts("access_flags", flags)
+    o.opt_text("superclass", superclass)
+    o.texts("interfaces", interfaces)
+    o.opt_text("source_file", source)
+    o.text("dex_entry", a.entry_name(class))
+    o.int("total_fields", fields.len().to_i64())
+    let text = "# class $name"
+    if !flags.is_empty() { text.push(" (${std.text.join(flags, " ")})") }
+    text.push("\n")
+    if superclass is .Some(s) { text.push("# super: $s\n") }
+    if !interfaces.is_empty() { text.push("# interfaces: ${std.text.join(interfaces, ", ")}\n") }
+    if source is .Some(s) { text.push("# source: $s\n") }
+    text.push("# dex: ${a.entry_name(class)}\n")
+
+    if r.fields {
+        let values = v.values(c.values)?
+        if values.len() > statics { fail dex.Bad { at: 0, what: "invalid static values: more values than static fields" } }
+        let lines: Vec<str> = []
+        for f in fields {
+            let line = "${class_flag_prefix(f.flags, ON_FIELD)}${f.name}:${f.ty}"
+            if is_static_field(f) && f.position < values.len() {
+                if class_value(v, values[f.position])? is .Some(value) { line.push(" = $value") }
+            }
+            lines.push(line)
+        }
+        push_lines(mut text, "[fields]\n", lines)
+        o.texts("fields", lines)
+    }
+    if r.methods {
+        let rows: Vec<MethodRow> = []
+        for i in 0..members.direct_methods.len() + members.virtual_methods.len() {
+            let directs = members.direct_methods.len()
+            let m = if i < directs { members.direct_methods[i] } else { members.virtual_methods[i - directs] }
+            if is_selected(r.filter, v.string(v.method(m.id).name)) {
+                rows.push(MethodRow { signature: v.signature(m.id), flags: m.flags, code: m.code })
+            }
+        }
+        rows.sort_by { (x: MethodRow, y: MethodRow) -> std.Ordering =>
+            if is_direct_method(x.flags) != is_direct_method(y.flags) { return if is_direct_method(x.flags) { .Less } else { .Greater } }
+            x.signature.cmp(y.signature)
+        }
+        let total = rows.len()
+        let start = std.num.min(r.offset.to_u64(), total)
+        let next = r.offset.to_i64() + r.limit.to_i64()
+        if start < total && next > 2147483647 {
+            fail failure(
+                "INVALID_ARGUMENT", "method pagination offset overflowed the supported integer range.", "Use a smaller offset.",
+            )
+        }
+        let end = if start == total { total } else { std.num.min(next.to_u64(), total) }
+        let lines: Vec<str> = []
+        let insns: Vec<u16> = []
+        for row in rows[start..end] {
+            lines.push("${class_flag_prefix(row.flags, ON_METHOD)}${row.signature} ${method_status(v, row, mut insns)?}")
+        }
+        push_lines(mut text, "[methods]\n", lines)
+        o.texts("methods", lines)
+        let page = Obj.new()
+        page.int("total_methods", total.to_i64())
+        page.int("offset", r.offset.to_i64())
+        page.int("limit", r.limit.to_i64())
+        page.bool("has_more", end < total)
+        page.opt_int("next_offset", if end < total { .Some(next) } else { .None })
+        o.json("pagination", page.done())
+        if end < total { text.push("# next_offset: $next\n") }
+    }
+    Answer { json: o.done(), text: trim_newline(text) }
+}
+
+priv fn push_lines(mut text: str, title: str, lines: [str]) {
+    text.push(title)
+    for line in lines {
+        text.push("  ")
+        text.push(line)
+        text.push("\n")
+    }
+}
+
+/// What follows a method's signature.
+priv fn method_status(v: view.Dex, row: MethodRow, mut insns: Vec<u16>) -> str fails { dex.Bad } {
+    match row.flags & 0x500 {
+        0x500 => return "[abstract, native]"
+        0x400 => return "[abstract]"
+        0x100 => return "[native]"
+        _ => {}
+    }
+    if row.code == 0 { return "[no implementation]" }
+    let code = v.code(row.code)?
+    v.insns_into(code, mut insns)
+    let count: u64 = 0
+    let at: u64 = 0
+    while at < insns.len() {
+        at = at + dexlib2_units(insns, at)
+        count = count + 1
+    }
+    if at > insns.len() { fail dex.Bad { at: code.insns, what: "invalid code item: the last instruction is truncated" } }
+    "[registers: ${code.registers}, instructions: $count]"
+}
+
+/// The units dexlib2 gives the instruction at `at`, past the end of the code when it is cut off.
+/// Unlike `dex.insn_units` this counts ODEX instructions by their old widths.
+priv fn dexlib2_units(insns: [u16], at: u64) -> u64 {
+    let unit = insns[at]
+    let past = insns.len() - at + 1
+    let .Some(info) = dexlib2_opcode_info(if unit & 0xff == 0 { unit } else { unit & 0xff }) else { return 1 }
+    match info.format {
+        .PackedSwitchPayload => if past < 3 { past } else { 4 + insns[at + 1].to_u64() * 2 }
+        .SparseSwitchPayload => if past < 3 { past } else { 2 + insns[at + 1].to_u64() * 4 }
+        .ArrayPayload => {
+            if past < 3 { return past }
+            if insns[at + 1] == 0 { return 4 }
+            if past < 5 { return past }
+            4 + (insns[at + 1].to_u64() * (insns[at + 2].to_u64() | (insns[at + 3].to_u64() << 16)) + 1) / 2
+        }
+        _ => info.format.width()
+    }
+}
+
+/// The text after `=`, or none for null.
+priv fn class_value(v: view.Dex, value: view.Value) -> Option<str> fails { Failure } {
+    .Some(match value {
+        .Null => return .None
+        .Boolean { value } => "$value"
+        .Byte { value } | .Short { value } | .Int { value } => "$value"
+        .Long { value } => "${value}L"
+        .Float { value } => float_value_text(value)
+        .Double { value } => double_value_text(value)
+        .Char { value } => {
+            // Kotlin's writer cannot encode a lone surrogate.
+            let shown = std.bytes.Bytes.new()
+            shown.push_scalar(if value >= 0xd800 && value < 0xe000 { 0xfffd } else { value })
+            "'${escape_value(std.bytes.Bytes.into_str_lossy(move shown))}'"
+        }
+        .String { index } => "\"${escape_value(bounded_value(v.string(index)))}\""
+        .Type { index } => bounded_value(v.type_text(index))
+        _ => {
+            let out = std.bytes.Bytes.new()
+            push_dexlib2_value(v, mut out, value)?
+            bounded_value(std.bytes.Bytes.into_str_lossy(move out))
+        }
+    })
+}
+
+/// A value inside an array or annotation, or a member reference, as dexlib2 formats it. Integers
+/// are the hex of their unsigned form.
+priv fn push_dexlib2_value(v: view.Dex, mut out: std.bytes.Bytes, value: view.Value) fails { Failure } {
+    match value {
+        .Boolean { value } => out.push_str(if value { "true" } else { "false" })
+        .Byte { value } => push_unsigned(mut out, value.to_u64() & 0xff)
+        .Char { value } => push_unsigned(mut out, value.to_u64())
+        .Short { value } => push_unsigned(mut out, value.to_u64() & 0xffff)
+        .Int { value } => push_unsigned(mut out, value.to_u64() & 0xffffffff)
+        .Long { value } => push_unsigned(mut out, value.to_u64())
+        .Float { value } => out.push_str(float_value_text(value))
+        .Double { value } => out.push_str(double_value_text(value))
+        .Annotation { annotation } => {
+            out.push_str("Annotation[")
+            push_raw(mut out, v.type_bytes(annotation.ty))
+            for e in annotation.elements {
+                out.push_str(", ")
+                push_raw(mut out, v.string_bytes(e.name))
+                out.push_byte('=')
+                push_dexlib2_value(v, mut out, e.value)?
+            }
+            out.push_byte(']')
+        }
+        .Array { items } => {
+            out.push_str("Array[")
+            for i in 0..items.len() {
+                if i > 0 { out.push_str(", ") }
+                push_dexlib2_value(v, mut out, items[i])?
+            }
+            out.push_byte(']')
+        }
+        .String { index } => push_smali_text(mut out, v.string_bytes(index))
+        .Field { index } => out.push_str(v.field_text(index))
+        .Enum { field } => out.push_str(v.field_text(field))
+        .Method { index } => out.push_str(v.method_text(index))
+        .Type { index } => push_raw(mut out, v.type_bytes(index))
+        .MethodType { proto } => out.push_str(v.proto_text(proto))
+        .MethodHandle { index } => smali_handle(v, mut out, index) catch {
+            dex.Bad { .. } => fail failure(
+                "DEX_PARSE_FAILED",
+                "Could not read an encoded value: invalid method handle: invalid method handle type ${v.handle(index).kind}",
+                "Replace or re-obtain the APK, then retry inspection.",
+            )
+        }
+        .Null => out.push_str("null")
+    }
+}
+
+priv fn push_unsigned(mut out: std.bytes.Bytes, value: u64) {
+    out.push_str("0x")
+    out.push_hex(value, 1, .Lower)
+}
+
+priv fn escape_value(text: str) -> str {
+    text.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+}
+
+/// Text over the limit keeps one unit less, for the ellipsis.
+priv fn bounded_value(text: str) -> str {
+    if text.len() <= MAX_VALUE_UNITS { return text.clone() }
+    let units: u64 = 0
+    let at: u64 = 0
+    let cut: u64 = 0
+    while at < text.len() {
+        let c = std.text.decode_char(text, at)
+        units = units + if c.len == 4 { 2 } else { 1 }
+        at = at + c.len
+        if units < MAX_VALUE_UNITS { cut = at }
+    }
+    if units <= MAX_VALUE_UNITS { text.clone() } else { "${text[0..cut]}\u{2026}" }
+}
+
+/// `/`-separated parts of letters, digits, `_`, and `$`.
+priv fn is_class_body(body: str) -> bool {
+    let fresh = true
+    for c in body.chars() {
+        let v: u32 = c
+        if v == '/' {
+            if fresh { return false }
+            fresh = true
+            continue
+        }
+        if !(std.text.is_alphanumeric(c) || v == '_' || v == '$') { return false }
+        fresh = false
+    }
+    !fresh
+}
+
+priv fn is_class_descriptor(d: str) -> bool {
+    d.len() > 2 && d.starts_with("L") && d.ends_with(";") && is_class_body(d[1..d.len() - 1])
+}
+
+priv fn check_class_descriptor(d: str) fails { Failure } {
+    if is_class_descriptor(d) { return }
+    let start: u64 = if d.starts_with("L") { 1 } else { 0 }
+    let end = if d.len() > start && d.ends_with(";") { d.len() - 1 } else { d.len() }
+    let body = d[start..end].clone().replace(".", "/")
+    if is_class_body(body) {
+        fail failure(
+            "INVALID_DESCRIPTOR", "Invalid class descriptor '$d'. Did you mean 'L$body;'?",
+            "Use 'L$body;', or use search_anchors to discover the exact canonical descriptor.",
+        )
+    }
+    fail failure(
+        "INVALID_DESCRIPTOR", "Invalid class descriptor '$d'. Expected canonical Dalvik form 'Lpackage/Class;'.",
+        "Use a descriptor such as Lcom/example/Renderer;, and use search_anchors to discover the exact class when the package is unknown.",
+    )
+}

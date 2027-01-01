@@ -1,0 +1,33 @@
+namespace server
+
+priv fn table() -> Handles {
+    Handles { ids: std.SecureMap.with_key<str, u64>(std.crypto.SipKey.from_bytes([7u8; 16])), next: 1, path: "/dev/null" }
+}
+
+test "members are tagged, not the types inside them" {
+    provide { std.sys.Host } {
+        let t = table()
+        let m = "Lm4/e;->h(Lcom/lumen/notes/model/Note;)V"
+        let next = "\nnext: inspect-method @1 | xref @1 --depth 3"
+        assert t.annotate("  caller $m at +4") == "  caller @1 $m at +4$next"
+        assert t.annotate("to pick $m: --called-by '$m'") == "to pick @1 $m: --called-by '$m'$next"
+        let once = t.annotate("$m\n$m")
+        assert once == "@1 $m\n@1 $m$next"
+        assert t.annotate(once) == once
+        assert t.annotate("$m\nnext: something").ends_with("next: something")
+        assert t.annotate("plain text\n") == "plain text\n"
+    }
+}
+
+test "fields and leading classes" {
+    provide { std.sys.Host } {
+        let t = table()
+        assert t.annotate("Lé/a-b$$c1;->f:[Lx/Y;") == "@1 Lé/a-b$$c1;->f:[Lx/Y;\nnext: xref @1 --kind field"
+        assert t.annotate("<clinit> Lq/R;-><clinit>()V").starts_with("<clinit> @2 Lq/R;-><clinit>()V")
+        let tree = "│ ├─ Lfoo/Bar; extends Lbaz/Qux;\nuses Lfoo/Z;"
+        assert t.annotate(tree) == "│ ├─ @3 Lfoo/Bar; extends Lbaz/Qux;\nuses Lfoo/Z;\nnext: inspect-class @3"
+        assert t.annotate("public final class Lfoo/Q; extends Lbaz/Qux;").starts_with("public final class @4 Lfoo/Q; ")
+        assert t.annotate("# class Lfoo/H; (public)").starts_with("# class @5 Lfoo/H;")
+        assert t.annotate("Lfoo/Bar;->x:I").starts_with("@6 Lfoo/Bar;->x:I")
+    }
+}

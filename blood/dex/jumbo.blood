@@ -1,0 +1,79 @@
+namespace dex
+
+/// The code with every `const-string` whose string no longer has a 16-bit index made
+/// `const-string/jumbo`, or none when there is no such instruction. Operands keep their old indices.
+priv fn widen_strings(code: Code, d: Dex, strings: [u32]) -> Option<Code> fails { Bad } {
+    let at: u64 = 0
+    let found = false
+    while at < code.insns.len() && !found {
+        let units = insn_units(code.insns, at)?
+        found = code.insns[at] & 0xff == 0x1a && moved(strings, code.insns[at + 1].to_u32())? > 0xffff
+        at = at + units
+    }
+    if !found { return .None }
+    let b = Body.decode(code)?
+    let i: u64 = 0
+    // Asking for the length settles the body, so gotos and payloads move after each step as they do
+    // in dexlib2. Widening everything first can leave a label on the other side of an alignment nop.
+    while i < b.len()? {
+        let units = b.units5(i)?
+        if units[0] & 0xff == 0x1a && moved(strings, units[1].to_u32())? > 0xffff {
+            b.replace_array(i, [(units[0] & 0xff00) | 0x1b, units[1], 0, 0, 0], 3)?
+        }
+        i = i + 1
+    }
+    let out = b.encode(d)?
+    if code.debug.len() > 0 { out.debug = move_debug(code.debug, starts(code.insns)?, moved_starts(b))? }
+    .Some(out)
+}
+
+/// Rewrites a `debug_info_item` for instructions that moved from `from` to `to`.
+priv fn move_debug(d: [u8], from: [u64], to: [u32]) -> Vec<u8> fails { Bad } {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    copy_uleb(d, mut at, mut out)?
+    let params = get_uleb(d, mut at)?
+    put_uleb(mut out, params)
+    for _ in 0..params { copy_uleb(d, mut at, mut out)? }
+    let old: u64 = 0
+    let new: u32 = 0
+    let index: u64 = 0
+    while true {
+        let op = get_u8(d, mut at)?
+        if op == 0 {
+            out.push(0)
+            return out
+        }
+        if op == 1 {
+            old = old + get_uleb(d, mut at)?.to_u64()
+            continue
+        }
+        if op == 2 {
+            out.push(op)
+            put_sleb(mut out, get_sleb(d, mut at)?)
+            continue
+        }
+        let special = op >= 0x0a
+        if special { old = old + ((op - 0x0a) / 15).to_u64() }
+        while index + 1 < from.len() && from[index + 1] <= old { index = index + 1 }
+        let target = if index < to.len() { to[index] } else { new }
+        let step = target - new
+        new = target
+        if special {
+            let line = (op - 0x0a) % 15
+            if step * 15 + line.to_u32() <= 0xf5 {
+                out.push(0x0a + line + (step * 15).to_u8())
+                continue
+            }
+            op = 0x0a + line
+        }
+        if step > 0 {
+            out.push(1)
+            put_uleb(mut out, step)
+        }
+        out.push(op)
+        let operands: u64 = if op == 3 { 3 } else if op == 4 { 4 } else if op == 5 || op == 6 || op == 9 { 1 } else { 0 }
+        for _ in 0..operands { copy_uleb(d, mut at, mut out)? }
+    }
+    out
+}

@@ -1,0 +1,128 @@
+namespace namesrt
+
+/// Prints the original names found in an APK, or measures and checks how they are found. Nothing of this is in the release.
+///
+/// - `namesrt table APK`: a `C` line for each class with a name and an `F` line for each field label
+/// - `namesrt time APK [COUNT]`: how long the table and single classes take
+/// - `namesrt same APK`: compares the answer for each single class with the table
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() < 2 {
+            std.sys.Stdio.eprintln("usage: namesrt table|time|same APK [COUNT]")
+            return 2
+        }
+        let repo = server.Repository.new(1, server.configured_limits())
+        let done = try repo.with_apk(args[1]) { a => .Ok(match args[0] {
+            "table" => a.with_names { t => table_text(a, t) }
+            "time" => times(a, if args.len() > 2 { std.num.parse_u64(args[2]) ?? 1000 } else { 1000 })
+            _ => differences(a)
+        }) }
+        repo.close()
+        match done {
+            .Ok(text) => { let _ = try std.sys.Stdio.write_out(text); 0 }
+            .Err(f) => { std.sys.Stdio.eprintln(f.message); 1 }
+        }
+    }
+}
+
+priv fn table_text(a: server.Apk, t: server.AppNames) -> str {
+    let out = ""
+    for i in 0..t.len() {
+        let r = t.row(i)
+        let class = a.descriptor(r.class)
+        if r.name is .Some(n) {
+            out.push("C\t$class\t${n.name}\t${n.full ?? "-"}\t${n.source.wire()}\t${n.confidence.wire()}\t${n.shared_by}\t${r.printed ?? "-"}\n")
+        } else if r.printed is .Some(printed) {
+            out.push("P\t$class\t$printed\n")
+        }
+        for f in r.fields {
+            out.push("F\t$class\t${a.dex(r.class).string(a.dex(r.class).field(f.field).name)}\t${f.label}\t${f.source.wire()}\n")
+        }
+    }
+    out
+}
+
+priv fn millis(from: u64, to: u64) -> str { "${(to - from) / 1000000}.${(to - from) / 100000 % 10} ms" }
+
+priv fn times(a: server.Apk, count: u64) -> str needs { std.sys.Clock, std.tasks.Tasks } {
+    let begin = std.sys.Clock.now()
+    let rows = a.with_names { t => t.len() }
+    let out = "table: ${millis(begin, std.sys.Clock.now())}, $rows rows\n"
+    let classes: Vec<server.ClassRef> = a.with_names { t =>
+        let named: Vec<server.ClassRef> = []
+        for i in 0..t.len() { if t.row(i).name.is_some() { named.push(t.class(i)) } }
+        named
+    }
+    for (what, list) in [("named class", classes.view_of()), ("any class", a.sorted.view_of())] {
+        let spent: Vec<u64> = []
+        let most = ""
+        let worst: u64 = 0
+        for i in 0..std.num.min(count, list.len()) {
+            let c = list[i * (list.len() / std.num.min(count, list.len()))]
+            let from = std.sys.Clock.now()
+            let n = a.class_names(c)
+            let took = std.sys.Clock.now() - from
+            spent.push(took)
+            if took > worst {
+                worst = took
+                most = a.descriptor(n.class)
+            }
+        }
+        spent.sort()
+        if spent.len() == 0 { continue }
+        let at = [spent[spent.len() / 2], spent[spent.len() * 99 / 100], worst]
+        out.push("$what: median ${at[0] / 1000} us, 99% ${at[1] / 1000} us, worst ${at[2] / 1000} us ($most)\n")
+    }
+    let from = std.sys.Clock.now()
+    let found = a.with_names { t => t.search("state").len() + t.find("State").len() }
+    out.push("two lookups: ${millis(from, std.sys.Clock.now())}, $found rows\n")
+    out
+}
+
+/// What one class's own answer says that the table's does not: nothing, or the reason. `less` counts what it leaves out.
+priv fn difference(a: server.Apk, t: server.AppNames, c: server.ClassRef, mut less: Vec<str>) -> Option<str> {
+    let one = a.class_names(c)
+    let .Some(row) = t.of(a, c) else {
+        return if one.name.is_some() || one.printed.is_some() || one.fields.len() > 0 { .Some("not in the table") } else { .None }
+    }
+    if one.name is .Some(n) {
+        let .Some(known) = row.name else { return .Some("name ${n.name} is not in the table") }
+        if n.name != known.name { return .Some("${n.name} and not ${known.name}") }
+        if n.full.is_some() && n.full != known.full { return .Some("full name ${n.full ?? ""}") }
+        if n.confidence != known.confidence && known.confidence != .High { return .Some("confidence") }
+        if n.full.is_none() && known.full.is_some() { less.push("full") }
+    } else if row.name.is_some() { less.push("name") }
+    if one.printed != row.printed { return .Some("printed") }
+    for i in 0..one.fields.len() {
+        if i >= row.fields.len() { return .Some("more labels") }
+        if one.fields[i].field != row.fields[i].field || one.fields[i].label != row.fields[i].label { return .Some("label ${one.fields[i].label}") }
+    }
+    if one.fields.len() < row.fields.len() { less.push("label") }
+    .None
+}
+
+priv fn differences(a: server.Apk) -> str needs { std.tasks.Tasks } {
+    a.with_names { t =>
+        let found = std.tasks.for_n_bounded(a.sorted.len(), 8) { i =>
+            let less: Vec<str> = []
+            let c = a.sorted[i]
+            // The table has the first definition of a class.
+            if i > 0 && a.descriptor(a.sorted[i - 1]) == a.descriptor(c) { return ("", less) }
+            let d = difference(a, t, c, mut less)
+            (if d is .Some(what) { "${a.descriptor(c)}: $what\n" } else { "" }, less)
+        }
+        let out = ""
+        let wrong: u64 = 0
+        let counts: Map<str, u64> = Map.new()
+        for (text, less) in found {
+            if text != "" { wrong = wrong + 1 }
+            if wrong <= 20 { out.push(text) }
+            for what in less { counts.insert(what.clone(), (counts.lookup(what) ?? 0) + 1) }
+        }
+        out.push("${a.sorted.len()} classes, $wrong differ; the single answer leaves out")
+        counts.for_each { what, n => out.push(" $n $what") }
+        out.push("\n")
+        out
+    }
+}

@@ -1,0 +1,362 @@
+namespace dexscope
+
+priv const DRY_RUN_VALUES: [str; 16] = [
+    "--class", "--name", "--return", "--param", "--string", "--access", "--opcode", "--call", "--field", "--literal",
+    "--filter", "--fingerprint", "--limit", "--apk", "--apks", "--called-by",
+]
+priv const DRY_RUN_FLAGS: [str; 2] = ["--table", "--explain"]
+priv const MAX_TOKENS: u64 = 256
+priv const MAX_TOKEN_LENGTH: u64 = 16384
+priv const MAX_FINGERPRINT_BYTES: u64 = 524288
+priv const MAX_FINGERPRINT_DEPTH: u64 = 32
+
+priv fn utf16_len(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b & 0xc0) != 0x80 { n = n + if b >= 0xf0 { 2 } else { 1 } }
+    }
+    n
+}
+
+priv fn check_token_limits(tokens: [str]) -> () fails { Fail } {
+    if tokens.len() > MAX_TOKENS { fail bad("too many command-line arguments") }
+    for t in tokens {
+        if utf16_len(t) > MAX_TOKEN_LENGTH { fail bad("a command-line argument exceeds $MAX_TOKEN_LENGTH characters") }
+    }
+}
+
+priv struct Scanned { name: str, value: Option<str> }
+
+/// The options in command-line order.
+priv fn scan(tokens: [str]) -> Vec<Scanned> {
+    let found: Vec<Scanned> = []
+    let i: u64 = 0
+    while i < tokens.len() {
+        let token = tokens[i].clone()
+        i = i + 1
+        if token == "--" { break }
+        if token == "-" || !token.starts_with("-") { continue }
+        let equals = index_of(token, "=")
+        let name = if equals is .Some(at) { token[0..at].clone() } else { token.clone() }
+        if listed(DRY_RUN_FLAGS, name) {
+            found.push(Scanned { name, value: .None })
+        } else if listed(DRY_RUN_VALUES, name) {
+            if equals is .Some(at) {
+                found.push(Scanned { name, value: .Some(token[at + 1..token.len()].clone()) })
+            } else {
+                found.push(Scanned { name, value: .Some(if i < tokens.len() { tokens[i].clone() } else { "" }) })
+                i = i + 1
+            }
+        }
+    }
+    found
+}
+
+priv fn once(name: str) -> Fail { Fail { message: "option '$name' may only be provided once" } }
+
+priv fn reject_repeated_flag(tokens: [str], name: str) -> () fails { Fail } {
+    let count: u64 = 0
+    for s in scan(tokens) { if s.name == name && s.value.is_none() { count = count + 1 } }
+    if count > 1 { fail once(name) }
+}
+
+priv fn single(o: Options, name: str) -> Option<str> fails { Fail } {
+    if o.all(name).len() > 1 { fail once(name) }
+    o.value(name)
+}
+
+priv fn comma_values(o: Options, option: str) -> Vec<str> fails { Fail } {
+    let out: Vec<str> = []
+    let values = o.all(option)
+    for i in 0..values.len() {
+        for part in values[i].split(",") {
+            let part = part.trim()
+            if part == "" { fail bad("$option[$i] contains an empty comma-separated value") }
+            out.push(part)
+        }
+    }
+    out
+}
+
+/// `L` is any object. Wildcards are for parameters only, and never inside an array.
+priv fn fingerprint_type(raw: str, wildcards: bool) -> str fails { Fail } {
+    let value = raw.trim()
+    if value == "L" { return value }
+    if value == "*" || value == "?" {
+        if wildcards { return value }
+        fail bad("return type '$value' is not a supported return wildcard; use L for any object")
+    }
+    if value.starts_with("[") {
+        let element = fingerprint_type(value[1..value.len()].clone(), false)?
+        return "[$element"
+    }
+    class_descriptor(value)
+}
+
+/// A trailing `/`, `.`, or `/*` makes a package prefix.
+priv fn class_selector(raw: str) -> str {
+    let value = raw.trim()
+    if value.ends_with("/") || value.ends_with(".") || value.ends_with("/*") {
+        let body = without_prefix(without_suffix(value, "*"), "L").replace(".", "/")
+        return "L${trim_byte(body, '/')}/"
+    }
+    class_descriptor(value)
+}
+
+priv struct Limit { value: i64, warning: Option<str> }
+
+priv fn clamped_limit(value: str, option: str) -> Limit fails { Fail } {
+    let hex = has_hex_prefix(value)
+    let parsed = if hex { parse_int(value[2..value.len()].clone(), 16) } else { parse_int(value, 10) }
+    let n = parsed ?? std.i64.MAX
+    if n > 2147483647 || n < -2147483648 { fail bad("$option must be an integer") }
+    let bounded = std.num.clamp(n, 1, 100)
+    Limit { value: bounded, warning: if bounded == n { .None } else { .Some("dexscope: $option $n is outside 1..100; using $bounded") } }
+}
+
+priv fn wire_key(raw: str) -> Option<str> {
+    match std.text.lower(raw.trim()) {
+        "opcode" => .Some("opcode"),
+        "string" => .Some("string"),
+        "literal" => .Some("literal"),
+        "call" | "method_call" | "methodcall" => .Some("method_call"),
+        "field" | "field_access" | "fieldaccess" => .Some("field_access"),
+        "location" => .Some("location"),
+        _ => .None,
+    }
+}
+
+priv fn has_match(filter: Args) -> bool {
+    for key in filter.keys { if key != "location" { return true } }
+    false
+}
+
+/// A comma separates properties only before a known `key=`.
+priv fn split_properties(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..raw.len() {
+        if raw.byte(i) != ',' { continue }
+        let rest = raw[i + 1..raw.len()].clone()
+        if index_of(rest, "=") is .Some(at) {
+            if at > 0 && wire_key(rest[0..at].clone()).is_some() {
+                out.push(raw[start..i].clone())
+                start = i + 1
+            }
+        }
+    }
+    out.push(raw[start..raw.len()].clone())
+    out
+}
+
+priv fn filter_expression(raw: str) -> str fails { Fail } {
+    if raw.trim() == "" { fail bad("--filter requires comma-separated key=value properties") }
+    let filter = Args.new()
+    for property in split_properties(raw) {
+        let at = index_of(property, "=") ?? 0
+        if at == 0 { fail bad("--filter property '$property' must use key=value syntax") }
+        let key = std.text.lower(property[0..at].clone().trim())
+        let value = property[at + 1..property.len()].clone().trim()
+        if value == "" { fail bad("--filter property '$key' must have a value") }
+        let .Some(wire) = wire_key(key) else { fail bad("unsupported --filter property '$key'") }
+        if filter.find(wire).is_some() { fail bad("--filter contains duplicate '$key'") }
+        filter.text(wire, value)
+    }
+    if !has_match(filter) { fail bad("--filter must define opcode, string, literal, call, or field") }
+    filter.encode()
+}
+
+priv fn one_property(key: str, value: str) -> str {
+    let a = Args.new()
+    a.text(key, value)
+    a.encode()
+}
+
+priv fn encoded_list(items: Vec<str>) -> str { "[${std.text.join(items, ",")}]" }
+
+priv fn filter_objects(tokens: [str]) -> Vec<str> fails { Fail } {
+    let out: Vec<str> = []
+    for s in scan(tokens) {
+        let .Some(value) = s.value.clone() else { continue }
+        match s.name {
+            "--filter" => out.push(filter_expression(value)?),
+            "--opcode" => {
+                for opcode in value.split(",") {
+                    let opcode = opcode.trim()
+                    if opcode == "" { fail bad("--opcode contains an empty opcode") }
+                    out.push(one_property("opcode", opcode))
+                }
+            }
+            "--call" => out.push(one_property("method_call", value)),
+            "--field" => out.push(one_property("field_access", value)),
+            "--literal" => out.push(one_property("literal", value)),
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn fingerprint_args(tokens: [str], o: Options) -> Args needs { std.sys.Fs, std.sys.Stdio } fails { Fail } {
+    let args = Args.new()
+    if single(o, "--fingerprint")? is .Some(raw) { args = fingerprint_definition(raw)? }
+    if single(o, "--class")? is .Some(v) { args.text("defining_class", class_selector(v)) }
+    if single(o, "--name")? is .Some(v) { args.text("name", v) }
+    if single(o, "--return")? is .Some(v) { args.text("return_type", fingerprint_type(v, false)?) }
+    let parameters: Vec<str> = []
+    for p in comma_values(o, "--param")? { parameters.push(fingerprint_type(p, true)?) }
+    if parameters.len() > 0 { args.list("parameters", parameters) }
+    let strings = o.all("--string")
+    if strings.len() > 0 { args.list("strings", strings) }
+    let access = comma_values(o, "--access")?
+    if access.len() > 0 { args.list("access_flags", access) }
+    let filters = filter_objects(tokens)?
+    if filters.len() > 0 { args.json("filters", encoded_list(filters)) }
+    if single(o, "--limit")? is .Some(v) {
+        let limit = clamped_limit(v, "--limit")?
+        if limit.warning is .Some(w) { std.sys.Stdio.eprintln(w) }
+        args.int("limit", limit.value)
+    }
+    args.set_flag(o, "--table", "table")
+    let called_by = o.all("--called-by")
+    if called_by.len() > 0 { args.list("called_by", called_by) }
+    args.set_flag(o, "--explain", "explain")
+    args
+}
+
+/// A JSON object given inline, or the path of a file holding one.
+priv fn fingerprint_definition(raw: str) -> Args needs { std.sys.Fs } fails { Fail } {
+    let source = raw.trim()
+    if source == "" { fail bad("--fingerprint requires JSON or a JSON file path") }
+    let text = fingerprint_text(source)?
+    let root = std.json.Value.parse(text) catch { e => fail bad("--fingerprint is not valid JSON: $e") }
+    check_node(root, 0)?
+    let .Object { keys, values } = root else { fail bad("--fingerprint JSON must be an object") }
+    let out = Args.new()
+    for i in 0..keys.len() {
+        let key = keys[i].clone()
+        let name = match std.text.lower(key.trim()) {
+            "class" | "defining_class" | "definingclass" => "defining_class",
+            "name" => "name",
+            "return" | "return_type" | "returntype" => "return_type",
+            "access_flags" | "accessflags" => "access_flags",
+            "parameters" | "params" => "parameters",
+            "strings" => "strings",
+            "filters" => "filters",
+            _ => fail bad("unsupported --fingerprint property '$key'"),
+        }
+        if out.find(name).is_some() { fail bad("--fingerprint contains duplicate property '$key'") }
+        match name {
+            "defining_class" => out.text(name, class_selector(json_string(values[i], name)?)),
+            "name" => out.text(name, json_string(values[i], name)?),
+            "return_type" => out.text(name, fingerprint_type(json_string(values[i], name)?, false)?),
+            "parameters" => {
+                let types: Vec<str> = []
+                for p in json_strings(values[i], name)? { types.push(fingerprint_type(p, true)?) }
+                out.list(name, types)
+            }
+            "filters" => out.json(name, json_filters(values[i])?),
+            _ => out.list(name, json_strings(values[i], name)?),
+        }
+    }
+    out
+}
+
+priv fn json_string(node: std.json.Value, name: str) -> str fails { Fail } {
+    let .Some(text) = node.as_str() else { fail bad("--fingerprint.$name must be a string") }
+    text
+}
+
+priv fn json_strings(node: std.json.Value, name: str) -> Vec<str> fails { Fail } {
+    let .List { items } = node else { fail bad("--fingerprint.$name must be an array of strings") }
+    let out: Vec<str> = []
+    for i in 0..items.len() {
+        let text = items[i].as_str() ?? ""
+        if text.trim() == "" { fail bad("--fingerprint.$name[$i] must be a non-empty string") }
+        out.push(text)
+    }
+    out
+}
+
+priv fn json_filters(node: std.json.Value) -> str fails { Fail } {
+    let .List { items } = node else { fail bad("--fingerprint.filters must be an array of objects") }
+    let out: Vec<str> = []
+    for i in 0..items.len() {
+        let .Object { keys, values } = items[i] else { fail bad("--fingerprint.filters[$i] must be an object") }
+        let filter = Args.new()
+        for k in 0..keys.len() {
+            let key = keys[k].clone()
+            let .Some(wire) = wire_key(key) else { fail bad("unsupported --fingerprint.filters[$i] property '$key'") }
+            if filter.find(wire).is_some() { fail bad("--fingerprint.filters[$i] contains duplicate '$wire'") }
+            if wire == "literal" {
+                filter.json(wire, values[k].encode())
+            } else {
+                filter.text(wire, json_string(values[k], "filters[$i].$key")?)
+            }
+        }
+        if !has_match(filter) { fail bad("--fingerprint.filters[$i] must define a match property") }
+        out.push(filter.encode())
+    }
+    encoded_list(out)
+}
+
+/// Duplicate keys, nesting, string length, and field and item counts.
+priv fn check_node(node: std.json.Value, depth: u64) -> () fails { Fail } {
+    if (node.is_array() || node.is_object()) && depth >= MAX_FINGERPRINT_DEPTH {
+        fail bad("--fingerprint is not valid JSON: Document nesting depth (${depth + 1}) exceeds the maximum allowed ($MAX_FINGERPRINT_DEPTH, from `StreamReadConstraints.getMaxNestingDepth()`)")
+    }
+    match node {
+        .Str { value } => {
+            if utf16_len(value) > MAX_TOKEN_LENGTH { fail bad("--fingerprint string exceeds $MAX_TOKEN_LENGTH characters") }
+        }
+        .Object { keys, values } => {
+            if keys.len() > 128 { fail bad("--fingerprint object exceeds 128 fields") }
+            for i in 0..keys.len() {
+                for j in 0..i {
+                    if keys[i] == keys[j] { fail bad("--fingerprint is not valid JSON: Duplicate field '${keys[i]}'") }
+                }
+                check_node(values[i], depth + 1)?
+            }
+        }
+        .List { items } => {
+            if items.len() > 256 { fail bad("--fingerprint array exceeds 256 items") }
+            for i in 0..items.len() { check_node(items[i], depth + 1)? }
+        }
+        .Null | .Bool { .. } | .Number { .. } => {}
+    }
+}
+
+/// The inline source, or the contents of the fingerprint file it names.
+priv fn fingerprint_text(source: str) -> str needs { std.sys.Fs } fails { Fail } {
+    let path = absolute(source)?
+    if source.starts_with("{") || !(std.sys.Fs.exists(path) ?? false) { return source.clone() }
+    let resolved = regular_file(path) catch {
+        Fail { message } => fail bad("invalid --fingerprint JSON or file path: APK '$path' $message")
+    }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(resolved, MAX_FINGERPRINT_BYTES) catch {
+        std.sys.IoError { kind: .Invalid, .. } => fail bad("--fingerprint file exceeds $MAX_FINGERPRINT_BYTES bytes")
+        std.sys.IoError { kind, .. } => fail bad("could not read --fingerprint: ${kind.message()}")
+    }
+    std.text.from_utf8_lossy(raw)
+}
+
+/// Resolves top-level system links such as macOS `/tmp` and refuses every other link on the way. A
+/// failure's message continues a sentence that starts with the path.
+priv fn regular_file(path: str) -> str needs { std.sys.Fs } fails { Fail } {
+    let current = ""
+    let parts: Vec<str> = [p.clone() for p in path.split("/") if p != ""]
+    try {
+        for i in 0..parts.len() {
+            current = "$current/${parts[i]}"
+            if std.sys.Fs.stat(current)?.kind == .Symlink {
+                if i > 0 { fail bad("uses a symlinked path component and was rejected.") }
+                current = std.sys.Fs.resolve(current)?
+            }
+        }
+        if std.sys.Fs.stat(current)?.kind != .File { fail bad("was not found or is not a regular file.") }
+    } catch {
+        std.sys.IoError { .. } => fail bad("was not found or is not a regular file.")
+        Fail { message } => fail Fail { message }
+    }
+    current
+}

@@ -1,0 +1,321 @@
+namespace server
+
+// Lines up the members and the code of two classes that belong together, and tells which classes stand in the same places.
+
+/// A class of the old version in the same place as one of the new. `strong` means in a method with the same code.
+@derive(Copy)
+pub struct Vote { from: u32, to: u32, strong: bool, by: u32 }
+
+/// Both versions and which classes belong together so far. `forth` and `back` have `NONE` for the others.
+pub struct Pairing { old: Side, new: Side, forth: Vec<u32>, back: Vec<u32>, resources: (ResourceNames, ResourceNames), blind: bool, deadline: Deadline }
+
+/// Whether the time is up. Steps then end early, and whoever started them checks the time.
+pub fn Pairing.late(p: Pairing) -> bool needs { std.sys.Clock } { std.sys.Clock.now() >= p.deadline.at }
+
+/// What a task reuses.
+pub struct Scratch { x: MapBody, y: MapBody, votes: Vec<Vote> }
+
+pub fn Scratch.new() -> Scratch { Scratch { x: MapBody.new(), y: MapBody.new(), votes: [] } }
+
+/// Two methods by their position in their classes. `same` means that they have the same code.
+@derive(Copy)
+pub struct MethodPair { x: u32, y: u32, same: bool }
+
+/// The most work to line up two bodies.
+priv const MAX_ALIGN_CELLS: u64 = 250000
+
+/// What a class that a body refers to counts as: the pair it is in, else its package.
+pub fn Pairing.label(p: Pairing, class: u32, new: bool) -> u64 {
+    let c = class.to_u64()
+    if new { if p.back[c] != NONE { p.back[c].to_u64() } else { p.new.packages[c] } }
+    else if p.forth[c] != NONE { c } else { p.old.packages[c] }
+}
+
+pub fn Pairing.read(p: Pairing, a: Apk, class: u32, m: MapMethod, new: bool, mut into: MapBody) -> bool needs { std.sys.Clock } {
+    let s: view Side = if new { p.new } else { p.old }
+    let c = s.classes[class.to_u64()]
+    if m.code == 0 {
+        into.clear()
+        return true
+    }
+    if p.late() { return false }
+    let names: view ResourceNames = if new { p.resources.1 } else { p.resources.0 }
+    into.read(a.dex(c), s.pools[c.entry.to_u64()], m.code, names, p.blind)
+}
+
+/// The hash of a method with the classes it refers to.
+pub fn Pairing.method_color(p: Pairing, a: Apk, class: u32, m: MapMethod, new: bool, mut body: MapBody) -> u64 needs { std.sys.Clock } {
+    let h = m.hash
+    if p.read(a, class, m, new, mut body) { for r in body.refs { h = mix(h, p.label(r.class, new)) } }
+    let s: view Side = if new { p.new } else { p.old }
+    let c = s.classes[class.to_u64()]
+    body.clear()
+    body.refer_proto(s.pools[c.entry.to_u64()], a.dex(c).method(m.id).proto)
+    for r in body.refs { h = mix(h, p.label(r.class, new)) }
+    h
+}
+
+/// The hash of a class with the classes it refers to.
+pub fn Pairing.color(p: Pairing, a: Apk, class: u32, new: bool, mut body: MapBody) -> u64 needs { std.sys.Clock } {
+    let s: view Side = if new { p.new } else { p.old }
+    let c = s.classes[class.to_u64()]
+    let v = a.dex(c)
+    let pools: view MapPools = s.pools[c.entry.to_u64()]
+    let h = mix(s.shapes[class.to_u64()], s.packages[class.to_u64()])
+    for t in class_links(v, a.class(c)) { if pools.class(t) != NONE { h = mix(h, p.label(pools.class(t), new)) } }
+    for f in map_fields(v, a.class(c)) {
+        let ty = pools.class(v.field(f.id).ty)
+        if ty != NONE { h = plus(h, mix(field_shape(v, pools, f, p.blind), p.label(ty, new))) }
+    }
+    for m in s.class_methods(class) { h = plus(h, mix(p.method_color(a, class, m, new, mut body), 5)) }
+    h
+}
+
+/// The superclass, then the interfaces.
+priv fn class_links(v: view.Dex, class: view.Class) -> Vec<u32> {
+    let out: Vec<u32> = [class.super]
+    for i in map_interfaces(v, class) { out.push(i) }
+    out
+}
+
+@derive(Copy)
+priv struct Keyed { key: u64, at: u32 }
+
+priv fn sort_keyed(mut list: Vec<Keyed>) {
+    list.sort_by { (a: Keyed, b: Keyed) -> std.Ordering => if a.key != b.key { a.key.cmp(b.key) } else { a.at.cmp(b.at) } }
+}
+
+/// The items whose key is there once on both sides. They are marked in `done`.
+priv fn pair_unique(mut xs: Vec<Keyed>, mut ys: Vec<Keyed>, mut done: (Vec<bool>, Vec<bool>), same: bool, mut out: Vec<MethodPair>) {
+    sort_keyed(mut xs)
+    sort_keyed(mut ys)
+    let i: u64 = 0
+    let k: u64 = 0
+    while i < xs.len() && k < ys.len() {
+        if xs[i].key < ys[k].key {
+            i = i + 1
+            continue
+        }
+        if xs[i].key > ys[k].key {
+            k = k + 1
+            continue
+        }
+        let n: u64 = 1
+        while i + n < xs.len() && xs[i + n].key == xs[i].key { n = n + 1 }
+        let m: u64 = 1
+        while k + m < ys.len() && ys[k + m].key == ys[k].key { m = m + 1 }
+        if n == 1 && m == 1 {
+            done.0[xs[i].at.to_u64()] = true
+            done.1[ys[k].at.to_u64()] = true
+            out.push(MethodPair { x: xs[i].at, y: ys[k].at, same })
+        }
+        i = i + n
+        k = k + m
+    }
+}
+
+/// The methods of two classes that belong together. First those with the same code, then those whose signature occurs
+/// once among the rest.
+pub fn Pairing.pair_methods(p: Pairing, a: Apk, b: Apk, x: u32, y: u32, mut body: MapBody) -> Vec<MethodPair> needs { std.sys.Clock } {
+    let xs = p.old.class_methods(x)
+    let ys = p.new.class_methods(y)
+    let out: Vec<MethodPair> = []
+    let done = (Vec.filled<bool>(xs.len(), false), Vec.filled<bool>(ys.len(), false))
+    let (kx, ky) = open_methods(xs, ys, done, { (m: MapMethod) -> u64 => m.hash })
+    pair_unique(mut kx, mut ky, mut done, true, mut out)
+    if out.len() < xs.len() && out.len() < ys.len() {
+        // Several have the same code, so the classes they use decide.
+        let kx: Vec<Keyed> = []
+        let ky: Vec<Keyed> = []
+        let (hx, hy) = (twin_hashes(xs, done.0), twin_hashes(ys, done.1))
+        for i in 0..xs.len() {
+            if !done.0[i] && holds(hy, xs[i].hash) { kx.push(Keyed { key: p.method_color(a, x, xs[i], false, mut body), at: i.to_u32() }) }
+        }
+        for i in 0..ys.len() {
+            if !done.1[i] && holds(hx, ys[i].hash) { ky.push(Keyed { key: p.method_color(b, y, ys[i], true, mut body), at: i.to_u32() }) }
+        }
+        pair_unique(mut kx, mut ky, mut done, true, mut out)
+        // Methods that still look like others are left out, so that they are not taken for changed ones.
+        for i in 0..xs.len() { if holds(hy, xs[i].hash) { done.0[i] = true } }
+        for i in 0..ys.len() { if holds(hx, ys[i].hash) { done.1[i] = true } }
+        let (kx, ky) = open_methods(xs, ys, done, { (m: MapMethod) -> u64 => m.key })
+        pair_unique(mut kx, mut ky, mut done, false, mut out)
+    }
+    out
+}
+
+priv fn open_methods(xs: [MapMethod], ys: [MapMethod], done: (Vec<bool>, Vec<bool>), key: |MapMethod| -> u64 from {}) -> (Vec<Keyed>, Vec<Keyed>) {
+    let kx: Vec<Keyed> = []
+    let ky: Vec<Keyed> = []
+    for i in 0..xs.len() { if !done.0[i] { kx.push(Keyed { key: key(xs[i]), at: i.to_u32() }) } }
+    for i in 0..ys.len() { if !done.1[i] { ky.push(Keyed { key: key(ys[i]), at: i.to_u32() }) } }
+    (kx, ky)
+}
+
+priv fn twin_hashes(methods: [MapMethod], done: [bool]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..methods.len() { if !done[i] { out.push(methods[i].hash) } }
+    out.sort()
+    out
+}
+
+/// Votes for the classes in the same places of a pair.
+pub fn Pairing.collect(p: Pairing, a: Apk, b: Apk, x: u32, y: u32, mut s: Scratch) needs { std.sys.Clock } {
+    let (cx, cy) = (p.old.classes[x.to_u64()], p.new.classes[y.to_u64()])
+    let (vx, vy): (view view.Dex, view view.Dex) = (a.dex(cx), b.dex(cy))
+    let (px, py): (view MapPools, view MapPools) = (p.old.pools[cx.entry.to_u64()], p.new.pools[cy.entry.to_u64()])
+    let (lx, ly) = (class_links(vx, a.class(cx)), class_links(vy, b.class(cy)))
+    if lx.len() == ly.len() { for i in 0..lx.len() { if px.type_hash(lx[i]) == py.type_hash(ly[i]) { vote(mut s.votes, px.class(lx[i]), py.class(ly[i]), true) } } }
+    p.field_votes(a, b, x, y, mut s.votes)
+    for m in p.pair_methods(a, b, x, y, mut s.x) {
+        let (mx, my) = (p.old.class_methods(x)[m.x.to_u64()], p.new.class_methods(y)[m.y.to_u64()])
+        s.x.clear()
+        s.y.clear()
+        s.x.refer_proto(px, vx.method(mx.id).proto)
+        s.y.refer_proto(py, vy.method(my.id).proto)
+        for i in 0..std.num.min(s.x.refs.len(), s.y.refs.len()) { vote(mut s.votes, s.x.refs[i].class, s.y.refs[i].class, m.same) }
+        if !p.read(a, x, mx, false, mut s.x) || !p.read(b, y, my, true, mut s.y) { continue }
+        if m.same {
+            for i in 0..std.num.min(s.x.refs.len(), s.y.refs.len()) { vote(mut s.votes, s.x.refs[i].class, s.y.refs[i].class, true) }
+        } else {
+            line_up(s.x, s.y, mut s.votes)
+        }
+    }
+}
+
+priv fn vote(mut votes: Vec<Vote>, from: u32, to: u32, strong: bool) { if from != NONE && to != NONE && votes.len() < MAX_PAIR_VOTES { votes.push(Vote { from, to, strong, by: NONE }) } }
+
+/// The fields of two classes that belong together, by position in `map_fields`: with the same shape once in both, or all
+/// fields in order when their shapes are in the same order. `named` says whether their names may count.
+pub fn Pairing.pair_fields(p: Pairing, a: Apk, b: Apk, x: u32, y: u32) -> Vec<MethodPair> {
+    let (cx, cy) = (p.old.classes[x.to_u64()], p.new.classes[y.to_u64()])
+    let (fx, fy) = (map_fields(a.dex(cx), a.class(cx)), map_fields(b.dex(cy), b.class(cy)))
+    let out: Vec<MethodPair> = []
+    let kx: Vec<Keyed> = []
+    let ky: Vec<Keyed> = []
+    for i in 0..fx.len() { kx.push(Keyed { key: field_shape(a.dex(cx), p.old.pools[cx.entry.to_u64()], fx[i], p.blind), at: i.to_u32() }) }
+    for i in 0..fy.len() { ky.push(Keyed { key: field_shape(b.dex(cy), p.new.pools[cy.entry.to_u64()], fy[i], p.blind), at: i.to_u32() }) }
+    let equal = kx.len() == ky.len()
+    if equal { for i in 0..kx.len() { if kx[i].key != ky[i].key { equal = false } } }
+    if equal {
+        for i in 0..kx.len() { out.push(MethodPair { x: i.to_u32(), y: i.to_u32(), same: true }) }
+        return out
+    }
+    let done = (Vec.filled<bool>(fx.len(), false), Vec.filled<bool>(fy.len(), false))
+    pair_unique(mut kx, mut ky, mut done, false, mut out)
+    out
+}
+
+pub fn Pairing.field_votes(p: Pairing, a: Apk, b: Apk, x: u32, y: u32, mut votes: Vec<Vote>) {
+    let (cx, cy) = (p.old.classes[x.to_u64()], p.new.classes[y.to_u64()])
+    let (vx, vy): (view view.Dex, view view.Dex) = (a.dex(cx), b.dex(cy))
+    let (fx, fy) = (map_fields(vx, a.class(cx)), map_fields(vy, b.class(cy)))
+    for f in p.pair_fields(a, b, x, y) {
+        let (tx, ty) = (vx.field(fx[f.x.to_u64()].id).ty, vy.field(fy[f.y.to_u64()].id).ty)
+        vote(mut votes, p.old.pools[cx.entry.to_u64()].class(tx), p.new.pools[cy.entry.to_u64()].class(ty), false)
+    }
+}
+
+/// Votes for the classes in the tokens that two different bodies have in common, in order.
+priv fn line_up(x: MapBody, y: MapBody, mut votes: Vec<Vote>) {
+    let starts = (ref_starts(x), ref_starts(y))
+    for (i, k) in common_tokens(x.tokens, y.tokens) {
+        let (fx, tx) = (starts.0[i.to_u64()], starts.0[i.to_u64() + 1])
+        let (fy, ty) = (starts.1[k.to_u64()], starts.1[k.to_u64() + 1])
+        if tx - fx != ty - fy { continue }
+        for r in 0..tx - fx { vote(mut votes, x.refs[(fx + r).to_u64()].class, y.refs[(fy + r).to_u64()].class, false) }
+    }
+}
+
+/// Where the references of each token start, and the end.
+priv fn ref_starts(b: MapBody) -> Vec<u32> {
+    let out = Vec.filled<u32>(b.tokens.len() + 1, 0)
+    for r in b.refs { out[r.token.to_u64() + 1] = out[r.token.to_u64() + 1] + 1 }
+    for i in 1..out.len() { out[i] = out[i] + out[i - 1] }
+    out
+}
+
+/// Positions of the same tokens in both lists, in order: the longest common subsequence, or for long lists the common
+/// start and end.
+priv fn common_tokens(x: [u64], y: [u64]) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    let most = std.num.min(x.len(), y.len())
+    let head: u64 = 0
+    while head < most && x[head] == y[head] {
+        out.push((head.to_u32(), head.to_u32()))
+        head = head + 1
+    }
+    let tail: u64 = 0
+    while tail < most - head && x[x.len() - 1 - tail] == y[y.len() - 1 - tail] { tail = tail + 1 }
+    let n = x.len() - head - tail
+    let m = y.len() - head - tail
+    if n > 0 && m > 0 && n * m <= MAX_ALIGN_CELLS {
+        // `best` has the length of the longest common subsequence of the rest of both lists.
+        let wide = m + 1
+        let best = Vec.filled<u16>((n + 1) * wide, 0)
+        for i in 0..n {
+            let r = n - 1 - i
+            for k in 0..m {
+                let c = m - 1 - k
+                best[r * wide + c] = if x[head + r] == y[head + c] { best[(r + 1) * wide + c + 1] + 1 } else { std.num.max(best[(r + 1) * wide + c], best[r * wide + c + 1]) }
+            }
+        }
+        let i: u64 = 0
+        let k: u64 = 0
+        while i < n && k < m {
+            if x[head + i] == y[head + k] {
+                out.push(((head + i).to_u32(), (head + k).to_u32()))
+                i = i + 1
+                k = k + 1
+            } else if best[(i + 1) * wide + k] >= best[i * wide + k + 1] { i = i + 1 } else { k = k + 1 }
+        }
+    }
+    for i in 0..tail { out.push(((x.len() - tail + i).to_u32(), (y.len() - tail + i).to_u32())) }
+    out
+}
+
+/// How much two classes have in common, from 0 to 1, without what their references are.
+pub fn Pairing.likeness(p: Pairing, a: Apk, b: Apk, x: u32, y: u32, mut s: Scratch) -> f64 needs { std.sys.Clock } {
+    if p.old.shapes[x.to_u64()] == p.new.shapes[y.to_u64()] { return 1.0 }
+    let (cx, cy) = (p.old.classes[x.to_u64()], p.new.classes[y.to_u64()])
+    let (vx, vy): (view view.Dex, view view.Dex) = (a.dex(cx), b.dex(cy))
+    let (px, py): (view MapPools, view MapPools) = (p.old.pools[cx.entry.to_u64()], p.new.pools[cy.entry.to_u64()])
+    let kx: Vec<u64> = []
+    let ky: Vec<u64> = []
+    for t in class_links(vx, a.class(cx)) { kx.push(mix(1, px.type_hash(t))) }
+    for t in class_links(vy, b.class(cy)) { ky.push(mix(1, py.type_hash(t))) }
+    for f in map_fields(vx, a.class(cx)) { kx.push(field_shape(vx, px, f, p.blind)) }
+    for f in map_fields(vy, b.class(cy)) { ky.push(field_shape(vy, py, f, p.blind)) }
+    for m in p.old.class_methods(x) {
+        kx.push(m.key)
+        if p.read(a, x, m, false, mut s.x) { for t in s.x.tokens { kx.push(t) } }
+    }
+    for m in p.new.class_methods(y) {
+        ky.push(m.key)
+        if p.read(b, y, m, true, mut s.y) { for t in s.y.tokens { ky.push(t) } }
+    }
+    kx.sort()
+    ky.sort()
+    let i: u64 = 0
+    let k: u64 = 0
+    let common: u64 = 0
+    while i < kx.len() && k < ky.len() {
+        if kx[i] == ky[k] {
+            common = common + 1
+            i = i + 1
+            k = k + 1
+        } else if kx[i] < ky[k] { i = i + 1 } else { k = k + 1 }
+    }
+    2.0 * common.to_f64() / (kx.len() + ky.len()).to_f64()
+}
+
+/// Whether a sorted list has `x`.
+priv fn holds(sorted: [u64], x: u64) -> bool {
+    let lo: u64 = 0
+    let hi = sorted.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if sorted[mid] < x { lo = mid + 1 } else { hi = mid }
+    }
+    lo < sorted.len() && sorted[lo] == x
+}

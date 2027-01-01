@@ -1,0 +1,47 @@
+namespace server
+
+/// How many APKs a two or three version request leaves open.
+priv fn left_open(command: str, apks: [str], max: u64) -> u64
+needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+    let ctx = Ctx { repo: Repository.new(max, Limits { entries: 4096, classes: 1000000 }), socket: "" }
+    defer {
+        let Ctx { repo, .. } = move ctx
+        Repository.close(move repo)
+    }
+    let list = Obj.new()
+    list.texts("apks", apks)
+    if command == "dry_run" {
+        list.text("name", "m0")
+    } else {
+        list.text("kind", "type")
+        list.text("anchor", "Lp/a;")
+    }
+    let args = Args.of(parse_strict(list.done())?)
+    let _ = if command == "dry_run" {
+        dry_run_fingerprint(ctx, args)?
+    } else {
+        check_anchor_stability(ctx, args)?
+    }
+    ctx.repo.info().len()
+}
+
+test "versions stay open when the cache holds all of them" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close(move dir)?
+        let bytes = dex_bytes(["Lp/a;"]) { _ => [[0x000e]] }?
+        let apks: Vec<str> = []
+        for name in ["a.dex", "b.dex", "c.dex"] {
+            let path = dir.join(name)?
+            std.sys.Fs.write(path, bytes)?
+            apks.push(path)
+        }
+        for command in ["check_stability", "dry_run"] {
+            assert left_open(command, apks[0..2], 2)? == 2
+            assert left_open(command, apks[0..2], 1)? == 0
+            assert left_open(command, apks, 2)? == 0
+            assert left_open(command, apks, 3)? == 3
+            assert left_open(command, apks[0..1], 1)? == 1
+        }
+    }
+}

@@ -1,0 +1,230 @@
+namespace server
+
+/// The names of every class that has one, or has a field that does, by descriptor. Rows are numbered from zero.
+///
+/// The texts are in one buffer and the rows have no memory of their own: a million small pieces would leave as much
+/// memory unusable as the names take.
+pub struct AppNames { priv rows: Vec<PackedRow>, priv fields: Vec<PackedField>, priv text: std.bytes.Bytes }
+
+/// A part of `AppNames.text`. An empty one stands for no text. All names are ASCII.
+@derive(Copy)
+priv struct Span { from: u32, to: u32 }
+
+@derive(Copy)
+priv struct PackedRow {
+    class: ClassRef, name: Span, full: Span, printed: Span, source: NameSource, confidence: Confidence, shared_by: u32,
+    /// The row's part of `AppNames.fields`.
+    fields: Span,
+}
+
+@derive(Copy)
+priv struct PackedField { field: u32, label: Span, source: NameSource }
+
+/// The name of a row, empty when it has none. Unlike `row`, this copies nothing.
+pub fn AppNames.name_bytes(t: AppNames, row: u64) -> [u8] { t.bytes(t.rows[row].name) }
+
+/// The full name of a row, empty when it is not known.
+pub fn AppNames.full_bytes(t: AppNames, row: u64) -> [u8] { t.bytes(t.rows[row].full) }
+
+/// Runs `f` on the names of the whole app. They are found once and kept with the APK.
+pub fn Apk.with_names<R>(a: Apk, f: (AppNames) -> R from { f }) -> R needs { std.tasks.Tasks } {
+    a.names.with(
+        { =>
+            let t = find_names(a)
+            a.named.with { mut made => made = true }
+            t
+        },
+        f,
+    )
+}
+
+/// Whether `with_names` has made the table.
+pub fn Apk.has_names(a: Apk) -> bool { a.named.with { mut made => made } }
+
+pub fn AppNames.len(t: AppNames) -> u64 { t.rows.len() }
+
+/// The class of a row.
+pub fn AppNames.class(t: AppNames, row: u64) -> ClassRef { t.rows[row].class }
+
+pub fn AppNames.row(t: AppNames, row: u64) -> ClassNames {
+    let r = t.rows[row]
+    let out = ClassNames { class: r.class, name: .None, printed: t.optional(r.printed), fields: [] }
+    if t.optional(r.name) is .Some(name) {
+        out.name = .Some(RealName { name, full: t.optional(r.full), source: r.source, confidence: r.confidence, shared_by: r.shared_by })
+    }
+    for f in t.fields.view_of()[r.fields.from.to_u64()..r.fields.to.to_u64()] {
+        out.fields.push(FieldName { field: f.field, label: view.text(t.bytes(f.label)), source: f.source })
+    }
+    out
+}
+
+/// The row of a class, if it has one.
+pub fn AppNames.of(t: AppNames, a: Apk, c: ClassRef) -> Option<ClassNames> {
+    let wanted = a.descriptor_bytes(c)
+    let lo: u64 = 0
+    let hi = t.rows.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if std.bytes.cmp(a.descriptor_bytes(t.rows[mid].class), wanted) == .Less { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < t.rows.len() && std.bytes.eq(a.descriptor_bytes(t.rows[lo].class), wanted) { .Some(t.row(lo)) } else { .None }
+}
+
+/// The rows of the classes called `name`: `State`, or `Player.State` or `com.x.Player.State` where the full name is known.
+pub fn AppNames.find(t: AppNames, name: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if name == "" { return out }
+    for i in 0..t.rows.len() {
+        let full = t.bytes(t.rows[i].full)
+        let inner = full.len() > name.len() && full[full.len() - name.len() - 1] == '.' && std.bytes.eq(full[full.len() - name.len()..full.len()], name)
+        if inner || std.bytes.eq(t.bytes(t.rows[i].name), name) || std.bytes.eq(full, name) { out.push(i) }
+    }
+    out
+}
+
+/// The rows of the classes with `text` in their name, or in their full name, in any case.
+pub fn AppNames.search(t: AppNames, text: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if text == "" { return out }
+    let matcher = TextMatcher.new(text, false)
+    for i in 0..t.rows.len() {
+        // The full name ends with the name.
+        let full = t.bytes(t.rows[i].full)
+        if matcher.accepts_bytes(if full.len() > 0 { full } else { t.bytes(t.rows[i].name) }) { out.push(i) }
+    }
+    out
+}
+
+priv fn AppNames.bytes(t: AppNames, s: Span) -> [u8] { t.text.view_of()[s.from.to_u64()..s.to.to_u64()] }
+
+priv fn AppNames.optional(t: AppNames, s: Span) -> Option<str> { if s.from == s.to { .None } else { .Some(view.text(t.bytes(s))) } }
+
+priv fn AppNames.keep(mut t: AppNames, text: str) -> Span {
+    let from = t.text.len().to_u32()
+    t.text.push_str(text)
+    Span { from, to: t.text.len().to_u32() }
+}
+
+priv fn AppNames.add(mut t: AppNames, n: ClassNames, shared_by: u32) {
+    let none = Span { from: 0, to: 0 }
+    let from = t.fields.len().to_u32()
+    for f in n.fields {
+        let label = t.keep(f.label)
+        t.fields.push(PackedField { field: f.field, label, source: f.source })
+    }
+    let r = PackedRow {
+        class: n.class, name: none, full: none, printed: none, source: .ToString, confidence: .Low, shared_by,
+        fields: Span { from, to: t.fields.len().to_u32() },
+    }
+    if n.name is .Some(real) {
+        r.name = t.keep(real.name)
+        if real.full is .Some(full) { r.full = t.keep(full) }
+        r.source = real.source
+        r.confidence = real.confidence
+    }
+    if n.printed is .Some(printed) { r.printed = t.keep(printed) }
+    t.rows.push(r)
+}
+
+priv fn class_key(c: ClassRef) -> u64 { (c.entry.to_u64() << 32) | c.index.to_u64() }
+
+priv fn find_names(a: Apk) -> AppNames needs { std.tasks.Tasks } {
+    let runs = class_runs(a)
+    let parts = std.tasks.par_map_dynamic(runs, 1) { run => run_evidence(a, run) }
+    let all: Vec<Evidence> = []
+    for part in move parts { for e in move part { all.push(move e) } }
+
+    // What each serializer says, by class. A class that two of them name differently gets the name that its own code
+    // leads to, if any.
+    let claims: Map<u64, Claim> = Map.new()
+    let odd: Vec<ClassRef> = []
+    for e in all {
+        for claim in e.claims {
+            let key = class_key(claim.target)
+            if claims.get_view(key) is .Some(known) {
+                if known.full != claim.full && !odd.contains(claim.target) { odd.push(claim.target) }
+                if known.labels.len() >= claim.labels.len() { continue }
+            }
+            claims.insert(key, claim.clone())
+        }
+    }
+    for c in odd {
+        let own: Vec<Claim> = []
+        for e in all { if e.class == c { for claim in e.claims { own.push(claim.clone()) } } }
+        if linked_claim(a, c, own) is .Some(claim) { claims.insert(class_key(c), claim) } else { let _ = claims.remove(class_key(c)) }
+    }
+
+    // `lateinit` fields that only other classes check. A field that they name differently gets no name.
+    let late: Map<(u64, u32), str> = Map.new()
+    for e in all {
+        for (class, f) in e.others {
+            let key = (class_key(class), f.field)
+            let label = if late.get_view(key) is .Some(known) { if known == f.label { f.label.clone() } else { "" } } else { f.label.clone() }
+            late.insert(key, label)
+        }
+    }
+    let checked: Map<u64, Vec<FieldName>> = Map.new()
+    late.for_each { key, label =>
+        if label != "" {
+            let (class, field) = key
+            let list = checked.remove(class) ?? []
+            list.push(FieldName { field, label: label.clone(), source: .LateInit })
+            checked.insert(class, move list)
+        }
+    }
+
+    // How many classes with the same parent print each name.
+    let siblings: Map<(u64, str), u32> = Map.new()
+    for e in all {
+        let .Some((name, _)) = e.printed else { continue }
+        for p in package_parents(a, e.class) {
+            let key = (class_key(p), name.clone())
+            let n = siblings.lookup(key) ?? 0
+            siblings.insert(key, n + 1)
+        }
+    }
+
+    let rows: Vec<ClassNames> = []
+    for e in move all {
+        let withheld = false
+        if e.printed is .Some((name, _)) {
+            for p in package_parents(a, e.class) { if (siblings.lookup((class_key(p), name.clone())) ?? 0) > 1 { withheld = true } }
+        }
+        let claim = claims.remove(class_key(e.class))
+        let more = checked.remove(class_key(e.class)) ?? []
+        let row = settle(a, move e, move claim, withheld)
+        for f in more { add_label(mut row.fields, f.field, f.label, f.source) }
+        if row.name.is_some() || row.printed.is_some() || row.fields.len() > 0 { rows.push(move row) }
+    }
+    // Classes that only other classes say something about.
+    claims.for_each { key, claim =>
+        let row = settle(a, Evidence.new(claim.target), .Some(claim.clone()), false)
+        for f in checked.remove(key) ?? [] { add_label(mut row.fields, f.field, f.label, f.source) }
+        if row.name.is_some() || row.fields.len() > 0 { rows.push(move row) }
+    }
+    checked.for_each { key, fields =>
+        let class = ClassRef { entry: (key >> 32).to_u32(), index: (key & 0xffffffff).to_u32() }
+        rows.push(ClassNames { class, name: .None, printed: .None, fields: fields.clone() })
+    }
+
+    let counts: Map<str, u32> = Map.new()
+    for r in rows { if r.name is .Some(real) { counts.insert(real.name.clone(), (counts.lookup(real.name) ?? 0) + 1) } }
+    rows.sort_by { (x: ClassNames, y: ClassNames) -> std.Ordering =>
+        std.bytes.cmp(a.descriptor_bytes(x.class), a.descriptor_bytes(y.class))
+    }
+    let out = AppNames { rows: Vec.with_capacity<PackedRow>(rows.len()), fields: [], text: std.bytes.Bytes.new() }
+    for r in rows { out.add(r, if r.name is .Some(real) { counts.lookup(real.name) ?? 0 } else { 0 }) }
+    out
+}
+
+/// What the classes of one run say. Of a class that is defined more than once, only the first definition counts.
+priv fn run_evidence(a: Apk, run: ClassRun) -> Vec<Evidence> {
+    let out: Vec<Evidence> = []
+    let late = LateChecks.new()
+    for index in run.from..run.to {
+        let c = ClassRef { entry: run.entry.to_u32(), index }
+        let e = read_evidence(a, c, mut late)
+        if !e.is_empty() && first_definition(a, a.descriptor_bytes(c)) == .Some(c) { out.push(move e) }
+    }
+    out
+}

@@ -1,0 +1,363 @@
+namespace server
+
+// The original names of classes and fields in an obfuscated app, as far as its code still has them.
+//
+// One class, for a hint next to a descriptor. Reads only that class and a few others, and needs no index:
+//
+//     let n = a.class_names(c)
+//     if n.name is .Some(real) { "~${real.name}" }
+//     if n.field(id) is .Some(f) { "~${f.label}" }        // `id` is the field's index in the class's DEX file
+//
+// The whole app, for a search or to compare two versions. Made on first use and kept with the APK:
+//
+//     a.with_names { t =>
+//         for i in t.find("PrerollContent") { a.descriptor(t.class(i)) }     // the exact name
+//         for i in t.search("preroll") { t.row(i).name }                     // a part of it, in any case
+//         for i in 0..t.len() { t.row(i) }                                   // all of them, by descriptor
+//         t.of(a, c)                                                         // the row of one class
+//     }
+//
+// To match two versions, `a.class_facts(c, t.of(a, c))` has what the names and the class itself say. The matching is
+// up to the caller.
+//
+// Names are hints. Always show the descriptor, and never take a name where a descriptor is asked for. A name is right
+// far more often than not, but it need not be unique: see `RealName.shared_by`. Both ways follow the same rules. For one
+// class, `class_names` may know less than the table (no full name, or a name only its serializer has), but never
+// something else.
+
+/// How far to trust a name. `High` is for text in the exact form that the Kotlin compiler writes and for serializers.
+@derive(Copy, Eq)
+pub enum Confidence { High, Medium, Low }
+
+pub fn Confidence.wire(c: Confidence) -> str { match c { .High => "high", .Medium => "medium", .Low => "low" } }
+
+/// Where a name comes from. `Serializer` is a kotlinx.serialization descriptor, `LateInit` the check of a `lateinit`
+/// property.
+@derive(Copy, Eq)
+pub enum NameSource { ToString, Serializer, EnumConstant, LateInit }
+
+pub fn NameSource.wire(s: NameSource) -> str {
+    match s { .ToString => "toString", .Serializer => "serializer", .EnumConstant => "enum", .LateInit => "lateinit" }
+}
+
+pub struct RealName {
+    /// The class's own name, without the classes around it: `State`. A serializer is called `State.$serializer`.
+    pub name: str,
+    /// `com.x.models.Player.State`. Only serializers tell it. Do not make one from the package and `name`, since the
+    /// class can be nested.
+    pub full: Option<str>,
+    pub source: NameSource,
+    pub confidence: Confidence,
+    /// How many classes of the app have this `name`, this one included. Only the table knows it, else it is zero.
+    pub shared_by: u32,
+}
+
+/// The name a field had. `field` is its index in the DEX file of the class.
+pub struct FieldName { pub field: u32, pub label: str, pub source: NameSource }
+
+pub struct ClassNames {
+    pub class: ClassRef,
+    /// None for a class that is not renamed, since its descriptor has the name.
+    pub name: Option<RealName>,
+    /// What `toString` prints for a name, also when `name` leaves it out because the class is not renamed or because
+    /// other cases of a union print the same. Good to match versions, but not to show.
+    pub printed: Option<str>,
+    /// First those from `toString`, in the order it prints them. These can repeat a name that the field kept.
+    pub fields: Vec<FieldName>,
+}
+
+pub fn ClassNames.field(n: ClassNames, field: u32) -> Option<view FieldName> {
+    for i in 0..n.fields.len() { if n.fields[i].field == field { return .Some(n.fields[i]) } }
+    .None
+}
+
+/// The names of one class and its fields.
+pub fn Apk.class_names(a: Apk, c: ClassRef) -> ClassNames { names_from(a, c, read_evidence(a, c, mut LateChecks.new())) }
+
+priv fn names_from(a: Apk, c: ClassRef, move e: Evidence) -> ClassNames {
+    let claim = linked_claim(a, c, e.claims)
+    let withheld = if e.printed is .Some((name, _)) { sibling_prints(a, c, name) } else { false }
+    settle(a, move e, move claim, withheld)
+}
+
+/// A family is not read for a hint when it has more classes, or its package more, than one command may look through.
+priv const MAX_HINT_FAMILY: u64 = 300
+priv const MAX_HINT_SCAN: u64 = 60000
+/// The largest class a hint reads. An enum of a thousand constants takes 100 ms.
+priv const MAX_HINT_MEMBERS: u64 = 300
+priv const MAX_HINT_UNITS: u64 = 30000
+
+/// What the hints of one command may still spend on families.
+pub struct HintLimits { families: Map<(u64, u64), bool>, scan: u64 }
+
+pub fn HintLimits.new() -> HintLimits { HintLimits { families: Map.new<(u64, u64), bool>(), scan: MAX_HINT_SCAN } }
+
+/// `class_names` for a hint, or none when that could take long. Uses the table when there is one and never makes it.
+/// `app` tells the APKs of one command apart.
+pub fn Apk.hint_names(a: Apk, app: u64, c: ClassRef, mut limits: HintLimits) -> Option<ClassNames> needs { std.tasks.Tasks } {
+    if a.has_names() { return a.with_names { t => t.of(a, c) } }
+    if !small_class(a, c) { return .None }
+    let e = read_evidence(a, c, mut LateChecks.new())
+    if e.printed is .Some(_) {
+        for parent in package_parents(a, c) {
+            let key = (app, class_key(parent))
+            let small = if limits.families.lookup(key) is .Some(known) { known } else {
+                let found = small_family(a, parent, mut limits.scan)
+                limits.families.insert(key, found)
+                found
+            }
+            if !small { return .None }
+        }
+    }
+    .Some(names_from(a, c, move e))
+}
+
+priv fn small_class(a: Apk, c: ClassRef) -> bool {
+    let v = a.dex(c)
+    let members = v.members(a.class(c)) catch { dex.Bad { .. } => return true }
+    if members.static_fields.len() + members.instance_fields.len() > MAX_HINT_MEMBERS { return false }
+    if members.direct_methods.len() + members.virtual_methods.len() > MAX_HINT_MEMBERS { return false }
+    let units: u64 = 0
+    for list in [members.direct_methods.view_of(), members.virtual_methods.view_of()] {
+        for m in list {
+            if m.code == 0 { continue }
+            let code = v.code(m.code) catch { dex.Bad { .. } => continue }
+            units = units + code.units.to_u64()
+        }
+    }
+    units <= MAX_HINT_UNITS
+}
+
+/// Whether `family_names` of this parent is known or quick to find.
+priv fn small_family(a: Apk, parent: ClassRef, mut scan: u64) -> bool {
+    let key = class_key(parent)
+    if a.families.with({ mut list => list.get_view(key) is .Some(_) }) { return true }
+    let own = a.descriptor_bytes(parent)
+    let package = own[0..package_end(own)]
+    let next = package.to_vec()
+    if next[next.len() - 1] == 255 { return true }
+    next[next.len() - 1] = next[next.len() - 1] + 1
+    let from = a.lower_bound(package)
+    let to = a.lower_bound(next)
+    if to - from > scan { return false }
+    scan = scan - (to - from)
+    let types: Vec<u32> = []
+    for e in a.entries { types.push(e.dex.find_type(own) ?? dex.NO_INDEX) }
+    let children: u64 = 0
+    for i in from..to {
+        let c = a.sorted[i]
+        let ty = types[c.entry.to_u64()]
+        let class = a.class(c)
+        if ty == dex.NO_INDEX || (class.super != ty && !lists_type(a.dex(c), class.interfaces, ty)) { continue }
+        children = children + 1
+        if children > MAX_HINT_FAMILY { return false }
+    }
+    true
+}
+
+/// What matching two versions of an app can compare.
+pub struct ClassFacts {
+    /// `com/x/models`, or empty.
+    pub package: str,
+    /// See `ClassNames.printed`.
+    pub printed: Option<str>,
+    /// The full name from a serializer.
+    pub full: Option<str>,
+    /// The labels of `toString`, in order.
+    pub labels: Vec<str>,
+    pub super: Option<str>,
+    pub interfaces: Vec<str>,
+    pub fields: Vec<FieldFacts>,
+}
+
+/// A field as the class defines it. `label` is its original name, if that is known and not `name`.
+pub struct FieldFacts { pub field: u32, pub name: str, pub ty: str, pub is_static: bool, pub label: Option<str> }
+
+pub fn Apk.class_facts(a: Apk, c: ClassRef, names: Option<ClassNames>) -> ClassFacts {
+    let v = a.dex(c)
+    let class = a.class(c)
+    let descriptor = a.descriptor_bytes(c)
+    let out = ClassFacts {
+        package: if descriptor.len() > 0 { view.text(descriptor[1..package_end(descriptor)]) } else { "" },
+        printed: .None, full: .None, labels: [], super: if class.super == dex.NO_INDEX { .None } else { .Some(v.type_text(class.super)) },
+        interfaces: [], fields: [],
+    }
+    for i in v.type_list(class.interfaces) { out.interfaces.push(v.type_text(i)) }
+    if names is .Some(n) {
+        out.printed = n.printed.clone()
+        if n.name is .Some(real) { out.full = real.full.clone() }
+        for f in n.fields { if f.source == .ToString { out.labels.push(f.label.clone()) } }
+    }
+    let members = v.members(class) catch { dex.Bad { .. } => return out }
+    for list in [members.instance_fields.view_of(), members.static_fields.view_of()] {
+        for f in list {
+            let id = v.field(f.id)
+            let name = v.string(id.name)
+            let label: Option<str> = .None
+            if names is .Some(n) { if n.field(f.id) is .Some(known) { if known.label != name { label = .Some(known.label.clone()) } } }
+            out.fields.push(FieldFacts { field: f.id, name, ty: v.type_text(id.ty), is_static: f.flags & 8 != 0, label })
+        }
+    }
+    out
+}
+
+/// Whether the last part of a class's name looks like one that an obfuscator made: `a`, `b7`, `aabcd`, `zzbqp`, or
+/// anything in Instagram's package `X`.
+pub fn is_renamed(descriptor: [u8]) -> bool {
+    if descriptor.len() < 3 { return false }
+    let to = descriptor.len() - 1
+    if std.bytes.starts_with(descriptor, b"LX/") { return true }
+    let from = package_end(descriptor)
+    if descriptor[from] == '/' { from = from + 1 }
+    if from >= to { return false }
+    let cut = last_part(descriptor, from, to)
+    // `Foo$1` is an anonymous class in `Foo`.
+    while cut > from && all_digits(descriptor[cut..to]) {
+        to = cut - 1
+        cut = last_part(descriptor, from, to)
+    }
+    let name = descriptor[cut..to]
+    if name.len() == 0 { return false }
+    if name.len() <= 2 || (name[0] >= '0' && name[0] <= '9') { return true }
+    for b in name { if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')) { return false } }
+    name.len() <= 5 || (name[0] == 'z' && name[1] == 'z')
+}
+
+/// Where the part after the last dollar sign starts.
+priv fn last_part(descriptor: [u8], from: u64, to: u64) -> u64 {
+    let out = from
+    for i in from..to { if descriptor[i] == '$' { out = i + 1 } }
+    out
+}
+
+priv fn all_digits(text: [u8]) -> bool {
+    for b in text { if b < '0' || b > '9' { return false } }
+    text.len() > 0
+}
+
+/// Weighs what is known about a class. `claim` is its serializer's, `withheld` says that other cases of a union print
+/// the same name.
+priv fn settle(a: Apk, move e: Evidence, move claim: Option<Claim>, withheld: bool) -> ClassNames {
+    let Evidence { class, printed, fields, serializes, .. } = move e
+    let out = ClassNames { class, name: .None, printed: .None, fields: move fields }
+    // A case of a union prints only `Union(value=..)`.
+    if withheld && out.fields.len() == 1 { if out.fields[0].label == "value" { out.fields.clear() } }
+    let full: Option<str> = .None
+    if move claim is .Some(known) {
+        for l in known.labels { add_label(mut out.fields, l.field, l.label, l.source) }
+        full = .Some(known.full.clone())
+    }
+    if printed is .Some((name, confidence)) {
+        out.printed = .Some(name.clone())
+        if !withheld { out.name = .Some(RealName { name: name.clone(), full: .None, source: .ToString, confidence, shared_by: 0 }) }
+    }
+    if serializes is .Some(text) {
+        if out.name.is_none() {
+            out.name = .Some(RealName {
+                name: "${simple_name(text)}.$$serializer", full: .Some("$text.$$serializer"), source: .Serializer, confidence: .High, shared_by: 0,
+            })
+        }
+    } else if full is .Some(text) {
+        let name = simple_name(text)
+        // A serial name can be set by hand, so it does not change a name that the class prints.
+        let agrees = if out.name is .Some(real) { real.name == name } else { true }
+        if agrees { out.name = .Some(RealName { name, full: .Some(text.clone()), source: .Serializer, confidence: .High, shared_by: 0 }) }
+    }
+    if !is_renamed(a.descriptor_bytes(class)) { out.name = .None }
+    out
+}
+
+/// Interfaces after this many are left out. Only a damaged file has more.
+priv const MAX_INTERFACES: u64 = 256
+
+/// The superclass and interfaces of a class that are in its own package, each once.
+priv fn package_parents(a: Apk, c: ClassRef) -> Vec<ClassRef> {
+    let v = a.dex(c)
+    let class = a.class(c)
+    let own = a.descriptor_bytes(c)
+    let out: Vec<ClassRef> = []
+    let parents = v.type_list(class.interfaces)
+    parents.truncate(MAX_INTERFACES)
+    parents.push(class.super)
+    for p in parents {
+        let name = v.type_bytes(p)
+        if !same_package(own, name) { continue }
+        if first_definition(a, name) is .Some(parent) { if !out.contains(parent) { out.push(parent) } }
+    }
+    out
+}
+
+priv fn same_package(x: [u8], y: [u8]) -> bool {
+    let n = package_end(x)
+    x.len() > 0 && y.len() > 0 && package_end(y) == n && std.bytes.eq(x[0..n], y[0..n])
+}
+
+/// Whether another class with the same parent in the same package prints the same name, as all cases of a generated
+/// union do.
+priv fn sibling_prints(a: Apk, c: ClassRef, name: str) -> bool {
+    for parent in package_parents(a, c) {
+        let key = class_key(parent)
+        let known: Option<u32> = a.families.with { mut list =>
+            let n: Option<u32> = if list.get_view(key) is .Some(f) { .Some(f.lookup(name) ?? 0) } else { .None }
+            n
+        }
+        if known is .Some(n) {
+            if n > 1 { return true }
+            continue
+        }
+        // Two requests may do this at once, which only costs time.
+        let family = family_names(a, parent)
+        let n = family.lookup(name) ?? 0
+        a.families.with { mut list => list.insert(key, move family) }
+        if n > 1 { return true }
+    }
+    false
+}
+
+/// How many of the classes with this parent in its package print each name. Some parents have thousands, so the answer
+/// is kept with the APK.
+priv fn family_names(a: Apk, parent: ClassRef) -> Map<str, u32> {
+    let out: Map<str, u32> = Map.new()
+    let own = a.descriptor_bytes(parent)
+    let types: Vec<u32> = []
+    for e in a.entries { types.push(e.dex.find_type(own) ?? dex.NO_INDEX) }
+    let package = own[0..package_end(own)]
+    // The package ends with a slash, or is only the L.
+    let next = package.to_vec()
+    if next[next.len() - 1] == 255 { return out }
+    next[next.len() - 1] = next[next.len() - 1] + 1
+    for i in a.lower_bound(package)..a.lower_bound(next) {
+        let c = a.sorted[i]
+        let ty = types[c.entry.to_u64()]
+        let class = a.class(c)
+        if ty == dex.NO_INDEX || (class.super != ty && !lists_type(a.dex(c), class.interfaces, ty)) { continue }
+        let name = a.descriptor_bytes(c)
+        if !same_package(own, name) { continue }
+        // Only the first definition of a class counts.
+        if i > 0 && std.bytes.eq(a.descriptor_bytes(a.sorted[i - 1]), name) { continue }
+        if printed_name(a, c) is .Some(printed) {
+            let n = out.lookup(printed) ?? 0
+            out.insert(printed, n + 1)
+        }
+    }
+    out
+}
+
+/// Whether the type list at `off` has `ty`.
+priv fn lists_type(v: view.Dex, off: u32, ty: u32) -> bool {
+    let d = v.data.view_of()
+    let at = off.to_u64()
+    if at == 0 || at + 4 > d.len() { return false }
+    let count = std.num.min(std.bytes.load_u32_le(d, at).to_u64(), MAX_INTERFACES)
+    for i in 0..std.num.min(count, (d.len() - at - 4) / 2) {
+        if std.bytes.load_u16_le(d, at + 4 + i * 2).to_u32() == ty { return true }
+    }
+    false
+}
+
+priv fn printed_name(a: Apk, c: ClassRef) -> Option<str> {
+    let out = Evidence.new(c)
+    let members = a.dex(c).members(a.class(c)) catch { dex.Bad { .. } => return .None }
+    read_printed(a, c, members, mut out)
+    if out.printed is .Some((name, _)) { .Some(name.clone()) } else { .None }
+}

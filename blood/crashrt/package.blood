@@ -1,0 +1,6 @@
+Package {
+    name: "crashrt"
+    version: "0.1.0"
+    entry: "crashrt.main"
+    deps: [Dep { name: "server", source: .Path { path: "../server" } }]
+}

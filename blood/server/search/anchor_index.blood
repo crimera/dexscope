@@ -1,0 +1,573 @@
+namespace server
+
+@derive(Copy, Eq)
+pub enum AnchorKind { String, Type, Method, Integer }
+
+/// The dexlib2 spelling anchors are printed with: `CONST/4`, `INVOKE_VIRTUAL/RANGE`. Method handles and
+/// types have none, and the other DEX 038 instructions still have their ODEX names here.
+pub fn anchor_mnemonic(op: u16) -> str {
+    match op {
+        0xfa => "INVOKE_SUPER_QUICK"
+        0xfb => "INVOKE_SUPER_QUICK/RANGE"
+        0xfc => "IPUT_OBJECT_VOLATILE"
+        0xfd => "SGET_OBJECT_VOLATILE"
+        0xfe | 0xff => ""
+        _ => std.text.ascii_upper_str(dexlib2_opcode_smali_name(op) ?? "").replace("-", "_")
+    }
+}
+
+/// A method with hits, which are `hits[from..to]` of the scan that found it.
+@derive(Copy)
+priv struct AnchorMethod {
+    entry: u32, class: u32, id: u32, flags: u32,
+    from: u32, to: u32,
+    /// Equal for methods that print alike, which happens when a class is defined twice.
+    site: u32,
+}
+
+/// What one task of a search found.
+priv struct AnchorScan { methods: Vec<AnchorMethod>, hits: Vec<Hit>, problem: Option<str> }
+
+priv fn AnchorScan.new() -> AnchorScan { AnchorScan { methods: [], hits: [], problem: .None } }
+
+/// A hit and the position of its method.
+@derive(Copy)
+priv struct AnchorHit { method: u32, hit: Hit }
+
+/// The ordered matches of a query. Text is only made for the ones that are shown.
+pub struct Matches { priv kind: AnchorKind, priv methods: Vec<AnchorMethod>, priv hits: Vec<AnchorHit> }
+
+pub fn Matches.len(m: Matches) -> u64 { m.hits.len() }
+
+pub struct AnchorMatch {
+    pub class_descriptor: str,
+    pub method: str,
+    pub code_offset: u32,
+    pub opcode: str,
+    /// The canonical hex literal and its width in bits, for integer anchors.
+    pub literal: Option<str>,
+    pub width_bits: u8,
+}
+
+pub fn Matches.page(m: Matches, a: Apk, from: u64, to: u64) -> Vec<AnchorMatch> {
+    let out: Vec<AnchorMatch> = []
+    for h in m.hits.view_of()[from..to] {
+        let (class_descriptor, method) = method_names(a, m.methods[h.method.to_u64()])
+        out.push(AnchorMatch {
+            class_descriptor, method, code_offset: h.hit.offset, opcode: anchor_mnemonic(h.hit.op),
+            literal: if m.kind == .Integer { .Some(canonical_hex(h.hit.value)) } else { .None },
+            width_bits: if m.kind == .Integer { h.hit.bits } else { 0 },
+        })
+    }
+    out
+}
+
+priv fn method_names(a: Apk, m: AnchorMethod) -> (str, str) {
+    let c = ClassRef { entry: m.entry, index: m.class }
+    (a.descriptor(c), a.dex(c).signature(m.id))
+}
+
+/// A distinct method that matches, with its first match.
+pub struct AnchorTarget { pub class_descriptor: str, pub method_signature: str, pub code_offset: u32, pub opcode: str }
+
+/// The number of distinct methods, and the first `keep` of them in match order.
+pub fn Matches.distinct_targets(m: Matches, a: Apk, keep: u64) -> (u64, Vec<AnchorTarget>) {
+    let seen = Vec.filled<bool>(m.methods.len(), false)
+    let count: u64 = 0
+    let targets: Vec<AnchorTarget> = []
+    for h in m.hits {
+        let site = m.methods[h.method.to_u64()].site.to_u64()
+        if seen[site] { continue }
+        seen[site] = true
+        count = count + 1
+        if targets.len() < keep {
+            let (class_descriptor, method_signature) = method_names(a, m.methods[h.method.to_u64()])
+            targets.push(AnchorTarget { class_descriptor, method_signature, code_offset: h.hit.offset, opcode: anchor_mnemonic(h.hit.op) })
+        }
+    }
+    (count, targets)
+}
+
+/// A match with its instruction index, for commands that print `[N]` sites. `value` is the literal, or
+/// the string index within the DEX file.
+pub struct AnchorSite { pub class_type: str, pub signature: str, pub index: u32, pub entry: u32, pub value: i64 }
+
+pub fn Matches.sites(m: Matches, a: Apk, from: u64, to: u64) -> Vec<AnchorSite> {
+    let out: Vec<AnchorSite> = []
+    for h in m.hits.view_of()[from..to] {
+        let method = m.methods[h.method.to_u64()]
+        let (class_type, signature) = method_names(a, method)
+        out.push(AnchorSite { class_type, signature, index: h.hit.index, entry: method.entry, value: h.hit.value })
+    }
+    out
+}
+
+/// Every instruction whose integer literal is one of `values`, by class, method, and offset.
+pub fn search_literals(a: Apk, move values: Vec<i64>) -> Matches needs { std.tasks.Tasks } fails { Failure } {
+    values.sort()
+    scan_literals(a, values, .None)?
+}
+
+/// Every instruction that loads a string `text` accepts, in the same order.
+pub fn search_string_set(a: Apk, text: TextMatcher) -> Matches needs { std.tasks.Tasks } fails { Failure } {
+    let wanted = std.tasks.par_map_dynamic(a.entries, 1) { e =>
+        let out: Vec<Wanted> = []
+        for id in 0..e.dex.string_count { if text.accepts_bytes(e.dex.string_bytes(id)) { out.push(Wanted { id, group: 0 }) } }
+        out
+    }
+    scan_refs(a, .String, REF_STRING, wanted, .None, true)?
+}
+
+/// The matches of an anchor. `package` is a prefix of the class descriptor without its `L`.
+pub fn search_anchor(a: Apk, kind: AnchorKind, anchor: str, package: Option<str>) -> Matches
+needs { std.tasks.Tasks } fails { Failure } {
+    let within: Option<Vec<u8>> = if package is .Some(p) { .Some(dex.mutf8(p)) } else { .None }
+    match kind {
+        .String => {
+            let text = dex.mutf8(anchor)
+            let wanted: Vec<Vec<Wanted>> = []
+            for e in a.entries {
+                wanted.push(if e.dex.find_string(text) is .Some(id) { [Wanted { id, group: 0 }] } else { [] })
+            }
+            scan_refs(a, kind, REF_STRING, wanted, within, false)?
+        }
+        .Type => {
+            let aliases = descriptor_aliases(anchor)
+            let wanted: Vec<Vec<Wanted>> = []
+            for e in a.entries {
+                let found: Vec<Wanted> = []
+                for group in 0..aliases.len() {
+                    if e.dex.find_type(dex.mutf8(aliases[group])) is .Some(id) { found.push(Wanted { id, group: group.to_u32() }) }
+                }
+                found.sort_by { (x: Wanted, y: Wanted) -> std.Ordering => x.id.cmp(y.id) }
+                wanted.push(move found)
+            }
+            scan_refs(a, kind, REF_TYPE, wanted, within, false)?
+        }
+        .Integer => scan_literals(a, integer_query_values(anchor)?, within)?
+        .Method => method_matches(a, anchor, within)?
+    }
+}
+
+/// Exact aliases first, then the canonical spelling, then what the anchor is a prefix of. Only the last
+/// is ordered by site.
+priv fn method_matches(a: Apk, anchor: str, within: Option<Vec<u8>>) -> Matches needs { std.tasks.Tasks } fails { Failure } {
+    let aliases = method_aliases(anchor)
+    let canonical = anchor.clone()
+    for i in 0..aliases.len() {
+        if aliases[aliases.len() - 1 - i].starts_with("L") { canonical = aliases[aliases.len() - 1 - i].clone() }
+    }
+    let exact = scan_methods(a, aliases, true, within, false)?
+    if exact.len() > 0 { return exact }
+    // The canonical spelling is an alias unless the anchor had space around it.
+    if !aliases.contains(canonical) {
+        let found = scan_methods(a, [canonical.clone()], true, within, false)?
+        if found.len() > 0 { return found }
+    }
+    let .Some(prefix) = method_prefix(canonical) else { return Matches { kind: .Method, methods: [], hits: [] } }
+    scan_methods(a, [prefix], false, within, true)?
+}
+
+/// The text a method reference has to start with, or none when only an exact match counts. One that
+/// starts with `->` applies to the methods of any class.
+priv fn method_prefix(anchor: str) -> Option<str> {
+    // The parenthesis keeps `->name` from matching `->nameExtra`.
+    if anchor.starts_with("->") { return .Some(if anchor.contains("(") { anchor.clone() } else { "$anchor(" }) }
+    if !anchor.contains("(") { return .Some(if anchor.contains("->") { "$anchor(" } else { anchor.clone() }) }
+    if anchor.ends_with(")") { .None } else { .Some(anchor.clone()) }
+}
+
+priv fn scan_methods(a: Apk, texts: [str], exact: bool, within: Option<Vec<u8>>, by_site: bool) -> Matches
+needs { std.tasks.Tasks } fails { Failure } {
+    let patterns: Vec<Vec<u8>> = []
+    for t in texts { patterns.push(dex.mutf8(t)) }
+    let entries: Vec<u64> = []
+    for e in 0..a.entries.len() { entries.push(e) }
+    let wanted = a.with_refs { refs =>
+        std.tasks.par_map_dynamic(entries, 1) { e => wanted_methods(a.entries[e].dex, patterns, exact, refs.dexes[e].searchable) }
+    }
+    scan_refs(a, .Method, REF_METHOD, wanted, within, by_site)?
+}
+
+/// The methods whose text is, or starts with, one of `texts`, by index.
+priv fn wanted_methods(v: view.Dex, texts: [Vec<u8>], exact: bool, searchable: bool) -> Vec<Wanted> {
+    let out: Vec<Wanted> = []
+    for group in 0..texts.len() {
+        let (from, to) = if searchable { methods_to_try(v, texts[group], exact) } else { (0u32, v.method_count) }
+        for id in from..to { if method_text_matches(v, id, texts[group], exact) { out.push(Wanted { id, group: group.to_u32() }) } }
+    }
+    // Texts differ, so only an exact match can be asked of several, and no method matches two.
+    if texts.len() > 1 { out.sort_by { (x: Wanted, y: Wanted) -> std.Ordering => x.id.cmp(y.id) } }
+    out
+}
+
+/// The range of methods that can match a text, in a DEX file for which `searchable_methods` holds.
+priv fn methods_to_try(v: view.Dex, text: [u8], exact: bool) -> (u32, u32) {
+    let arrow = std.bytes.find(text, 0, text.len(), b"->")
+    if arrow == text.len() { return if exact { (0, 0) } else { (0, v.method_count) } }
+    if arrow == 0 && !exact { return (0, v.method_count) }
+    let owner = text[0..arrow]
+    let lo: u32 = 0
+    let hi = v.type_count
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if dex.cmp_mutf8(v.type_bytes(mid), owner) == .Less { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == v.type_count || !std.bytes.eq(v.type_bytes(lo), owner) { return (0, 0) }
+    ref_members_of(v, .Method, lo, .None)
+}
+
+/// Whether `Lowner;->name(params)ret` is, or starts with, a text, without building it. A text that
+/// starts with `->` is compared from the arrow on.
+priv fn method_text_matches(v: view.Dex, id: u32, text: [u8], exact: bool) -> bool {
+    let m = v.method(id)
+    let at: u64 = 0
+    if exact || !std.bytes.starts_with(text, b"->") {
+        if !eat_part(text, mut at, v.type_bytes(m.class)) { return false }
+    }
+    if !eat_part(text, mut at, b"->") || !eat_part(text, mut at, v.string_bytes(m.name)) || !eat_part(text, mut at, b"(") { return false }
+    if at == text.len() { return !exact }
+    for p in v.params(m.proto) { if !eat_part(text, mut at, v.type_bytes(p)) { return false } }
+    let ret = v.type_bytes(v.proto(m.proto).ret)
+    if exact { return at < text.len() && text[at] == ')' && std.bytes.eq(text[at + 1..], ret) }
+    eat_part(text, mut at, b")") && eat_part(text, mut at, ret) && at == text.len()
+}
+
+/// Moves past `part` when the rest of the text starts with it. The text may also end within the part.
+@inline
+priv fn eat_part(text: [u8], mut at: u64, part: [u8]) -> bool {
+    let n = std.num.min(part.len(), text.len() - at)
+    if !std.bytes.eq(text[at..at + n], part[0..n]) { return false }
+    at = at + n
+    true
+}
+
+priv fn class_in_package(v: view.Dex, class: u32, within: Option<Vec<u8>>) -> bool {
+    let .Some(prefix) = within else { return true }
+    let name = v.type_bytes(v.class(class).ty)
+    std.bytes.starts_with(if name.len() > 0 && name[0] == 'L' { name[1..] } else { name }, prefix)
+}
+
+priv fn scan_refs(
+    a: Apk, kind: AnchorKind, ref: u8, wanted: [Vec<Wanted>], within: Option<Vec<u8>>, by_site: bool,
+) -> Matches needs { std.tasks.Tasks } fails { Failure } {
+    let groups = false
+    for list in wanted { for w in list { if w.group > 0 { groups = true } } }
+    a.with_refs { refs => try {
+        let entries: Vec<u64> = []
+        for e in 0..a.entries.len() {
+            if wanted[e].len() == 0 { continue }
+            if refs.dexes[e].problem is .Some(what) { fail anchor_search_failed(a, what) }
+            entries.push(e)
+        }
+        let scans = std.tasks.par_map_dynamic(entries, 1) { e => scan_users(a, refs, e, ref, wanted[e], within) }
+        order_matches(a, refs, kind, scans, groups, by_site)?
+    } }?
+}
+
+priv fn scan_users(a: Apk, refs: ApkRefs, entry: u64, ref: u8, wanted: [Wanted], within: Option<Vec<u8>>) -> AnchorScan {
+    let v: view view.Dex = a.entries[entry].dex
+    let odd = refs.dexes[entry].odd
+    let out = AnchorScan.new()
+    for f in refs.dexes[entry].users_of_any(v, ref, wanted) {
+        if !class_in_package(v, f.class, within) { continue }
+        let from = out.hits.len()
+        try {
+            let code = v.code(f.method.code)?
+            ref_hits(v, code, ref, wanted, mut out.hits)?
+        } catch { dex.Bad { what, .. } => { out.problem = .Some(what) } }
+        keep_anchor_method(v, entry, f.class, f.method, from, odd, mut out)
+    }
+    out
+}
+
+/// Records the method whose hits start at `from`, if there are any. `odd` says whether the DEX file has
+/// opcodes to look for.
+priv fn keep_anchor_method(v: view.Dex, entry: u64, class: u32, m: view.Member, from: u64, odd: bool, mut out: AnchorScan) {
+    if out.hits.len() == from { return }
+    if odd && out.problem.is_none() && has_unknown_opcode(v, m.code) {
+        out.problem = .Some(
+            "invalid anchor search: Could not verify the Dalvik width of an instruction in ${v.type_text(v.class(class).ty)} (method ${m.id}).",
+        )
+    }
+    out.methods.push(AnchorMethod {
+        entry: entry.to_u32(), class, id: m.id, flags: m.flags, from: from.to_u32(), to: out.hits.len().to_u32(), site: 0,
+    })
+}
+
+priv fn has_unknown_opcode(v: view.Dex, off: u32) -> bool {
+    let code = v.code(off) catch { dex.Bad { .. } => return false }
+    let d = v.data.view_of()
+    let at = code.insns
+    let left = code.units.to_u64()
+    while left > 0 {
+        let units = units_at(d, at, left)
+        if units == 0 { return false }
+        let op = d[at]
+        if op_is_odd(op) && dexlib2_opcode_info(op.to_u16()).is_none() { return true }
+        if op == 0 && d[at + 1] > 3 { return true }
+        at = at + units * 2
+        left = left - units
+    }
+    false
+}
+
+priv fn scan_literals(a: Apk, values: [i64], within: Option<Vec<u8>>) -> Matches needs { std.tasks.Tasks } fails { Failure } {
+    a.with_refs { refs => try {
+        if refs.problem is .Some(what) { fail anchor_search_failed(a, what) }
+        let scans = std.tasks.par_map_dynamic(class_runs(a), 1) { run => scan_run(a, run, values, within, refs.dexes[run.entry].odd) }
+        order_matches(a, refs, .Integer, scans, values.len() > 1, true)?
+    } }?
+}
+
+priv fn scan_run(a: Apk, run: ClassRun, values: [i64], within: Option<Vec<u8>>, odd: bool) -> AnchorScan {
+    let v: view view.Dex = a.entries[run.entry].dex
+    let out = AnchorScan.new()
+    let methods: Vec<view.Member> = []
+    try {
+        for class in run.from..run.to {
+            if !class_in_package(v, class, within) { continue }
+            methods.clear()
+            methods_into(v, class, mut methods)?
+            for m in methods {
+                if m.code == 0 { continue }
+                let from = out.hits.len()
+                literal_hits(v, v.code(m.code)?, values, mut out.hits)?
+                keep_anchor_method(v, run.entry, class, m, from, odd, mut out)
+            }
+        }
+    } catch { dex.Bad { what, .. } => { out.problem = .Some(what) } }
+    out
+}
+
+priv fn anchor_search_failed(a: Apk, detail: str) -> Failure {
+    Failure {
+        retryable: true,
+        ..failure(
+            "SEARCH_FAILED", "Anchor search failed for APK '${a.path}': ${safe_message(detail)}",
+            "Retry once; if it persists, replace or re-obtain the APK.",
+        )
+    }
+}
+
+/// Puts the hits of all tasks in order: by group, class descriptor, entry, class, signature, and offset.
+/// By site, the group only breaks ties and equal methods of a class defined twice count as one.
+priv fn order_matches(a: Apk, refs: ApkRefs, kind: AnchorKind, scans: [AnchorScan], groups: bool, by_site: bool) -> Matches
+fails { Failure } {
+    let found: Vec<(u32, AnchorMethod)> = []
+    let total: u64 = 0
+    for i in 0..scans.len() {
+        if scans[i].problem is .Some(what) { fail anchor_search_failed(a, what) }
+        for m in scans[i].methods { found.push((i.to_u32(), m)) }
+        total = total + scans[i].hits.len()
+    }
+    found.sort_by { (x: (u32, AnchorMethod), y: (u32, AnchorMethod)) -> std.Ordering =>
+        let (p, q) = (x.1, y.1)
+        if p.entry == q.entry && p.class == q.class {
+            let c = compare_signatures(a, p, q)
+            return if c != .Equal { c } else { p.flags.cmp(q.flags) }
+        }
+        let c = anchor_rank(refs, p).cmp(anchor_rank(refs, q))
+        if c != .Equal { return c }
+        if p.entry != q.entry { p.entry.cmp(q.entry) } else { p.class.cmp(q.class) }
+    }
+    let out = Matches { kind, methods: Vec.with_capacity<AnchorMethod>(found.len()), hits: Vec.with_capacity<AnchorHit>(total) }
+    let twice = false
+    for i in 0..found.len() {
+        let (scan, m) = found[i]
+        if i > 0 {
+            let before = found[i - 1].1
+            if (before.entry != m.entry || before.class != m.class) && anchor_rank(refs, before) == anchor_rank(refs, m) { twice = true }
+        }
+        for h in scans[scan.to_u64()].hits.view_of()[m.from.to_u64()..m.to.to_u64()] {
+            out.hits.push(AnchorHit { method: i.to_u32(), hit: h })
+        }
+        out.methods.push(AnchorMethod { site: i.to_u32(), ..m })
+    }
+    if twice { merge_sites(a, refs, mut out.methods) }
+    if by_site && (twice || (groups && kind == .Integer)) {
+        // The hits are in order apart from the elements of one payload, and methods that count as one.
+        let methods = out.methods.view_of()
+        out.hits.sort_by { (x: AnchorHit, y: AnchorHit) -> std.Ordering =>
+            let c = methods[x.method.to_u64()].site.cmp(methods[y.method.to_u64()].site)
+            if c != .Equal { return c }
+            let o = x.hit.offset.cmp(y.hit.offset)
+            if o != .Equal { o } else { x.hit.group.cmp(y.hit.group) }
+        }
+    } else if !by_site && groups {
+        out.hits.sort_by { (x: AnchorHit, y: AnchorHit) -> std.Ordering => x.hit.group.cmp(y.hit.group) }
+    }
+    out
+}
+
+@inline
+priv fn anchor_rank(refs: ApkRefs, m: AnchorMethod) -> u32 { refs.ranks[m.entry.to_u64()][m.class.to_u64()] }
+
+/// Gives equal signatures of a class that is defined twice the same site, in signature order.
+priv fn merge_sites(a: Apk, refs: ApkRefs, mut methods: Vec<AnchorMethod>) {
+    let from: u64 = 0
+    while from < methods.len() {
+        let to = from + 1
+        while to < methods.len() && anchor_rank(refs, methods[to]) == anchor_rank(refs, methods[from]) { to = to + 1 }
+        let order: Vec<u64> = []
+        for i in from..to { order.push(i) }
+        order.sort_by { (x: u64, y: u64) -> std.Ordering => compare_signatures(a, methods[x], methods[y]) }
+        let site = from
+        for i in 0..order.len() {
+            if i > 0 && compare_signatures(a, methods[order[i - 1]], methods[order[i]]) != .Equal { site = from + i }
+            methods[order[i]].site = site.to_u32()
+        }
+        from = to
+    }
+}
+
+priv fn compare_signatures(a: Apk, x: AnchorMethod, y: AnchorMethod) -> std.Ordering {
+    let v: view view.Dex = a.entries[x.entry.to_u64()].dex
+    let w: view view.Dex = a.entries[y.entry.to_u64()].dex
+    let (m, n) = (v.method(x.id), w.method(y.id))
+    let (p, q) = (v.string_bytes(m.name), w.string_bytes(n.name))
+    let at = std.bytes.common_prefix_len(p, q)
+    // The name is followed by a parenthesis in a signature, so a shorter one does not always come first.
+    if at < p.len() || at < q.len() {
+        let l: u8 = if at < p.len() { p[at] } else { '(' }
+        let r: u8 = if at < q.len() { q[at] } else { '(' }
+        if l != r { return l.cmp(r) }
+    }
+    v.proto_text(m.proto).cmp(w.proto_text(n.proto))
+}
+
+/// Without white space at the ends, as Kotlin's `trim` has it: file separators count.
+priv fn anchor_trim(s: str) -> str {
+    let from = s.len()
+    let to: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let c = std.text.decode_char(s, at)
+        let next = at + c.len
+        if !(std.text.is_whitespace(c.c) || (c.c >= 0x1c && c.c <= 0x1f)) {
+            if from == s.len() { from = at }
+            to = next
+        }
+        at = next
+    }
+    if from >= to { "" } else { s[from..to].clone() }
+}
+
+pub fn strip_package_l(value: str) -> str { if value.starts_with("L") { value[1..].clone() } else { value.clone() } }
+
+priv fn push_new_alias(mut out: Vec<str>, value: str) { if !out.contains(value) { out.push(value.clone()) } }
+
+/// The descriptor spellings a type anchor matches, in order.
+pub fn descriptor_aliases(raw: str) -> Vec<str> {
+    let value = anchor_trim(raw)
+    let out: Vec<str> = []
+    if value.starts_with("[") {
+        for alias in descriptor_aliases(value[1..]) {
+            push_new_alias(mut out, "[$alias")
+            push_new_alias(mut out, alias)
+        }
+        return out
+    }
+    let body = strip_package_l(value)
+    if body.ends_with(";") { body = body[0..body.len() - 1].clone() }
+    body = body.replace(".", "/")
+    if body == "" { return [value] }
+    let dotted = body.replace("/", ".")
+    push_new_alias(mut out, value)
+    push_new_alias(mut out, "L$body;")
+    push_new_alias(mut out, body)
+    push_new_alias(mut out, dotted)
+    push_new_alias(mut out, "L$dotted;")
+    out
+}
+
+/// The reference spellings a method anchor matches, in order.
+pub fn method_aliases(raw: str) -> Vec<str> {
+    let value = anchor_trim(raw)
+    let arrow = value.find("->") catch { NotFound {} => 0 }
+    if arrow == 0 { return [value] }
+    let out: Vec<str> = []
+    for owner in descriptor_aliases(value[0..arrow]) {
+        if owner.starts_with("L") && owner.ends_with(";") { push_new_alias(mut out, "$owner${value[arrow..]}") }
+    }
+    push_new_alias(mut out, value)
+    out
+}
+
+/// A parsed integer as sign and magnitude.
+@derive(Copy)
+pub struct Whole { negative: bool, size: u64 }
+
+/// Digits with an optional sign. None when there are no digits, or more than 64 bits.
+priv fn parse_whole(text: str, radix: u64) -> Option<Whole> {
+    let at: u64 = if text.starts_with("-") || text.starts_with("+") { 1 } else { 0 }
+    if at == text.len() { return .None }
+    let size: u64 = 0
+    let b: [u8] = text
+    for c in b[at..] {
+        let digit: u64 = if c >= '0' && c <= '9' {
+            (c - '0').to_u64()
+        } else if std.text.is_ascii_hexdigit(c) {
+            (std.text.ascii_lower(c) - 'a').to_u64() + 10
+        } else {
+            return .None
+        }
+        if digit >= radix || size > (std.u64.MAX - digit) / radix { return .None }
+        size = size * radix + digit
+    }
+    .Some(Whole { negative: text.starts_with("-") && size > 0, size })
+}
+
+pub fn Whole.wrapped(w: Whole) -> i64 { (if w.negative { w.size.wrapping_neg() } else { w.size }).to_i64() }
+
+priv fn starts_ci(text: str, prefix: str) -> bool {
+    text.len() >= prefix.len() && std.bytes.eq_ignore_ascii_case(text, 0, prefix.len(), prefix)
+}
+
+/// An integer anchor: the signed 64-bit value it names, and whether it fits 32 bits, signed or not.
+priv fn parse_integer(value: str) -> Option<(i64, bool)> {
+    let raw = anchor_trim(value)
+    let b: [u8] = raw
+    if starts_ci(raw, "-0x") {
+        let .Some(n) = parse_whole(raw[3..], 16) else { return .None }
+        if !n.negative && n.size > 0x8000000000000000 { return .None }
+        let v = Whole { negative: !n.negative, size: n.size }
+        return .Some((v.wrapped(), n.size <= if n.negative { 0x7fffffff } else { 0x80000000 }))
+    }
+    let bare = raw.len() == 8
+    for c in b { if !std.text.is_ascii_hexdigit(c) { bare = false } }
+    if bare || starts_ci(raw, "0x") {
+        let .Some(n) = parse_whole(if bare { raw } else { raw[2..].clone() }, 16) else { return .None }
+        let small = n.negative || n.size <= 0xffffffff
+        return .Some((if small { n.wrapped().to_i32().to_i64() } else { n.wrapped() }, small))
+    }
+    let .Some(n) = parse_whole(raw, 10) else { return .None }
+    if n.size > if n.negative { 0x8000000000000000u64 } else { 0x7fffffffffffffffu64 } { return .None }
+    let v = n.wrapped()
+    if v >= 0 && v <= 0xffffffff { return .Some((v.to_i32().to_i64(), true)) }
+    .Some((v, v < 0 && v >= -2147483648))
+}
+
+/// The values an integer anchor matches. A 32-bit one also matches its zero-extended form, because
+/// narrow literals are sign-extended and wide ones may not be.
+pub fn integer_query_values(value: str) -> Vec<i64> fails { Failure } {
+    let .Some((canonical, fits)) = parse_integer(value) else {
+        fail failure(
+            "INVALID_ARGUMENT", "anchor '$value' is not a valid signed 64-bit integer or hexadecimal literal.",
+            "Provide a valid hex (e.g. '0x7f1402dc') or decimal integer.",
+        )
+    }
+    if !fits { return [canonical] }
+    let signed = canonical.to_i32().to_i64()
+    if signed < 0 { [signed, signed & 0xffffffff] } else { [signed] }
+}
+
+/// `0x` and the two's complement: 8 digits when the value fits 32 bits, else 16.
+pub fn canonical_hex(value: i64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("0x")
+    // A negative value always prints all 64 bits.
+    let width: u64 = if value >= 0 && value <= 0xffffffff { 8 } else { 16 }
+    out.push_hex(value.to_u64(), width, .Lower)
+    std.bytes.Bytes.into_str_lossy(move out)
+}

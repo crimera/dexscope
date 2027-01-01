@@ -1,0 +1,971 @@
+namespace server
+
+const DEFAULT_MAX_HUNKS: i32 = 10
+const MAX_MAX_HUNKS: i32 = 50
+const DEFAULT_DIFF_CONTEXT: i32 = 3
+const MAX_DIFF_CONTEXT: i32 = 10
+const MIN_DIFF_LIMIT: i32 = 50
+const DEFAULT_DIFF_LIMIT: i32 = 500
+const MAX_DIFF_LIMIT: i32 = 2000
+const MAX_HUNK_LINES: u64 = 256
+const MAX_DIFF_ROWS: u64 = 512
+const MAX_DIFF_LINE_LENGTH: u64 = 4096
+const COMPOSER_TYPE: str = "Landroidx/compose/runtime/Composer;"
+
+@derive(Copy, Eq)
+priv enum DiffMode { Summary, Unified, SideBySide }
+
+priv struct DiffRequest {
+    source_apk: str,
+    source_method: str,
+    target_apk: str,
+    target_method: str,
+    normalize_registers: bool,
+    normalize_types: bool,
+    mode: DiffMode,
+    max_hunks: i32,
+    context: i32,
+    limit: i32,
+}
+
+/// `diff_methods`: compares the instructions of two methods, usually of two versions of an app.
+pub fn diff_methods(ctx: Ctx, args: Args) -> Answer needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+    let r = diff_request(args)?
+    ctx.repo.with_apk(r.source_apk) { a =>
+        try {
+            let from = diff_method(a, r.source_apk, r.source_method, "SOURCE")?
+            ctx.repo.with_apk(r.target_apk) { b => try diff_answer(a, from, b, r) }?
+        }
+    }?
+}
+
+priv fn bad_diff(message: str) -> Failure {
+    failure("INVALID_ARGUMENT", message, "Correct the diff_methods arguments using the documented schema, then retry.")
+}
+
+// The request.
+
+priv fn diff_given(args: Args, name: str) -> Option<std.json.Value> {
+    let .Some(value) = args.get(name) else { return .None }
+    if value is .Null { .None } else { .Some(value) }
+}
+
+/// The first of several values that is there, or null.
+priv fn first_diff_given(args: Args, names: [str]) -> std.json.Value {
+    for name in names { if diff_given(args, name) is .Some(value) { return value } }
+    .Null
+}
+
+priv fn diff_request(args: Args) -> DiffRequest needs { std.sys.Fs } fails { Failure } {
+    // The server reads `hints` for every command.
+    let m = args.without("apk").without("hints")
+    for name in [("source_apk", "sourceApk"), ("target_apk", "targetApk")] {
+        if !m.has(name.0) {
+            let value = first_diff_given(m, [name.1.clone()])
+            m = m.without(name.1)
+            m.set(name.0, value)
+        }
+    }
+    let legacy = m.without("")
+    m = m.without("method")
+    if !m.has("source_method") {
+        m = m.without("sourceMethod")
+        m.set("source_method", first_diff_given(legacy, ["sourceMethod", "method"]))
+    }
+    if !m.has("target_method") {
+        let value = first_diff_given(m, ["targetMethod", "source_method"])
+        if value is .Null { value = first_diff_given(legacy, ["method"]) }
+        m = m.without("targetMethod")
+        m.set("target_method", value)
+    }
+    for name in ["source_apk", "target_apk"] {
+        if m.get(name) is .Some(.Str { value }) { m.set(name, .Str { value: normalize(value)? }) }
+    }
+
+    let source_class = class_of_side(m, "source_class")
+    m = m.without("source_class")
+    let .Some(.Str { value: source_method }) = m.get("source_method") else {
+        fail failure(
+            "INVALID_ARGUMENT", "source_method must be provided.", "Provide a full Lclass;->method(args)return descriptor.",
+        )
+    }
+    m.set("source_method", .Str { value: full_method_descriptor(source_method, source_class)? })
+    let target_class = class_of_side(m, "target_class")
+    m = m.without("target_class")
+    if m.get("target_method") is .Some(.Str { value }) {
+        m.set("target_method", .Str { value: full_method_descriptor(value, target_class)? })
+    }
+    if m.get("target_fingerprint") is .Some(value) { if value.is_object() { check_fingerprint_parameters(Args.of(value))? } }
+
+    let allowed = ["source_apk", "source_method", "target_apk", "target_method", "target_fingerprint", "options"]
+    if first_unknown(m, allowed) is .Some(name) { fail bad_diff("Unknown diff_methods argument '$name'.") }
+    let source_apk = diff_string(m, "source_apk")?
+    let source = diff_string(m, "source_method")?
+    let target_apk = diff_string(m, "target_apk")?
+    if !is_diff_text(m.get("target_method")) { fail bad_diff("target_method must be a non-empty string when provided.") }
+    let target = diff_string(m, "target_method")?
+    if m.get("target_fingerprint") is .Some(value) {
+        check_diff_fingerprint(value)?
+        fail bad_diff("Provide exactly one of target_method or target_fingerprint.")
+    }
+
+    let options = Args.of(.Null)
+    if m.get("options") is .Some(value) {
+        if !value.is_object() { fail bad_diff("options must be an object.") }
+        options = Args.of(value)
+    }
+    let known = [
+        "normalize_registers", "normalize_types", "ignore_debug_info", "diff_mode", "max_hunks", "context_lines", "limit",
+    ]
+    if first_unknown(options, known) is .Some(name) { fail bad_diff("Unknown diff_methods.options property '$name'.") }
+    let mode: DiffMode = .Unified
+    if diff_given(options, "diff_mode") is .Some(value) {
+        match value.as_str() ?? "" {
+            "summary" => mode = .Summary
+            "unified" => {}
+            "side_by_side" => mode = .SideBySide
+            _ => fail bad_diff("options.diff_mode must be summary, unified, or side_by_side.")
+        }
+    }
+    let normalize_registers = diff_bool(options, "normalize_registers", true)?
+    let normalize_types = diff_bool(options, "normalize_types", false)?
+    let _ = diff_bool(options, "ignore_debug_info", true)?
+    let max_hunks = diff_int(options, "max_hunks", DEFAULT_MAX_HUNKS)?
+    let context = diff_int(options, "context_lines", DEFAULT_DIFF_CONTEXT)?
+    let limit = diff_int(options, "limit", DEFAULT_DIFF_LIMIT)?
+
+    let wrong = if parse_full_descriptor(source).is_none() {
+        "source_method"
+    } else if parse_full_descriptor(target).is_none() {
+        "target_method"
+    } else {
+        ""
+    }
+    if wrong != "" { fail bad_diff("$wrong must use Lclass;->method(parameter-descriptors)return-descriptor format.") }
+    if max_hunks < 1 || max_hunks > MAX_MAX_HUNKS { fail bad_diff("max_hunks must be between 1 and $MAX_MAX_HUNKS.") }
+    if context < 0 || context > MAX_DIFF_CONTEXT { fail bad_diff("context_lines must be between 0 and $MAX_DIFF_CONTEXT.") }
+    if limit < MIN_DIFF_LIMIT || limit > MAX_DIFF_LIMIT {
+        fail bad_diff("limit must be between $MIN_DIFF_LIMIT and $MAX_DIFF_LIMIT.")
+    }
+    DiffRequest {
+        source_apk, source_method: source, target_apk, target_method: target, normalize_registers, normalize_types, mode,
+        max_hunks, context, limit,
+    }
+}
+
+priv fn class_of_side(m: Args, name: str) -> Option<str> {
+    if m.get(name) is .Some(.Str { value }) { .Some(normalize_class_descriptor(value)) } else { .None }
+}
+
+/// `Lclass;->method(args)ret`, from that, `pkg.Class.method(args)ret`, or a method of `class`.
+priv fn full_method_descriptor(value: str, class: Option<str>) -> str fails { Failure } {
+    let hint = "Use Lclass;->method(args)return syntax or provide the defining class."
+    let arrow = value.find("->") catch { NotFound {} => value.len() }
+    if value.starts_with("->") {
+        let .Some(owner) = class else {
+            fail failure("INVALID_ARGUMENT", "A defining class is required for a ->method descriptor.", hint)
+        }
+        return "$owner$value"
+    }
+    if arrow < value.len() { return "${normalize_class_descriptor(value[0..arrow])}${value[arrow..]}" }
+    if class is .Some(owner) { return "$owner->$value" }
+    let open = value.find("(") catch { NotFound {} => 0 }
+    let dot = value[0..open].rfind(".") catch { NotFound {} => 0 }
+    if dot == 0 { fail failure("INVALID_ARGUMENT", "A full method descriptor is required.", hint) }
+    "${normalize_class_descriptor(value[0..dot])}->${value[dot + 1..]}"
+}
+
+/// The class and `name(params)return` of a full descriptor.
+priv fn parse_full_descriptor(value: str) -> Option<(str, str)> {
+    let end = value.find(";->") catch { NotFound {} => return .None }
+    if end <= 1 || !value.starts_with("L") || !is_plain_name(value[1..end], ";[") { return .None }
+    if !is_full_method_signature(value[end + 3..]) { return .None }
+    .Some((value[0..end + 1].clone(), value[end + 3..].clone()))
+}
+
+priv fn is_diff_text(value: Option<std.json.Value>) -> bool {
+    if value is .Some(.Str { value: text }) { text != "" } else { false }
+}
+
+priv fn diff_string(m: Args, name: str) -> str fails { Failure } {
+    if m.get(name) is .Some(.Str { value }) { if value != "" { return value.clone() } }
+    fail bad_diff("$name must be a non-empty string.")
+}
+
+priv fn diff_bool(m: Args, name: str, otherwise: bool) -> bool fails { Failure } {
+    match m.get(name) {
+        .None => otherwise
+        .Some(.Bool { value }) => value
+        _ => fail bad_diff("$name must be a boolean.")
+    }
+}
+
+priv fn diff_int(m: Args, name: str, otherwise: i32) -> i32 fails { Failure } {
+    let .Some(value) = m.get(name) else { return otherwise }
+    if !(value is .Number { .. }) { fail bad_diff("$name must be an integer.") }
+    let .Some(n) = value.as_i64() else { fail bad_diff("$name must be an integer.") }
+    if n < -0x80000000 || n > 0x7fffffff { fail bad_diff("$name is outside the supported integer range.") }
+    n.to_i32()
+}
+
+priv fn first_unknown(m: Args, allowed: [str]) -> Option<str> {
+    let out: Option<str> = .None
+    for key in m.keys {
+        let known = false
+        for name in allowed { if name == key { known = true } }
+        if known { continue }
+        if out is .Some(best) { if cmp_utf16(key, best) != .Less { continue } }
+        out = .Some(key.clone())
+    }
+    out
+}
+
+// A fingerprint is only checked: a method is always given as well, so it is refused in the end.
+
+priv fn check_fingerprint_parameters(f: Args) -> () fails { Failure } {
+    let .Some(.List { items }) = f.get("parameters") else { return }
+    for i in 0..items.len() {
+        if !(items[i] is .Str { .. }) {
+            fail failure(
+                "INVALID_ARGUMENT", "target_fingerprint.parameters[$i] must be a string.",
+                "Provide Dalvik type descriptors or parameter wildcards.",
+            )
+        }
+    }
+}
+
+priv fn check_diff_optional(m: Args, name: str, trimmed: bool) -> () fails { Failure } {
+    let .Some(value) = m.get(name) else { return }
+    if value is .Str { value: text } { if text != "" && !(trimmed && kotlin_trimmed(text) == "") { return } }
+    fail bad_diff("$name must be a non-empty string when provided.")
+}
+
+priv fn check_diff_strings(m: Args, name: str, trimmed: bool) -> () fails { Failure } {
+    let .Some(value) = m.get(name) else { return }
+    let count: u64 = 129
+    if value is .List { items } { count = items.len() }
+    if count > 128 { fail bad_diff("$name must be an array containing at most 128 strings.") }
+    let .List { items } = value else { return }
+    for i in 0..items.len() {
+        let text = items[i].as_str() ?? ""
+        if text == "" || (trimmed && kotlin_trimmed(text) == "") { fail bad_diff("$name[$i] must be a non-empty string.") }
+    }
+}
+
+priv fn check_diff_fingerprint(raw: std.json.Value) -> () fails { Failure } {
+    if !raw.is_object() { fail bad_diff("target_fingerprint must be an object.") }
+    let f = Args.of(raw)
+    let allowed = ["defining_class", "name", "access_flags", "return_type", "parameters", "strings", "filters"]
+    if first_unknown(f, allowed) is .Some(name) { fail bad_diff("Unknown target_fingerprint property '$name'.") }
+    if f.get("filters") is .Some(value) { check_fingerprint_filters(value)? }
+    // Any text for the class becomes a descriptor.
+    if f.get("defining_class") is .Some(value) {
+        if !(value is .Str { .. }) { fail bad_diff("defining_class must be a non-empty string when provided.") }
+    }
+    check_diff_optional(f, "name", false)?
+    check_diff_strings(f, "access_flags", false)?
+    check_diff_optional(f, "return_type", true)?
+    check_diff_strings(f, "parameters", true)?
+    check_diff_strings(f, "strings", false)?
+}
+
+priv fn check_fingerprint_filters(value: std.json.Value) -> () fails { Failure } {
+    let items: Vec<std.json.Value> = []
+    if value is .List { items: all } { for i in 0..all.len() { items.push(all[i].clone()) } }
+    if items.len() == 0 || items.len() > 64 {
+        fail bad_diff("target_fingerprint.filters must contain between 1 and 64 objects.")
+    }
+    for i in 0..items.len() {
+        if !items[i].is_object() { fail bad_diff("target_fingerprint.filters[$i] must be an object.") }
+        let f = Args.of(items[i])
+        if first_unknown(f, ["opcode", "string", "literal", "method_call", "field_access", "location"]) is .Some(name) {
+            fail bad_diff("Unknown target_fingerprint.filters[$i] property '$name'.")
+        }
+        if f.get("literal") is .Some(literal) {
+            if !(literal is .Str { .. }) && !(literal is .Number { .. }) {
+                fail bad_diff("target_fingerprint.filters[$i].literal must be an integer or hexadecimal string.")
+            }
+        }
+        for name in ["opcode", "string", "method_call", "field_access", "location"] { check_diff_optional(f, name, false)? }
+    }
+}
+
+// The two methods.
+
+priv struct DiffMethod { at: ClassRef, slot: MethodSlot, class: str }
+
+priv fn diff_method(a: Apk, apk: str, full: str, role: str) -> DiffMethod fails { Failure } {
+    let .Some((class, signature)) = parse_full_descriptor(full) else { fail internal_error("invalid method descriptor") }
+    let found = a.find(class)
+    if found.len() == 0 {
+        fail failure(
+            "${role}_CLASS_NOT_FOUND", "Class '$class' was not found in APK '$apk'.",
+            "Use search_anchors or inspect_method to verify the class descriptor.",
+        )
+    }
+    if found.len() > 1 {
+        fail failure(
+            "${role}_CLASS_AMBIGUOUS", "Class '$class' appears in multiple DEX entries in APK '$apk'.",
+            "Use an APK with a unique definition for the requested class.",
+        )
+    }
+    let v = a.dex(found[0])
+    let slots: Vec<MethodSlot> = []
+    for m in class_methods(v, found[0].index)? { if v.signature(m.method) == signature { slots.push(m) } }
+    if slots.len() == 0 {
+        fail failure(
+            "${role}_METHOD_NOT_FOUND", "Method '$full' was not found in APK '$apk'.",
+            "Verify the descriptor with search_anchors or use target_fingerprint.",
+        )
+    }
+    if slots.len() > 1 {
+        fail failure(
+            "${role}_METHOD_AMBIGUOUS", "Multiple methods with signature '$signature' were found on class '$class'.",
+            "Use a readable APK with unique method signatures.",
+        )
+    }
+    if !slots[0].has_bytecode() {
+        fail failure(
+            "METHOD_NO_IMPLEMENTATION", "Method '$full' has no concrete DEX implementation.",
+            "Choose a non-abstract, non-native method containing executable bytecode.",
+        )
+    }
+    DiffMethod { at: found[0], slot: slots[0], class }
+}
+
+/// What the diagnostics need of an instruction. `register` is the first of a plain register list.
+priv struct DiffFact { info: OpcodeInfo, literal: Option<i64>, wide: bool, register: Option<u32> }
+
+priv struct DiffSide {
+    apk: str,
+    method: str,
+    registers: u32,
+    units: i64,
+    parameters: Vec<str>,
+    is_static: bool,
+    returns: str,
+    /// The text of the first instructions, up to the limit.
+    tokens: Vec<str>,
+    facts: Vec<DiffFact>,
+}
+
+priv fn diff_side(a: Apk, apk: str, m: DiffMethod, r: DiffRequest) -> DiffSide fails { Failure } {
+    let v = a.dex(m.at)
+    let d = Disassembly.new(v, m.class, m.slot, false) catch {
+        Failure { message, .. } => fail failure(
+            "BYTECODE_AMBIGUOUS",
+            if message.starts_with("Could not inspect") { "Could not verify${message[17..]}" } else { message },
+            "Replace or re-obtain the APK; diff_methods will not guess over ambiguous bytecode.",
+        )
+    }
+    let names = diff_register_names(d, r.normalize_registers)
+    let tokens: Vec<str> = []
+    let facts: Vec<DiffFact> = []
+    let units: i64 = 0
+    for i in 0..d.len() {
+        let insn = d.insns[i]
+        if i < r.limit.to_u64() {
+            let token = diff_token(d, v, i, names, r.normalize_types) catch {
+                Unrenderable {} => fail failure(
+                    "BYTECODE_AMBIGUOUS",
+                    "Could not normalize instruction $i at code offset ${d.offsets[i]}: Could not render ${insn.info.name()}.",
+                    "Use inspect_method to verify the instruction and retry with a readable APK.",
+                )
+            }
+            tokens.push(token)
+        }
+        units = units + insn.units.to_i64()
+        let listed = insn.shape != .Range && insn.register_count() > 0
+        facts.push(DiffFact {
+            info: insn.info, literal: insn.literal, wide: insn.is_wide_literal(),
+            register: if listed { .Some(insn.regs[0]) } else { .None },
+        })
+    }
+    let parameters: Vec<str> = []
+    for p in d.layout.parameters { parameters.push(p.descriptor.clone()) }
+    DiffSide {
+        apk: apk.clone(), method: "${m.class}->${d.signature}", registers: d.layout.register_count, units,
+        parameters: move parameters, is_static: d.layout.receiver.is_none(),
+        returns: v.type_text(v.proto(v.method(m.slot.method).proto).ret), tokens: move tokens, facts: move facts,
+    }
+}
+
+/// The name of each register. Normalized, parameters have their `p` names and the other registers are
+/// numbered in the order they are used.
+priv fn diff_register_names(d: Disassembly, normalized: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in 0..d.layout.register_count { out.push(if normalized { "" } else { "v$r" }) }
+    if !normalized { return out }
+    if d.layout.receiver is .Some(r) { out[r.to_u64()] = "p0" }
+    for p in d.layout.parameters { for k in 0..p.width { out[(p.register + k).to_u64()] = "p${p.alias}" } }
+    let next: u64 = 0
+    for insn in d.insns {
+        for k in 0..insn.register_count() {
+            let r = insn.register(k).to_u64()
+            if out[r] != "" { continue }
+            out[r] = "v$next"
+            next = next + 1
+        }
+    }
+    out
+}
+
+/// An instruction with an operand that cannot be written.
+priv struct Unrenderable {}
+
+/// The instruction as it is compared: targets are instruction indexes, and names can be normalized.
+priv fn diff_token(d: Disassembly, v: view.Dex, i: u64, names: [str], types: bool) -> str fails { Unrenderable } {
+    let insn = d.insns[i]
+    let operands: Vec<str> = []
+    if insn.shape == .Range {
+        let all: Vec<str> = []
+        for k in 0..insn.register_count() { all.push(names[insn.register(k).to_u64()].clone()) }
+        operands.push("{${std.text.join(all, ", ")}}")
+    } else {
+        for k in 0..insn.register_count() { operands.push(names[insn.regs[k].to_u64()].clone()) }
+    }
+    if insn.literal is .Some(value) { operands.push(diff_literal(value, insn.is_wide_literal())) }
+    if insn.reference != .None {
+        operands.push(diff_reference(v, insn.reference, insn.index, types)?)
+        // The prototype of a polymorphic call has no normalized form.
+        if insn.second_reference(v).is_some() { fail Unrenderable {} }
+    }
+    if insn.branch is .Some(branch) { operands.push(diff_target(d, d.offsets[i], branch)?) }
+    if insn.op == 0x100 || insn.op == 0x200 {
+        let .Some(from) = d.switch_of[i] else { fail Unrenderable {} }
+        let cases: Vec<str> = []
+        for k in 0..insn.size.to_u64() {
+            let (key, relative) = insn.switch_element(v, k)
+            cases.push("$key->${diff_target(d, from, relative)?}")
+        }
+        operands.push("[${std.text.join(cases, ", ")}]")
+    }
+    if insn.odex_operand(v) is .Some(extra) {
+        operands.push("${if insn.info.format == .F20bc { "verification@" } else { extra.1 }}${extra.2}")
+    }
+    if insn.op == 0x300 {
+        let elements: Vec<str> = []
+        for k in 0..insn.element_count(v) { elements.push("${insn.array_element(v, k)}") }
+        operands.push("array(${insn.size}:${std.text.join(elements, ",")})")
+    }
+    let name = std.text.lower(normalize_opcode_name(insn.info.smali()))
+    if operands.len() == 0 { name } else { "$name ${std.text.join(operands, ", ")}" }
+}
+
+priv fn diff_target(d: Disassembly, base: u32, relative: i32) -> str fails { Unrenderable } {
+    let .Some(i) = d.index_at(base.to_i64() + relative.to_i64()) else { fail Unrenderable {} }
+    ":L_target_$i"
+}
+
+/// All digits, as unsigned hexadecimal.
+priv fn diff_literal(value: i64, wide: bool) -> str {
+    let out = "0x"
+    if wide {
+        std.text.push_hex_u64(mut out, value.to_u64(), 16)
+    } else {
+        std.text.push_hex_u64(mut out, value.to_u64() & 0xffffffff, 8)
+    }
+    out
+}
+
+priv fn diff_reference(v: view.Dex, kind: ReferenceKind, i: u32, types: bool) -> str fails { Unrenderable } {
+    match kind {
+        .String => {
+            if i >= v.string_count { fail Unrenderable {} }
+            "\"${v.string(i).replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")}\""
+        }
+        .Type => {
+            if i >= v.type_count { fail Unrenderable {} }
+            diff_type(v.type_text(i), types)?
+        }
+        .Field => {
+            if i >= v.field_count { fail Unrenderable {} }
+            let f = v.field(i)
+            let owner = v.type_text(f.class)
+            let name = if types && !is_platform_type(owner) { "*" } else { v.string(f.name) }
+            "${diff_type(owner, types)?}->$name:${diff_type(v.type_text(f.ty), types)?}"
+        }
+        .Method => {
+            if i >= v.method_count { fail Unrenderable {} }
+            let m = v.method(i)
+            let owner = v.type_text(m.class)
+            let name = if types && !is_platform_type(owner) { "*" } else { v.string(m.name) }
+            let out = "${diff_type(owner, types)?}->$name("
+            for p in v.params(m.proto) { out.push(diff_type(v.type_text(p), types)?) }
+            out.push(")")
+            out.push(diff_type(v.type_text(v.proto(m.proto).ret), types)?)
+            out
+        }
+        _ => fail Unrenderable {}
+    }
+}
+
+priv fn is_platform_type(descriptor: str) -> bool {
+    for prefix in ["Ljava/", "Ljavax/", "Lkotlin/", "Lkotlinx/", "Landroid/", "Landroidx/", "Lcom/google/android/"] {
+        if descriptor.starts_with(prefix) { return true }
+    }
+    false
+}
+
+/// A descriptor, where every class that is not part of the platform reads the same if `normalized`.
+priv fn diff_type(descriptor: str, normalized: bool) -> str fails { Unrenderable } {
+    if !normalized { return descriptor.clone() }
+    let at: u64 = 0
+    while at < descriptor.len() && descriptor.byte(at) == '[' { at = at + 1 }
+    if at == descriptor.len() || descriptor.byte(at) != 'L' { return descriptor.clone() }
+    if !descriptor.ends_with(";") { fail Unrenderable {} }
+    if is_platform_type(descriptor[at..]) { return descriptor.clone() }
+    "${descriptor[0..at]}L<obfuscated>;"
+}
+
+// The edit script.
+
+@derive(Copy, Eq)
+priv enum EditKind { Equal, Delete, Insert }
+
+/// `source` and `target` are where both sides are before this step.
+@derive(Copy)
+priv struct Edit { kind: EditKind, source: u64, target: u64 }
+
+/// Numbers that are equal where the texts are.
+priv fn diff_intern(mut known: Map<str, u32>, texts: [str]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for text in texts {
+        let next = known.len().to_u32()
+        let id = known.lookup(text) ?? next
+        if id == next { known.insert(text.clone(), next) }
+        out.push(id)
+    }
+    out
+}
+
+/// The shortest edit script, by Myers' algorithm.
+priv fn shortest_edits(source: [str], target: [str]) -> Vec<Edit> {
+    let known = Map.new<str, u32>()
+    let a = diff_intern(mut known, source)
+    let b = diff_intern(mut known, target)
+    let n = a.len().to_i64()
+    let m = b.len().to_i64()
+    let max = n + m
+    if max == 0 { return [] }
+    let furthest = Vec.filled<i64>((max * 2 + 1).to_u64(), 0)
+    // Before each distance, the positions that the previous one reached: every second diagonal, so
+    // `distance` of them.
+    let trace: Vec<u16> = []
+    for distance in 0..=max {
+        let k = 1 - distance
+        while k < distance {
+            trace.push(furthest[(max + k).to_u64()].to_u16())
+            k = k + 2
+        }
+        let diagonal = -distance
+        while diagonal <= distance {
+            let at = (max + diagonal).to_u64()
+            let down = diagonal == -distance || (diagonal != distance && furthest[at - 1] < furthest[at + 1])
+            let x = if down { furthest[at + 1] } else { furthest[at - 1] + 1 }
+            let y = x - diagonal
+            while x < n && y < m {
+                if a[x.to_u64()] != b[y.to_u64()] { break }
+                x = x + 1
+                y = y + 1
+            }
+            furthest[at] = x
+            if x >= n && y >= m { return diff_trace_back(trace, distance, n, m) }
+            diagonal = diagonal + 2
+        }
+    }
+    []
+}
+
+priv fn diff_trace_back(trace: [u16], last: i64, n: i64, m: i64) -> Vec<Edit> {
+    let out: Vec<Edit> = []
+    let x = n
+    let y = m
+    let distance = last
+    while distance > 0 {
+        let row = distance * (distance - 1) / 2
+        let diagonal = x - y
+        // The neighbours in the row, which starts at diagonal `1 - distance`.
+        let right = (row + (diagonal + distance) / 2).to_u64()
+        let down = diagonal == -distance || (diagonal != distance && trace[right - 1] < trace[right])
+        let before = (if down { trace[right] } else { trace[right - 1] }).to_i64()
+        let before_y = before - (if down { diagonal + 1 } else { diagonal - 1 })
+        while x > before && y > before_y {
+            x = x - 1
+            y = y - 1
+            out.push(Edit { kind: .Equal, source: x.to_u64(), target: y.to_u64() })
+        }
+        if x == before { y = y - 1 } else { x = x - 1 }
+        out.push(Edit { kind: if down { .Insert } else { .Delete }, source: x.to_u64(), target: y.to_u64() })
+        distance = distance - 1
+    }
+    while x > 0 && y > 0 {
+        x = x - 1
+        y = y - 1
+        out.push(Edit { kind: .Equal, source: x.to_u64(), target: y.to_u64() })
+    }
+    out.reverse()
+    out
+}
+
+// Diagnostics.
+
+priv struct ParameterChange { index: u64, descriptor: str, synthetic: Option<str> }
+
+priv fn composer_index(side: DiffSide) -> Option<u64> {
+    for i in 0..side.parameters.len() { if side.parameters[i] == COMPOSER_TYPE { return .Some(i) } }
+    .None
+}
+
+/// What the Compose compiler added a parameter for, if it did.
+priv fn synthetic_kind(target: DiffSide, i: u64) -> Option<str> {
+    if target.parameters[i] == COMPOSER_TYPE { return .Some("COMPOSE_COMPOSER") }
+    if composer_index(target) is .Some(composer) {
+        if target.parameters[i] == "I" && i > composer { return .Some("COMPOSE_BITMASK") }
+    }
+    .None
+}
+
+priv struct DiffNotes { seen: Set<str>, items: Vec<str> }
+
+/// Adds a diagnostic, unless there is one like it.
+priv fn diff_note(
+    mut n: DiffNotes, kind: str, severity: str, source: Option<u64>, target: Option<u64>, summary: str, detail: str, remedy: str,
+) {
+    let o = Obj.new()
+    o.text("type", kind)
+    o.text("severity", severity)
+    if source is .Some(i) { o.int("source_index", i.to_i64()) }
+    if target is .Some(i) { o.int("target_index", i.to_i64()) }
+    let from = if source is .Some(i) { "$i" } else { "" }
+    let to = if target is .Some(i) { "$i" } else { "" }
+    if !n.seen.insert("$kind $from $to $summary") { return }
+    o.text("summary", summary)
+    o.text("detail", detail)
+    o.text("remediation", remedy)
+    n.items.push(o.done())
+}
+
+priv fn note_signature(mut n: DiffNotes, a: DiffSide, b: DiffSide, additions: [ParameterChange], removals: [ParameterChange]) {
+    if composer_index(b) is .Some(i) {
+        if composer_index(a).is_none() {
+            diff_note(
+                mut n, "COMPOSE_COMPOSER_ADDED", "WARNING", .Some(0), .Some(i), "Compose Composer parameter added at index $i",
+                "The target signature introduces $COMPOSER_TYPE at parameter index $i.",
+                "Update the fingerprint parameter list and shift injected Compose arguments.",
+            )
+        }
+    }
+    for p in additions {
+        if (p.synthetic ?? "") != "COMPOSE_BITMASK" { continue }
+        let alias: u32 = if b.is_static { 0 } else { 1 }
+        for i in 0..p.index { alias = alias + type_words(b.parameters[i]) }
+        diff_note(
+            mut n, "COMPOSE_BITMASK_ADDED", "WARNING", .Some(0), .Some(p.index),
+            "New trailing bitmask parameter added at index ${p.index}",
+            "Parameter p$alias (type 'I') was added after the Composer parameter. Compose compiler introduced an additional default or changed bitmask.",
+            "Update the fingerprint signature and account for the new bitmask in analyze_registers.",
+        )
+    }
+    for p in additions {
+        if p.synthetic.is_some() { continue }
+        diff_note(
+            mut n, "METHOD_PARAM_INSERTED", "WARNING", .None, .Some(p.index), "Method parameter inserted at index ${p.index}",
+            "Target parameter ${p.descriptor} has no matching source parameter at this position.",
+            "Update the fingerprint signature and shift later parameter indices.",
+        )
+    }
+    for p in removals {
+        diff_note(
+            mut n, "METHOD_PARAM_REMOVED", "WARNING", .Some(p.index), .None, "Method parameter removed at index ${p.index}",
+            "Source parameter ${p.descriptor} is absent from the target signature.",
+            "Confirm the target method contract before injecting a parameter override.",
+        )
+    }
+    if b.registers > a.registers {
+        let delta = b.registers - a.registers
+        // The daemon has always ended the text early for one register.
+        let tail = if delta == 1 { "" } else { "s in the target frame." }
+        diff_note(
+            mut n, "REGISTER_FRAME_EXPANDED", "INFO", .Some(0), .Some(0),
+            "Total registers expanded from ${a.registers} to ${b.registers}", "Method allocated $delta additional register$tail",
+            "No action is needed when using p-registers; verify local scratch register bounds.",
+        )
+    }
+}
+
+/// Compares the instructions that replace each other: in each run of changes, the first removed one
+/// with the first added one, and so on.
+priv fn note_replaced(mut n: DiffNotes, a: DiffSide, b: DiffSide, edits: [Edit]) {
+    let removed: Vec<u64> = []
+    let added: Vec<u64> = []
+    for i in 0..=edits.len() {
+        if i < edits.len() {
+            if edits[i].kind == .Delete { removed.push(edits[i].source) }
+            if edits[i].kind == .Insert { added.push(edits[i].target) }
+            if edits[i].kind != .Equal { continue }
+        }
+        for k in 0..std.num.min(removed.len(), added.len()) { note_pair(mut n, a, b, removed[k], added[k]) }
+        removed.clear()
+        added.clear()
+    }
+}
+
+priv fn is_resource_id(value: i64) -> bool { (value & 0xffffffff) >= 0x7f000000 && (value & 0xffffffff) <= 0x7fffffff }
+
+priv fn note_pair(mut n: DiffNotes, a: DiffSide, b: DiffSide, i: u64, k: u64) {
+    let from = a.facts[i]
+    let to = b.facts[k]
+    let from_name = normalize_opcode_name(from.info.smali())
+    let to_name = normalize_opcode_name(to.info.smali())
+    if from.literal is .Some(old) {
+        if to.literal is .Some(new) {
+            if old != new && from_name.starts_with("CONST") && to_name.starts_with("CONST") {
+                let resource = is_resource_id(old) && is_resource_id(new)
+                let old_text = diff_literal(old, from.wide)
+                let new_text = diff_literal(new, to.wide)
+                let what = if resource { "Resource ID literal rotated" } else { "Constant literal changed" }
+                diff_note(
+                    mut n, "LITERAL_CHANGED", if resource { "CRITICAL" } else { "WARNING" }, .Some(i), .Some(k),
+                    "$what from $old_text to $new_text",
+                    "Instruction index $i changed const literal from $old_text ($old) to $new_text ($new).",
+                    if resource {
+                        "Update the fingerprint literal or use resolve_resource to confirm the target resource ID."
+                    } else {
+                        "Review the changed constant and update any literal-based fingerprint filter if intentional."
+                    },
+                )
+            }
+        }
+    }
+    if from_name.starts_with("INVOKE_") && to_name.starts_with("INVOKE_") && from_name != to_name {
+        diff_note(
+            mut n, "INVOKE_TYPE_CHANGED", "WARNING", .Some(i), .Some(k), "Invocation opcode changed from $from_name to $to_name",
+            "The target uses a different Dalvik invoke dispatch family at the aligned instruction.",
+            "Update the smali invoke opcode in the patch and re-check the referenced method contract.",
+        )
+    }
+}
+
+/// The instructions that return a value.
+priv fn value_returns(side: DiffSide) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..side.facts.len() {
+        let name = normalize_opcode_name(side.facts[i].info.smali())
+        if name.starts_with("RETURN") && name != "RETURN_VOID" && name != "RETURN_VOID_BARRIER" { out.push(i) }
+    }
+    out
+}
+
+priv fn note_returns(mut n: DiffNotes, a: DiffSide, b: DiffSide) {
+    let old = value_returns(a)
+    let new = value_returns(b)
+    for i in 0..std.num.min(old.len(), new.len()) {
+        let .Some(from) = a.facts[old[i]].register else { continue }
+        let .Some(to) = b.facts[new[i]].register else { continue }
+        if from == to { continue }
+        diff_note(
+            mut n, "RETURN_REGISTER_SHIFTED", "WARNING", .Some(old[i]), .Some(new[i]),
+            "Return register shifted from v$from to v$to",
+            "The corresponding return instruction now reads a different raw register because the target frame or value flow changed.",
+            "Capture or override the target return register after verifying it with analyze_registers.",
+        )
+    }
+}
+
+// Hunks.
+
+/// The changes with their context, as ranges of the edit script.
+priv fn diff_hunk_ranges(edits: [Edit], context: u64) -> Vec<InsnRange> {
+    let out: Vec<InsnRange> = []
+    for i in 0..edits.len() {
+        if edits[i].kind == .Equal { continue }
+        let first = if i > context { i - context } else { 0 }
+        let last = std.num.min(i + context + 1, edits.len())
+        let n = out.len()
+        if n > 0 {
+            if first <= out[n - 1].last {
+                out[n - 1].last = last
+                continue
+            }
+        }
+        out.push(InsnRange { first, last })
+    }
+    out
+}
+
+priv fn diff_line(text: str) -> str { take_utf16(text, MAX_DIFF_LINE_LENGTH) }
+
+/// Adds a hunk to the text and answers its JSON.
+priv fn diff_hunk_json(range: InsnRange, edits: [Edit], a: DiffSide, b: DiffSide, mut text: str) -> str {
+    let last = std.num.min(range.last, range.first + MAX_HUNK_LINES)
+    let lines: Vec<str> = []
+    let source: i64 = 0
+    let target: i64 = 0
+    for e in edits[range.first..last] {
+        if e.kind != .Insert { source = source + 1 }
+        if e.kind != .Delete { target = target + 1 }
+        lines.push(match e.kind {
+            .Equal => "  ${diff_line(a.tokens[e.source])}"
+            .Delete => "- ${diff_line(a.tokens[e.source])}"
+            .Insert => "+ ${diff_line(b.tokens[e.target])}"
+        })
+    }
+    if last < range.last { lines.push("\u{2026} (hunk lines truncated)") }
+    let source_start = edits[range.first].source + 1
+    let target_start = edits[range.first].target + 1
+    text.push("@@ -$source_start,$source +$target_start,$target @@\n")
+    for line in lines { text.push("$line\n") }
+    let o = Obj.new()
+    o.int("source_start", source_start.to_i64())
+    o.int("source_length", source)
+    o.int("target_start", target_start.to_i64())
+    o.int("target_length", target)
+    o.texts("lines", lines)
+    o.done()
+}
+
+/// Adds the rows of a range, up to `MAX_DIFF_ROWS` in all.
+priv fn push_diff_rows(mut rows: Vec<str>, range: InsnRange, edits: [Edit], a: DiffSide, b: DiffSide, mut text: str) {
+    let last = std.num.min(range.last, range.first + MAX_HUNK_LINES)
+    let i = range.first
+    while i < last && rows.len() < MAX_DIFF_ROWS {
+        let source: Option<u64> = if edits[i].kind == .Insert { .None } else { .Some(edits[i].source) }
+        let target: Option<u64> = if edits[i].kind == .Delete { .None } else { .Some(edits[i].target) }
+        let kind = match edits[i].kind { .Equal => "EQUAL", .Delete => "DELETE", .Insert => "INSERT" }
+        i = i + 1
+        if kind == "DELETE" && i < last {
+            if edits[i].kind == .Insert {
+                kind = "MODIFY"
+                target = .Some(edits[i].target)
+                i = i + 1
+            }
+        }
+        let left: Option<str> = if source is .Some(at) { .Some(diff_line(a.tokens[at])) } else { .None }
+        let right: Option<str> = if target is .Some(at) { .Some(diff_line(b.tokens[at])) } else { .None }
+        text.push("${left ?? ""} | ${right ?? ""}\n")
+        let o = Obj.new()
+        o.text("type", kind)
+        o.opt_text("source_line", left)
+        o.opt_text("target_line", right)
+        if source is .Some(at) { o.int("source_index", at.to_i64()) } else { o.null("source_index") }
+        if target is .Some(at) { o.int("target_index", at.to_i64()) } else { o.null("target_index") }
+        rows.push(o.done())
+    }
+}
+
+// The answer.
+
+priv fn diff_side_json(side: DiffSide, explicit: bool) -> str {
+    let o = Obj.new()
+    o.text("apk", side.apk)
+    o.text("method", side.method)
+    o.int("register_count", side.registers.to_i64())
+    o.int("instruction_count", side.facts.len().to_i64())
+    o.int("code_units", side.units)
+    if explicit { o.text("resolution_mode", "explicit") }
+    o.done()
+}
+
+priv fn diff_changes_json(changes: [ParameterChange]) -> str {
+    let items: Vec<str> = []
+    for c in changes {
+        let o = Obj.new()
+        o.int("index", c.index.to_i64())
+        o.text("descriptor", c.descriptor)
+        if c.synthetic is .Some(kind) { o.text("synthetic_kind", kind) }
+        items.push(o.done())
+    }
+    array(items)
+}
+
+priv fn diff_answer(a: Apk, from: DiffMethod, b: Apk, r: DiffRequest) -> Answer fails { Failure } {
+    let to = diff_method(b, r.target_apk, r.target_method, "TARGET")?
+    let source = diff_side(a, r.source_apk, from, r)?
+    let target = diff_side(b, r.target_apk, to, r)?
+    let edits = shortest_edits(source.tokens, target.tokens)
+    let common: u64 = 0
+    for e in edits { if e.kind == .Equal { common = common + 1 } }
+    let total = source.tokens.len() + target.tokens.len()
+    let similarity = if total == 0 { 1.0 } else { 2.0 * common.to_f64() / total.to_f64() }
+
+    let additions: Vec<ParameterChange> = []
+    let removals: Vec<ParameterChange> = []
+    for e in shortest_edits(source.parameters, target.parameters) {
+        if e.kind == .Delete {
+            removals.push(ParameterChange { index: e.source, descriptor: source.parameters[e.source].clone(), synthetic: .None })
+        } else if e.kind == .Insert {
+            additions.push(ParameterChange {
+                index: e.target, descriptor: target.parameters[e.target].clone(), synthetic: synthetic_kind(target, e.target),
+            })
+        }
+    }
+
+    let truncated = std.num.max(source.facts.len(), target.facts.len()) > r.limit.to_u64()
+    let notes = DiffNotes { seen: Set.new<str>(), items: [] }
+    note_signature(mut notes, source, target, additions, removals)
+    note_replaced(mut notes, source, target, edits)
+    note_returns(mut notes, source, target)
+    if truncated {
+        diff_note(
+            mut notes, "INSTRUCTION_LIMIT_EXCEEDED", "INFO", .None, .None,
+            "Instruction comparison was truncated at the configured limit",
+            "Only the first ${r.limit} instructions per method were compared.",
+            "Increase limit up to 2000 if the changed region is outside the compared prefix.",
+        )
+    }
+
+    let register_delta = target.registers.to_i64() - source.registers.to_i64()
+    let instruction_delta = target.facts.len().to_i64() - source.facts.len().to_i64()
+    let unit_delta = target.units - source.units
+    let text = "# source: ${source.method} [${source.apk}]\n# target: ${target.method} [${target.apk}]\n"
+    text.push("# similarity: ${std.text.fmt_f64_fixed(similarity, 4)}\n")
+    text.push("# delta: registers=$register_delta instructions=$instruction_delta code_units=$unit_delta\n")
+
+    let ranges = diff_hunk_ranges(edits, r.context.to_u64())
+    let shown = if r.mode == .Summary { 0 } else { std.num.min(ranges.len(), r.max_hunks.to_u64()) }
+    let omitted = ranges.len() - shown
+    let items: Vec<str> = []
+    for range in ranges[0..shown] {
+        if range.last - range.first > MAX_HUNK_LINES { truncated = true }
+        if r.mode == .Unified {
+            items.push(diff_hunk_json(range, edits, source, target, mut text))
+        } else {
+            push_diff_rows(mut items, range, edits, source, target, mut text)
+        }
+    }
+    if truncated { text.push("# diff truncated; omitted_hunks=$omitted\n") }
+
+    let parameters = Obj.new()
+    parameters.int("source_count", source.parameters.len().to_i64())
+    parameters.int("target_count", target.parameters.len().to_i64())
+    parameters.json("additions", diff_changes_json(additions))
+    parameters.json("removals", diff_changes_json(removals))
+    let signature = Obj.new()
+    signature.bool("return_type_match", source.returns == target.returns)
+    signature.text("source_return_type", source.returns)
+    signature.text("target_return_type", target.returns)
+    signature.json("parameter_diff", parameters.done())
+    let metrics = Obj.new()
+    metrics.int("register_count_delta", register_delta)
+    metrics.int("instruction_count_delta", instruction_delta)
+    metrics.int("code_units_delta", unit_delta)
+    let diff = Obj.new()
+    diff.text("mode", match r.mode { .Summary => "summary", .Unified => "unified", .SideBySide => "side_by_side" })
+    diff.bool("truncated", truncated)
+    diff.int("hunks_omitted", omitted.to_i64())
+    if r.mode == .Unified { diff.json("unified_hunks", array(items)) }
+    if r.mode == .SideBySide { diff.json("side_by_side_rows", array(items)) }
+    let score = ""
+    std.text.push_f64_shortest(mut score, similarity)
+    if !score.contains(".") { score.push(".0") }
+    let o = Obj.new()
+    o.json("source", diff_side_json(source, false))
+    o.json("target", diff_side_json(target, true))
+    o.json("similarity_score", score)
+    o.json("signature_diff", signature.done())
+    o.json("metric_diff", metrics.done())
+    o.json("diff", diff.done())
+    o.json("diagnostics", array(notes.items))
+    answer(o.done(), trim_newline(text))
+}
