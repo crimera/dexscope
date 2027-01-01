@@ -1,0 +1,214 @@
+namespace server
+
+// The worker process: it opens the APKs and runs the commands for the front (see `Crew`).
+//
+// The two talk over connections that carry one request at a time. A request is a kind byte, a four-byte length and the
+// text; an answer is a flag byte, an eight-byte length and the text. Numbers are little-endian.
+
+/// Starts the worker. The number changes with the protocol, so a daemon whose binary was replaced by one with another
+/// protocol gets a refusal, not garbage.
+priv const WORKER_OPTION: str = "--worker-1"
+
+/// Asks for the answer to a request line.
+priv const ASK_LINE: u8 = 'R'
+/// Asks for the `INTERNAL_ERROR` answer to a request line. The text is what went wrong, a line break, and the line.
+priv const ASK_FAILURE: u8 = 'F'
+
+priv const FLAG_STOP: u8 = 1
+priv const FLAG_CLOSE: u8 = 2
+
+priv const REQUEST_HEAD: u64 = 5
+priv const ANSWER_HEAD: u64 = 9
+
+priv const READ_SIZE: u64 = 65536
+
+/// Answers up to this size are copied behind their head, to go out in one piece.
+priv const SMALL_ANSWER: u64 = 65536
+
+/// What the connections share.
+priv struct Worker {
+    ctx: Ctx,
+    handles: std.sync.Mutex<Handles>,
+    analysis: std.sync.Semaphore,
+    /// The connections to the front, one for each task.
+    links: std.sync.Channel<std.os.Fd>,
+}
+
+/// Serves the front that listens at `path` until it goes away. `args` are that path, the daemon's socket, and how many
+/// APKs stay open. `fault` sees the name of each command before it runs.
+priv fn work(args: [str], fault: fn(str) -> ()) -> u8
+needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Unix, std.tasks.Tasks,
+} fails { std.sys.IoError } {
+    let watch = provide { std.sys.Threads.Live } { watch_front(std.sys.Unix.connect(args[0])?)? }
+    defer std.sys.Thread.join(move watch)
+    let handles = Handles.load(args[1])?
+    let w = Worker {
+        ctx: Ctx { repo: Repository.new(whole_number(args[2]) ?? DEFAULT_CACHED_APKS, configured_limits()), socket: args[1].clone() },
+        handles: std.sync.Mutex.new(move handles),
+        analysis: std.sync.Semaphore.new(ANALYSIS_PERMITS),
+        links: std.sync.Channel.new<std.os.Fd>(MAX_CONNECTIONS),
+    }
+    let connected = try {
+        for _ in 0..MAX_CONNECTIONS {
+            match w.links.send(std.sys.Unix.connect(args[0])?) {
+                .Ok(_) => {}
+                .Err(.Closed { item }) | .Err(.Full { item }) => std.sys.Net.close_quiet(move item)
+            }
+        }
+    }
+    if connected.is_ok() {
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0..MAX_CONNECTIONS { tasks.push_linear(fork { link_task(w, fault) }) }
+            Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok(move t) }
+        }
+    }
+    close_worker(move w)
+    connected?
+    0
+}
+
+priv fn close_worker(move w: Worker) needs { std.sys.Net } {
+    let Worker { ctx, handles, links, .. } = move w
+    std.sync.Channel.close_drain(move links) { move fd => std.sys.Net.close_quiet(move fd) }
+    let _ = std.sync.Mutex.into_inner(move handles)
+    let Ctx { repo, .. } = move ctx
+    Repository.close(move repo)
+}
+
+/// Ends the process when the front closes `line`, which the system does when the front dies. This has a thread of its
+/// own, since commands that never finish can take every thread of the pool.
+priv fn watch_front(move line: std.os.Fd) -> std.sys.Thread<()> needs { std.sys.Net, std.sys.Process, std.sys.Threads } fails { std.sys.IoError } {
+    let started = std.sys.Thread.spawn(
+        move line,
+        { move line =>
+            let _ = try std.sys.Net.recv(line, mut std.bytes.Bytes.new())
+            std.sys.Process.exit(0)
+            std.sys.Net.close_quiet(move line)
+        },
+    )
+    match started {
+        .Ok(thread) => move thread
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error } = move e
+            std.sys.Net.close_quiet(move arg)
+            fail error
+        }
+    }
+}
+
+priv fn link_task(w: Worker, fault: fn(str) -> ())
+needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.tasks.Tasks } {
+    let link = w.links.recv() catch { std.sync.ChannelClosed { .. } => return }
+    let _ = try serve_link(w, link, fault)
+    std.sys.Net.close_quiet(move link)
+}
+
+priv fn serve_link(w: Worker, link: std.os.Fd, fault: fn(str) -> ()) -> ()
+needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    let buffer = std.bytes.Bytes.new()
+    while true {
+        if !fill(link, mut buffer, REQUEST_HEAD)? { return }
+        let kind = buffer.view_of()[0]
+        let size = little(buffer.view_of()[1..REQUEST_HEAD])
+        if !fill(link, mut buffer, REQUEST_HEAD + size)? { return }
+        let text = std.text.from_utf8_slice(buffer.view_of()[REQUEST_HEAD..REQUEST_HEAD + size]) catch { std.Malformed { .. } => return }
+        buffer.clear()
+        let reply = if kind == ASK_FAILURE { failed(text) } else { respond(w, text, fault) }
+        send_answer(link, move reply)?
+    }
+}
+
+priv fn send_answer(link: std.os.Fd, move reply: Reply) -> () needs { std.sys.Net } fails { std.sys.IoError } {
+    let Reply { text: answer, stop, close } = move reply
+    let text = bounded(move answer)
+    if !text.ends_with("\n") { text.push("\n") }
+    let head = std.bytes.Bytes.new()
+    head.push_byte((if stop { FLAG_STOP } else { 0 }) | (if close { FLAG_CLOSE } else { 0 }))
+    head.push_u64_le(text.len())
+    if text.len() <= SMALL_ANSWER {
+        head.push_str(text)
+        return std.sys.Net.send(link, head)?
+    }
+    std.sys.Net.send(link, head)?
+    std.sys.Net.send(link, text)?
+}
+
+/// Reads from `fd` until `buffer` has `size` bytes. It can read more, but the other side sends nothing past the end of
+/// a message until that is answered. False when the other side is gone.
+priv fn fill(fd: std.os.Fd, mut buffer: std.bytes.Bytes, size: u64) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    while buffer.len() < size {
+        if std.sys.Net.recv_upto(fd, mut buffer, std.num.max(size - buffer.len(), READ_SIZE))? == 0 { return false }
+    }
+    true
+}
+
+priv fn little(b: [u8]) -> u64 {
+    let n: u64 = 0
+    for i in 0..b.len() { n = n | (b[i].to_u64() << (i * 8)) }
+    n
+}
+
+/// What goes back to the client, and whether the daemon stops or the connection ends after it.
+priv struct Reply { text: str, stop: bool, close: bool }
+
+priv fn rejected(f: Failure) -> Reply { Reply { text: encode_failure("null", .Compact, f), stop: false, close: true } }
+
+/// Replaces an oversized response, counted in UTF-16 units, with a failure.
+priv fn bounded(move text: str) -> str {
+    let limit = (MAX_RESPONSE_BYTES - 1) / 4
+    if text.len() <= limit || utf16_units(text) <= limit { return text }
+    let f = Failure {
+        status: 413,
+        ..failure(
+            "RESPONSE_TOO_LARGE", "The response exceeds the maximum of $MAX_RESPONSE_BYTES bytes.",
+            "The result exceeded the maximum supported response size. For class output, inspect one method with inspect-method if that is sufficient.",
+        )
+    }
+    encode_failure("null", if text.starts_with("{") { .Json } else { .Compact }, f)
+}
+
+/// How many UTF-16 code units `text` takes.
+pub fn utf16_units(b: [u8]) -> u64 {
+    let n: u64 = 0
+    for i in 0..b.len() {
+        if b[i] & 0xc0 != 0x80 { n = n + 1 }
+        if b[i] >= 0xf0 { n = n + 1 }
+    }
+    n
+}
+
+priv fn respond(w: Worker, line: str, fault: fn(str) -> ()) -> Reply
+needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let request = parse_request(line) catch {
+        f => return Reply { close: false, ..rejected(f) }
+    }
+    fault(request.command)
+    let command = canonical_command(request.command)
+    let hints = wants_hints(request, command)
+    match (try dispatch(w.ctx, w.analysis, request)) {
+        .Ok(a) => {
+            if hints && a.text != "" { a.text = w.handles.with { mut h => h.annotate(a.text) } }
+            Reply { text: encode_success(request.id, request.format, a), stop: a.shutdown, close: false }
+        }
+        .Err(f) => Reply { text: encode_failure(request.id, request.format, f), stop: false, close: false }
+    }
+}
+
+/// The answer to a request that crashed the worker.
+priv fn failed(text: str) -> Reply {
+    let end = std.bytes.find_byte(text, 0, text.len(), '\n')
+    let f = internal_error(text[0..end])
+    let request = parse_request(text[std.num.min(end + 1, text.len())..text.len()].clone()) catch {
+        _ => return Reply { close: false, ..rejected(f) }
+    }
+    Reply { text: encode_failure(request.id, request.format, f), stop: false, close: false }
+}
+
+/// Whether the request asked for handles, for output that is not source text.
+priv fn wants_hints(r: Request, command: str) -> bool {
+    if r.format != .Compact || !((r.args.get("hints") ?? .Null) is .Bool { value: true }) { return false }
+    if command == "smali" || command == "dump_class" { return false }
+    command != "manifest" || (r.args.get("type") ?? .Null).as_str() != .Some("xml")
+}

@@ -1,0 +1,33 @@
+namespace server
+
+test "the end of a worker is told by its trap, or else by how it exited" {
+    let printed = b"noise\nblood trap: bounds_check in server:server.f at server/f.blood:3: index 6\nbacktrace:\n  #0 0x1\n"
+    assert ending(printed, .Code { code: 101 }) == "bounds_check in server:server.f at server/f.blood:3: index 6"
+    assert ending(b"blood crash: SIGBUS (signal 10)", .Signal { number: 10 }) == "SIGBUS (signal 10)"
+    assert ending(b"", .Signal { number: 9 }) == "the analysis process was killed by signal 9"
+    assert ending(b"\xff", .Code { code: 2 }) == "the analysis process ended with status 2"
+    assert trapped(.Code { code: 101 }) && trapped(.Signal { number: 11 })
+    assert !trapped(.Signal { number: 9 }) && !trapped(.Signal { number: 15 })
+}
+
+test "only a command of that name is a control command" {
+    assert is_control("{\"id\":\"1\",\"cmd\":\"ping\"}") && is_control("{\"cmd\": \"trim_cache\"}")
+    assert !is_control("{\"cmd\":\"search_anchors\",\"args\":{\"string\":\"ping\"}}")
+    // The same text inside a string has its quotes escaped.
+    assert !asks_for("{\"cmd\":\"find_text\",\"args\":{\"text\":\"\\\"cmd\\\":\\\"shutdown\\\"\"}}", "shutdown")
+}
+
+test "numbers of a message head are little-endian" {
+    let head = std.bytes.Bytes.new()
+    head.push_u32_le(0x01020304)
+    assert little(head) == 0x01020304 && head.view_of()[0] == 4
+    head.clear()
+    head.push_u64_le(67108864)
+    assert little(head) == 67108864
+}
+
+test "a failed request keeps its id and format" {
+    let text = failed("went wrong\n{\"id\":7,\"cmd\":\"smali\",\"format\":\"json\"}").text
+    assert text.starts_with("{\"id\":7,\"ok\":false,\"status\":500,") && text.contains("Request failed unexpectedly: went wrong")
+    assert failed("went wrong\n{\"cmd\":\"smali\"}").text.starts_with("ERR 500 INTERNAL_ERROR: Request failed unexpectedly: went wrong\n")
+}

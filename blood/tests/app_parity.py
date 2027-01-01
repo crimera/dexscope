@@ -149,7 +149,10 @@ try:
     packages = [c[1:c.rindex("/") + 1] for c in classes if "/" in c]
     for pattern in ([l.rstrip("\n") for l in open(o.patterns)] if o.patterns else ["const-string", "invoke-static.*Bundle"]):
         ask("grep_insns", package_prefix=rng.choice(packages) if packages else "com/", pattern=pattern, allow_broad=True, limit=20)
-    memory = {n: int(subprocess.run(["ps", "-o", "rss=", "-p", str(procs[n].pid)], capture_output=True, text=True).stdout) / 1024 for n in bins}
+    # Blood's daemon has its APKs in a worker process.
+    workers = {n: subprocess.run(["pgrep", "-P", str(procs[n].pid)], capture_output=True, text=True).stdout.split() for n in bins}
+    memory = {n: sum(map(int, subprocess.run(["ps", "-o", "rss=", "-p", ",".join([str(procs[n].pid), *workers[n]])],
+                                             capture_output=True, text=True).stdout.split())) / 1024 for n in bins}
     total = sum(same.values())
     print(f"{os.path.basename(o.apk)}: {total} of {total + len(differ)} identical "
           f"({sum(errors.values())} of them error answers); rust {spent['rust']:.1f}s {memory['rust']:.0f} MB, blood {spent['blood']:.1f}s {memory['blood']:.0f} MB")

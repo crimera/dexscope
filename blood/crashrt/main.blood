@@ -1,0 +1,44 @@
+namespace crashrt
+
+/// The daemon with commands that crash or stall it, for `tests/daemon_crash.py`: `crashrt server --socket PATH`.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() == 0 || args[0] != "server" { return 2 }
+        // The worker's arguments start with an option of its own.
+        if args[1].starts_with("--worker") && std.sys.Env.var("CRASH_AT_START").is_some() { index(9) }
+        // The client can only ask for real commands.
+        if std.sys.Env.var("CRASH_ON_PING").is_some() { return server.run_with(args[1..args.len()], fault_on_ping) }
+        server.run_with(args[1..args.len()], fault)
+    }
+}
+
+/// Runs in the worker before each command. After a stall the command is unknown, which is a normal answer.
+priv fn fault(command: str) {
+    match command {
+        "crash_index" => index(command.len())
+        "crash_overflow" => keep(std.u64.black_box(std.u64.MAX) + command.len())
+        "crash_assert" => assert command.len() == 0
+        "crash_stack" => keep(deep(command.len()))
+        "crash_memory" => keep(Vec.with_capacity<u64>(1 << 58).len())
+        _ => if command.starts_with("spin_") { spin(std.num.parse_u64(command[5..command.len()].clone()) ?? 0) }
+    }
+}
+
+priv fn fault_on_ping(command: str) { if command == "ping" { index(9) } }
+
+priv fn index(n: u64) {
+    let v: Vec<u64> = [1]
+    keep(v[n])
+}
+
+priv fn deep(n: u64) -> u64 {
+    let v = Vec.filled<u64>(4, n)
+    deep(n + 1) + v[n % 4]
+}
+
+/// Keeps a core busy for `n` million steps.
+priv fn spin(n: u64) { for i in 0..n * 1000000 { keep(i) } }
+
+/// Makes sure the value is worked out.
+priv fn keep(n: u64) { let _ = std.u64.black_box(n) }

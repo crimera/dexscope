@@ -17,9 +17,7 @@ priv struct Options { socket: str, idle: Option<u64>, max_cached: u64 }
 
 /// What the connections share. `next` hands accepted sockets to the connection tasks.
 priv struct Daemon {
-    ctx: Ctx,
-    handles: std.sync.Mutex<Handles>,
-    analysis: std.sync.Semaphore,
+    crew: Crew,
     next: std.sync.Channel<std.os.Fd>,
     connections: std.sync.Atomic<u64>,
     active: std.sync.Atomic<u64>,
@@ -33,8 +31,16 @@ pub fn run(args: [str]) -> u8
 needs {
     std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals,
     std.sys.Stdio, std.sys.Unix, std.tasks.Tasks,
+} { run_with(args, { _ => }) }
+
+/// `run`, with a `fault` for the crash tests that sees the name of each command in the worker before it runs.
+pub fn run_with(args: [str], fault: fn(str) -> ()) -> u8
+needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals,
+    std.sys.Stdio, std.sys.Unix, std.tasks.Tasks,
 } {
     try {
+        if args.len() == 4 && args[0] == WORKER_OPTION { return work(args[1..4], fault)? }
         let options = parse_options(args)?
         serve(options)?
         0
@@ -141,15 +147,9 @@ needs {
     if std.sys.Signals.poll_fd(signals) is .Some(fd) {
         std.sys.Poll.register_fd(mut poller, fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
     }
-    let handles = Handles.load(socket)?
     let waker = poller.waker(std.sys.Token { raw: 2 })?
     let d = Daemon {
-        ctx: Ctx {
-            repo: Repository.new(options.max_cached, configured_limits()),
-            socket: socket.clone(),
-        },
-        handles: std.sync.Mutex.new(move handles),
-        analysis: std.sync.Semaphore.new(ANALYSIS_PERMITS),
+        crew: Crew.new(socket, options.max_cached),
         next: std.sync.Channel.new<std.os.Fd>(MAX_CONNECTIONS),
         connections: std.sync.Atomic.new(0u64), active: std.sync.Atomic.new(0u64),
         last_activity: std.sync.Atomic.new(std.sys.Clock.now()), stopping: std.sync.Atomic.new(false),
@@ -158,23 +158,23 @@ needs {
     std.sys.Stdio.eprintln("Dexscope native daemon listening on $socket")
     scope {
         let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        tasks.push_linear(fork { keeper_task(d.crew) })
         for _ in 0..MAX_CONNECTIONS { tasks.push_linear(fork { connection_task(d) }) }
         accept_loop(d, listener, signals, mut poller, options.idle)
         // Requests still running are abandoned: an analysis cannot be interrupted, and the caller asked to stop.
         if (try std.sys.Fs.lstat(socket)) is .Ok(st) { if st.inode == bound.inode { let _ = try std.sys.Fs.remove(socket) } }
+        d.crew.dismiss()
         std.sys.Process.exit(0)
         Vec.drain_with(move tasks) { move t => std.tasks.Task.cancel(move t) }
     }
     close_daemon(move d)
 }
 
-priv fn close_daemon(move d: Daemon) needs { std.sys.Net } {
-    let Daemon { ctx, handles, next, waker, .. } = move d
+priv fn close_daemon(move d: Daemon) needs { std.sys.Net, std.sys.Process } {
+    let Daemon { crew, next, waker, .. } = move d
     std.sys.Waker.release(move waker)
-    let _ = std.sync.Mutex.into_inner(move handles)
     std.sync.Channel.close_drain(move next) { move fd => std.sys.Net.close_quiet(move fd) }
-    let Ctx { repo, .. } = move ctx
-    Repository.close(move repo)
+    Crew.close(move crew)
 }
 
 priv fn accept_loop(d: Daemon, listener: std.os.Fd, signals: std.sys.SignalWatcher, mut poller: std.sys.Poller, idle: Option<u64>)
@@ -214,11 +214,15 @@ needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio
 }
 
 priv fn connection_task(d: Daemon)
-needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio,
+} {
+    let link = Link.new()
+    defer Link.close(move link)
     while true {
         let client = d.next.recv() catch { std.sync.ChannelClosed { .. } => return }
         // A connection that breaks concerns only its client.
-        let _ = try serve_connection(d, client)
+        let _ = try serve_connection(d, mut link, client)
         // The slot is free before the client sees the end, so one that connects again at once gets in.
         d.connections.fetch_sub(1, .SeqCst)
         std.sys.Net.close_quiet(move client)
@@ -232,8 +236,10 @@ priv fn ready(mut poller: std.sys.Poller) -> () needs { std.sys.Poll } fails { s
 }
 
 /// Serves request lines until the client is done, breaks a limit, or asks for a shutdown.
-priv fn serve_connection(d: Daemon, client: std.os.Fd) -> ()
-needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn serve_connection(d: Daemon, mut link: Link, client: std.os.Fd) -> ()
+needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio,
+} fails { std.sys.IoError } {
     std.sys.Net.set_nonblocking(client, true)?
     let poller = std.sys.Poll.open()?
     defer std.sys.Poll.close(mut poller)?
@@ -257,111 +263,40 @@ needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.tasks.Tasks } 
             if got == 0 { open = false }
         }
         if end == pending.len() && pending.len() == 0 { return }
-        let reply = Reply { text: "", stop: false, close: false }
         if end > MAX_REQUEST_LINE {
-            reply = rejected(Failure {
+            return refuse_line(client, mut poller, Failure {
                 status: 413,
                 ..failure(
                     "REQUEST_TOO_LARGE", "Request line exceeds the maximum of $MAX_REQUEST_LINE bytes.",
                     "Send one JSON request no larger than $MAX_REQUEST_LINE bytes.",
                 )
-            })
-        } else {
-            match (try std.text.from_utf8_slice(pending.view_of()[0..end])) {
-                .Ok(line) => {
-                    pending.consume(std.num.min(end + 1, pending.len()))
-                    if line.trim() == "" { continue }
-                    reply = answer_line(d, line)
-                }
-                .Err(_) => reply = rejected(
-                    failure("INVALID_JSON", "Request is not valid UTF-8.", "Send UTF-8 JSON, one object per line."),
-                )
-            }
+            })?
         }
-        let text = bounded(move reply.text)
-        if !text.ends_with("\n") { text.push("\n") }
-        let tx = std.text.into_bytes(move text)
-        std.sys.Poll.modify_fd(mut poller, client.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Writable))?
-        let sent: u64 = 0
-        while sent < tx.len() {
-            ready(mut poller)?
-            let n = std.sys.Net.send_from(client, tx, sent) catch {
-                std.sys.IoError { kind, path } => {
-                    if kind != .WouldBlock { fail std.sys.IoError { kind, path } }
-                    0
-                }
-            }
-            sent = sent + n
+        let line = std.text.from_utf8_slice(pending.view_of()[0..end]) catch {
+            std.Malformed { .. } => return refuse_line(
+                client, mut poller, failure("INVALID_JSON", "Request is not valid UTF-8.", "Send UTF-8 JSON, one object per line."),
+            )?
         }
-        if reply.stop {
+        pending.consume(std.num.min(end + 1, pending.len()))
+        if line.trim() == "" { continue }
+        d.active.fetch_add(1, .SeqCst)
+        d.last_activity.store(std.sys.Clock.now(), .SeqCst)
+        let (stop, close) = d.crew.answer(mut link, line, client, mut poller)
+        d.last_activity.store(std.sys.Clock.now(), .SeqCst)
+        d.active.fetch_sub(1, .SeqCst)
+        if stop {
             d.stopping.store(true, .SeqCst)
             d.waker.wake()
         }
-        if reply.stop || reply.close { return }
-        std.sys.Poll.modify_fd(mut poller, client.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+        if stop || close { return }
     }
 }
 
-/// What goes back to the client, and whether the daemon stops or the connection ends after it.
-priv struct Reply { text: str, stop: bool, close: bool }
-
-priv fn rejected(f: Failure) -> Reply { Reply { text: encode_failure("null", .Compact, f), stop: false, close: true } }
-
-/// Replaces an oversized response, counted in UTF-16 units, with a failure.
-priv fn bounded(move text: str) -> str {
-    let limit = (MAX_RESPONSE_BYTES - 1) / 4
-    if text.len() <= limit || utf16_units(text) <= limit { return text }
-    let f = Failure {
-        status: 413,
-        ..failure(
-            "RESPONSE_TOO_LARGE", "The response exceeds the maximum of $MAX_RESPONSE_BYTES bytes.",
-            "The result exceeded the maximum supported response size. For class output, inspect one method with inspect-method if that is sufficient.",
-        )
-    }
-    encode_failure("null", if text.starts_with("{") { .Json } else { .Compact }, f)
-}
-
-/// How many UTF-16 code units `text` takes.
-pub fn utf16_units(b: [u8]) -> u64 {
-    let n: u64 = 0
-    for i in 0..b.len() {
-        if b[i] & 0xc0 != 0x80 { n = n + 1 }
-        if b[i] >= 0xf0 { n = n + 1 }
-    }
-    n
-}
-
-priv fn answer_line(d: Daemon, line: str) -> Reply
-needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
-    d.active.fetch_add(1, .SeqCst)
-    d.last_activity.store(std.sys.Clock.now(), .SeqCst)
-    let reply = respond(d, line)
-    d.last_activity.store(std.sys.Clock.now(), .SeqCst)
-    d.active.fetch_sub(1, .SeqCst)
-    reply
-}
-
-priv fn respond(d: Daemon, line: str) -> Reply
-needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
-    let request = parse_request(line) catch {
-        f => return Reply { close: false, ..rejected(f) }
-    }
-    let command = canonical_command(request.command)
-    let hints = wants_hints(request, command)
-    match (try dispatch(d.ctx, d.analysis, request)) {
-        .Ok(a) => {
-            if hints && a.text != "" { a.text = d.handles.with { mut h => h.annotate(a.text) } }
-            Reply { text: encode_success(request.id, request.format, a), stop: a.shutdown, close: false }
-        }
-        .Err(f) => Reply { text: encode_failure(request.id, request.format, f), stop: false, close: false }
-    }
-}
-
-/// Whether the request asked for handles, for output that is not source text.
-priv fn wants_hints(r: Request, command: str) -> bool {
-    if r.format != .Compact || !((r.args.get("hints") ?? .Null) is .Bool { value: true }) { return false }
-    if command == "smali" || command == "dump_class" { return false }
-    command != "manifest" || (r.args.get("type") ?? .Null).as_str() != .Some("xml")
+/// Answers a line that is not worth a worker's time.
+priv fn refuse_line(client: std.os.Fd, mut poller: std.sys.Poller, f: Failure) -> () needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let reply = std.bytes.Bytes.new()
+    reply.push_str("${encode_failure("null", .Compact, f)}\n")
+    send_all(client, mut poller, reply, 0)?
 }
 
 /// Checks the socket's directories, takes the lock file, and removes a dead socket. The lock is held

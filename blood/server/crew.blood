@@ -1,0 +1,415 @@
+namespace server
+
+/// How long a worker may take to start.
+priv const START_TIME: u64 = 20 * SECOND
+/// How long after its arrival a request may still wait for others after a crash. Clients give up after 120 seconds.
+/// Running next to the others instead could crash them too, and then nobody knows which one is to blame.
+priv const GATE_TIME: u64 = 60 * SECOND
+/// The most of an answer the front holds. A longer one goes to the client in pieces.
+priv const CHUNK: u64 = 1048576
+/// The worker process as the front sees it. A trap ends the process it happens in, so the commands run in a worker,
+/// and the front, which owns the socket, does nothing that depends on what a request says.
+///
+/// When the worker dies, the requests in it run again, once and one at a time, in the next worker. A request that was
+/// alone in the worker when that trapped is the one to blame, and gets an `INTERNAL_ERROR` answer.
+pub struct Crew {
+    socket: str,
+    max_cached: u64,
+    /// Held while a worker starts, so that the requests that need one wait.
+    state: std.sync.Mutex<CrewState>,
+    /// The running worker, or zero.
+    pid: std.sync.Atomic<u64>,
+    /// New workers, for `keeper_task`.
+    hired: std.sync.Channel<Hired>,
+    /// A request holds one permit of `room` while it runs, or all of them to run by itself. `turn` is held to wait for
+    /// `room`, so that requests that arrive later do not get ahead.
+    turn: std.sync.Semaphore,
+    room: std.sync.Semaphore,
+}
+
+priv struct CrewState {
+    /// Counts the workers.
+    generation: u64,
+    up: bool,
+    /// Connections to the worker that no task has taken yet.
+    links: Vec<std.os.Fd>,
+    /// How many requests are in the worker, without `is_control` ones.
+    running: u64,
+    end: End,
+}
+
+/// How a worker ended. `alone` says whether one request was in it.
+priv struct End { generation: u64, trapped: bool, alone: bool, detail: str }
+
+priv linear struct Hired { generation: u64, child: std.sys.IoChild }
+
+/// A connection task's connection to the worker of `generation`, if it has one.
+pub linear struct Link { generation: u64, fd: Vec<std.os.Fd> }
+
+pub fn Link.new() -> Link { Link { generation: 0, fd: Vec.new_linear<std.os.Fd>() } }
+
+pub fn Link.close(move l: Link) needs { std.sys.Net } {
+    let Link { fd, .. } = move l
+    close_all(move fd)
+}
+
+pub fn Crew.new(socket: str, max_cached: u64) -> Crew {
+    Crew {
+        socket: socket.clone(),
+        max_cached,
+        state: std.sync.Mutex.new(CrewState {
+            generation: 0, up: false, links: Vec.new_linear<std.os.Fd>(), running: 0,
+            end: End { generation: 0, trapped: false, alone: false, detail: "" },
+        }),
+        pid: std.sync.Atomic.new(0u64),
+        hired: std.sync.Channel.new<Hired>(0),
+        turn: std.sync.Semaphore.new(1),
+        room: std.sync.Semaphore.new(MAX_CONNECTIONS),
+    }
+}
+
+pub fn Crew.close(move c: Crew) needs { std.sys.Net, std.sys.Process } {
+    let Crew { state, hired, .. } = move c
+    let CrewState { links, .. } = std.sync.Mutex.into_inner(move state)
+    close_all(move links)
+    std.sync.Channel.close_drain(move hired) { move h =>
+        let Hired { child, .. } = move h
+        std.sys.IoChild.abort(move child)
+    }
+}
+
+priv fn close_all(move fds: Vec<std.os.Fd>) needs { std.sys.Net } { Vec.drain_with(move fds) { move fd => std.sys.Net.close_quiet(move fd) } }
+
+/// Ends the worker for good. It would also end by itself when the front does.
+pub fn Crew.dismiss(c: Crew) needs { std.sys.Process } {
+    let pid = c.pid.load(.SeqCst)
+    if pid != 0 { let _ = try std.sys.Process.kill(pid, std.sys.SIGKILL) }
+}
+
+/// Starts the first worker, then passes on what each worker prints and records how it ended.
+priv fn keeper_task(c: Crew) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    // If this fails, so does the next request that needs a worker, and that one says why.
+    let link = Link.new()
+    let _ = c.enter(mut link, false)
+    Link.close(move link)
+    while true {
+        let Hired { generation, child } = c.hired.recv() catch { std.sync.ChannelClosed { .. } => return }
+        let printed = std.bytes.Bytes.new()
+        let crashing = false
+        while true {
+            let from = printed.len()
+            let got = std.sys.IoChild.read_stderr_within(mut child, mut printed, if crashing { 2 * SECOND } else { 3600 * SECOND }) catch {
+                std.sys.IoError { kind, .. } => {
+                    if kind == .TimedOut && !crashing { continue }
+                    // It is stuck between the message of its trap and its end.
+                    c.dismiss()
+                    0
+                }
+            }
+            if got == 0 { break }
+            let _ = try std.sys.Stdio.write_err_bytes(printed.view_of()[from..printed.len()])
+            crashing = crashing || trap_message(printed).is_some()
+            if printed.len() > 65536 { printed.consume(printed.len() - 32768) }
+        }
+        c.pid.store(0, .SeqCst)
+        let exit = std.sys.IoChild.close_exit(move child) catch { std.sys.IoError { .. } => std.sys.Exit.Unknown }
+        let detail = ending(printed, exit)
+        std.sys.Stdio.eprintln("Dexscope worker ended: $detail")
+        c.state.with { mut s =>
+            s.up = false
+            s.end = End { generation, trapped: crashing || trapped(exit), alone: s.running == 1, detail }
+            s.running = 0
+            close_all(std.mem.replace(mut s.links, Vec.new_linear<std.os.Fd>()))
+        }
+    }
+}
+
+/// Whether the process ended through a fault of its own and not because someone stopped it.
+priv fn trapped(exit: std.sys.Exit) -> bool {
+    match exit {
+        .Signal { number: 1 | 2 | 9 | 15 } | .Unknown => false
+        _ => true
+    }
+}
+
+priv fn trap_message(printed: [u8]) -> Option<str> {
+    for line in std.text.from_utf8_lossy(printed).lines() {
+        for mark in ["blood trap: ", "blood crash: "] {
+            if line.starts_with(mark) { return .Some(line[mark.len()..line.len()].clone()) }
+        }
+    }
+    .None
+}
+
+/// The message of the trap, or what ended the process.
+priv fn ending(printed: [u8], exit: std.sys.Exit) -> str {
+    if trap_message(printed) is .Some(message) { return message }
+    match exit {
+        .Code { code } => "the analysis process ended with status $code"
+        .Signal { number } => "the analysis process was killed by signal $number"
+        .Unknown => "the analysis process ended"
+    }
+}
+
+/// Connects `link` to the running worker, starting one when there is none, and returns its generation. The error says
+/// why no worker started.
+priv fn Crew.enter(c: Crew, mut link: Link, counted: bool) -> Result<u64, str>
+needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random } {
+    c.state.with { mut s =>
+        if !s.up { if (try c.start(mut s)) is .Err(e) { return .Err(e.what) } }
+        if counted { s.running = s.running + 1 }
+        if link.generation != s.generation {
+            link.generation = s.generation
+            close_all(std.mem.replace(mut link.fd, Vec.new_linear<std.os.Fd>()))
+        }
+        // There is a connection for each task. The first one is the one the worker watches.
+        if link.fd.len_linear() == 0 && s.links.len_linear() > 1 {
+            if (try s.links.pop_linear()) is .Ok(fd) { link.fd.push_linear(move fd) }
+        }
+        .Ok(s.generation)
+    }
+}
+
+/// Notes that a request in the worker of `generation` has its answer. That worker can be gone by now.
+priv fn Crew.leave(c: Crew, generation: u64) {
+    c.state.with { mut s => if s.up && s.generation == generation { s.running = s.running - 1 } }
+}
+
+priv struct NoWorker { what: str }
+
+/// Starts a worker and waits until it has connected.
+priv fn Crew.start(c: Crew, mut s: CrewState) -> ()
+needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random } fails { NoWorker } {
+    let name = std.enc.hex_str(std.sys.Random.bytes(8) catch { std.os.Errno { .. } => fail NoWorker { what: "no random numbers" } })
+    // The daemon's own socket path can already be as long as the system allows.
+    let path = "/tmp/dexscope-$name.sock"
+    let child = try {
+        let listener = provide { std.sys.Unix.Live } { std.sys.Unix.listen_with_mode(path, 32, 0o600)? }
+        defer {
+            std.sys.Net.close_quiet(move listener)
+            let _ = try std.sys.Fs.remove(path)
+        }
+        let command = std.sys.command(std.sys.Process.self_path()?)
+        command.args = ["server", WORKER_OPTION, path.clone(), c.socket.clone(), "${c.max_cached}"]
+        let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Capture, own_group: false, reset_sigpipe: true }
+        let child = std.sys.spawn_io(command, options)?
+        c.pid.store(std.sys.IoChild.pid(child).to_u64(), .SeqCst)
+        let links = Vec.new_linear<std.os.Fd>()
+        let complete = try accept_links(listener, mut child, mut links)
+        close_all(std.mem.replace(mut s.links, move links))
+        if complete is .Err(e) {
+            c.pid.store(0, .SeqCst)
+            if e.kind == .TimedOut { let _ = try std.sys.Process.kill(std.sys.IoChild.pid(child).to_u64(), std.sys.SIGKILL) }
+            let printed = std.bytes.Bytes.new()
+            while (std.sys.IoChild.read_stderr_some(mut child, mut printed) catch { std.sys.IoError { .. } => 0 }) > 0 {}
+            let exit = std.sys.IoChild.close_exit(move child) catch { std.sys.IoError { .. } => std.sys.Exit.Unknown }
+            fail NoWorker { what: ending(printed, exit) }
+        }
+        move child
+    } catch {
+        std.sys.IoError { path, kind } => fail NoWorker { what: "$path: ${kind.message()}" }
+        NoWorker { what } => fail NoWorker { what }
+    }
+    s.generation = s.generation + 1
+    s.up = true
+    s.running = 0
+    match c.hired.send(Hired { generation: s.generation, child: move child }) {
+        .Ok(_) => {}
+        .Err(.Closed { item }) | .Err(.Full { item }) => {
+            let Hired { child, .. } = move item
+            std.sys.IoChild.abort(move child)
+        }
+    }
+}
+
+/// Takes the worker's connections: the one it watches, which stays open until the front ends, and one per task.
+priv fn accept_links(listener: std.os.Fd, mut child: std.sys.IoChild, mut links: Vec<std.os.Fd>) -> ()
+needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(listener, true)?
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller)?
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    let deadline = std.sys.Clock.now() + START_TIME
+    let events: Vec<std.sys.PollEvent> = []
+    while links.len_linear() <= MAX_CONNECTIONS {
+        let link = provide { std.sys.Unix.Live } { try std.sys.Unix.accept(listener) }
+        match move link {
+            .Ok(fd) => {
+                // On macOS it is as non-blocking as the listener.
+                let blocking = try std.sys.Net.set_nonblocking(fd, false)
+                links.push_linear(move fd)
+                blocking?
+                continue
+            }
+            .Err(e) => if e.kind != .WouldBlock { fail e }
+        }
+        if std.sys.IoChild.try_wait(mut child)?.is_some() { fail std.sys.IoError { path: "", kind: .BrokenPipe } }
+        if std.sys.Clock.now() > deadline { fail std.sys.IoError { path: "", kind: .TimedOut } }
+        events.clear()
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(SECOND / 20))?
+    }
+}
+
+/// What a client has received of its answer. After a crash the answer is made again, and only the rest is sent, if what
+/// it got so far is the same. `lost` means it can get no more: it is gone, or the new answer is another one.
+priv struct Sent { count: u64, hash: std.hash.Xxh64, lost: bool }
+
+priv enum Outcome { Answered { flags: u8 }, Died { end: End }, NoWorker { what: str } }
+
+/// Has a worker answer `text` and hands the answer to `client`.
+priv fn Crew.run(c: Crew, mut link: Link, kind: u8, text: str, counted: bool, client: std.os.Fd, mut poller: std.sys.Poller, mut sent: Sent) -> Outcome
+needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random } {
+    let generation: u64 = 0
+    match c.enter(mut link, counted) {
+        .Ok(g) => generation = g
+        .Err(what) => return .NoWorker { what }
+    }
+    if link.fd.len_linear() == 1 {
+        let ask = std.bytes.Bytes.with_capacity(REQUEST_HEAD + text.len())
+        ask.push_byte(kind)
+        ask.push_u32_le(text.len().to_u32())
+        ask.push_str(text)
+        if (try exchange(link.fd.view_linear()[0], ask, client, mut poller, mut sent)) is .Ok(.Some(flags)) {
+            if counted { c.leave(generation) }
+            return .Answered { flags }
+        }
+    }
+    close_all(std.mem.replace(mut link.fd, Vec.new_linear<std.os.Fd>()))
+    .Died { end: c.end_of(generation) }
+}
+
+/// Waits until the worker of `generation` is gone, which its broken connection says it is, and returns how it ended.
+priv fn Crew.end_of(c: Crew, generation: u64) -> End needs { std.sys.Clock, std.sys.Process } {
+    let limit = std.sys.Clock.now() + 2 * SECOND
+    while (c.state.with { mut s => s.up && s.generation == generation }) {
+        if std.sys.Clock.now() > limit { c.dismiss() }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    c.state.with { mut s =>
+        if s.end.generation == generation { s.end.clone() } else {
+            End { generation, trapped: false, alone: false, detail: "the analysis process ended" }
+        }
+    }
+}
+
+/// Sends `ask` to the worker and its answer to the client. None means that the worker died.
+priv fn exchange(link: std.os.Fd, ask: [u8], client: std.os.Fd, mut poller: std.sys.Poller, mut sent: Sent) -> Option<u8>
+needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    std.sys.Net.send(link, ask)?
+    let buffer = std.bytes.Bytes.new()
+    if !fill(link, mut buffer, ANSWER_HEAD)? { return .None }
+    let flags = buffer.view_of()[0]
+    let left = little(buffer.view_of()[1..ANSWER_HEAD])
+    buffer.consume(ANSWER_HEAD)
+    let again = sent.count
+    let check = std.hash.Xxh64.new(0)
+    if left < again { sent.lost = true }
+    while left > 0 {
+        if !fill(link, mut buffer, std.num.min(left, CHUNK))? { return .None }
+        left = left - buffer.len()
+        let known = std.num.min(again, buffer.len())
+        if known > 0 {
+            check.update(buffer.view_of()[0..known])
+            again = again - known
+            if again == 0 && check.finish() != sent.hash.finish() { sent.lost = true }
+        }
+        // The rest of the answer is read even if nobody wants it, so that the connection can carry the next one.
+        if !sent.lost && known < buffer.len() {
+            if (try send_all(client, mut poller, buffer, known)) is .Err(_) { sent.lost = true }
+            sent.count = sent.count + buffer.len() - known
+            if left > 0 { sent.hash.update(buffer.view_of()[known..buffer.len()]) }
+        }
+        buffer.clear()
+    }
+    .Some(flags)
+}
+
+/// Sends `bytes[at..]` to the client, whose socket does not block.
+priv fn send_all(client: std.os.Fd, mut poller: std.sys.Poller, bytes: std.bytes.Bytes, at: u64) -> ()
+needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let sent = at
+    while sent < bytes.len() {
+        let n = std.sys.Net.send_from(client, bytes, sent) catch {
+            std.sys.IoError { kind, path } => {
+                if kind != .WouldBlock { fail std.sys.IoError { kind, path } }
+                std.sys.Poll.modify_fd(mut poller, client.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Writable))?
+                ready(mut poller)?
+                std.sys.Poll.modify_fd(mut poller, client.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+                0
+            }
+        }
+        sent = sent + n
+    }
+}
+
+/// Waits for the turn of a request, or until no other is running if `alone`. Returns how many permits it got. None
+/// means that it took too long.
+priv fn Crew.wait_turn(c: Crew, alone: bool, deadline: u64) -> u64 needs { std.sys.Clock } {
+    let permits: u64 = if alone { MAX_CONNECTIONS } else { 1 }
+    if !c.turn.acquire_timeout(1, time_until(deadline)) { return 0 }
+    let got = c.room.acquire_timeout(permits, time_until(deadline))
+    c.turn.release(1)
+    if got { permits } else { 0 }
+}
+
+priv fn time_until(deadline: u64) -> std.time.Duration needs { std.sys.Clock } {
+    std.time.nanos(deadline - std.num.min(std.sys.Clock.now(), deadline))
+}
+
+/// Whether the line asks for a command that is quick, cannot crash, and must work while others wait. Quotes inside a JSON
+/// string are escaped, so an argument with this text does not count.
+priv fn is_control(line: str) -> bool { asks_for(line, "ping") || asks_for(line, "shutdown") || asks_for(line, "trim_cache") }
+
+priv fn asks_for(line: str, command: str) -> bool {
+    line.contains("\"cmd\":\"$command\"") || line.contains("\"cmd\": \"$command\"")
+}
+
+/// Answers a request line and says whether the daemon stops or the connection ends after it.
+pub fn Crew.answer(c: Crew, mut link: Link, line: str, client: std.os.Fd, mut poller: std.sys.Poller) -> (bool, bool)
+needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let deadline = std.sys.Clock.now() + GATE_TIME
+    let counted = !is_control(line)
+    let sent = Sent { count: 0, hash: std.hash.Xxh64.new(0), lost: false }
+    let kind = ASK_LINE
+    let text = line.clone()
+    let what = ""
+    let runs: u64 = 0
+    while true {
+        let permits = if counted { c.wait_turn(runs > 0, deadline) } else { 0 }
+        if counted && permits == 0 {
+            if kind == ASK_LINE { what = "another request crashed, and the ones that ran again after it took too long" }
+            break
+        }
+        let outcome = c.run(mut link, kind, text, counted, client, mut poller, mut sent)
+        c.room.release(permits)
+        runs = runs + 1
+        match outcome {
+            .Answered { flags } => {
+                // The worker has dropped its APKs. This gives back what the front kept from earlier answers.
+                if asks_for(line, "trim_cache") { let _ = std.mem.trim_heap() }
+                return (flags & FLAG_STOP != 0, flags & FLAG_CLOSE != 0 || sent.lost)
+            }
+            .NoWorker { what: why } => {
+                what = "the analysis process did not start: $why"
+                break
+            }
+            .Died { end } => {
+                what = end.detail
+                if kind == ASK_FAILURE { break }
+                if runs == 2 || (end.alone && end.trapped) {
+                    std.sys.Stdio.eprintln("Dexscope request failed: $what: ${line[0..line.floor_char_boundary(std.num.min(line.len(), 2000))]}")
+                    if sent.count > 0 { break }
+                    kind = ASK_FAILURE
+                    text = "$what\n$line"
+                }
+            }
+        }
+    }
+    // A client that has part of an answer must not get another one behind it.
+    if sent.count == 0 {
+        let reply = std.bytes.Bytes.new()
+        reply.push_str("${encode_failure("null", .Compact, internal_error(what))}\n")
+        let _ = try send_all(client, mut poller, reply, 0)
+    }
+    (asks_for(line, "shutdown"), true)
+}

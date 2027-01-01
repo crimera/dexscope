@@ -19,7 +19,14 @@ if sys.platform != "darwin":
 
 
 def footprint(pid):
-    """MB of memory macOS charges to the process, from `proc_pid_rusage`."""
+    """MB of memory macOS charges to the daemon and its worker, from `proc_pid_rusage`."""
+    workers = subprocess.run(["pgrep", "-P", str(pid)], capture_output=True, text=True).stdout.split()
+    if len(workers) != 1:
+        raise SystemExit(f"the daemon has {len(workers)} workers")
+    return process_footprint(pid) + process_footprint(int(workers[0]))
+
+
+def process_footprint(pid):
     info = (ctypes.c_uint64 * 64)()
     if ctypes.CDLL("/usr/lib/libproc.dylib").proc_pid_rusage(pid, 0, ctypes.byref(info)) != 0:
         raise SystemExit("cannot read the daemon's memory")
@@ -63,6 +70,7 @@ with tempfile.TemporaryDirectory(prefix="dsm", dir="/tmp") as root:
         else:
             raise SystemExit("the daemon did not start")
         idle = footprint(daemon.pid)
+        print(f"idle: {idle:.1f} MB")
         steps = [("one APK", apks[0], 1), ("two APKs", apks[1], 2), ("a third, one dropped", apks[2], 2), ("trim", None, 0),
                  ("an APK after the trim", apks[0], 1), ("second trim", None, 0)]
         for name, apk, cached in steps:
