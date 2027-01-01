@@ -255,6 +255,32 @@ priv fn use_everything(bytes: [u8]) -> () needs { std.tasks.Tasks } fails { ResB
     for id in a.ids()? { let _ = try detailed_resource(a, id, true) }
 }
 
+/// A table where each of `count` colors refers to the next one, and each style has the next one as its parent.
+priv fn long_chain(count: u32) -> Vec<u8> {
+    let colors = [simple(0, 1, 0x7f020000 + i + 1) for i in 0..count]
+    colors.push(simple(0, 0x1c, 0xff102030))
+    let item = BagItem { name: 0x01010001, value: ResValue { kind: 0x10, data: 1 } }
+    let styles = [TestEntry { parent: 0x7f030000 + i + 1, items: [item], ..simple(1, 0, 0) } for i in 0..count]
+    styles.push(TestEntry { items: [item], ..simple(1, 0, 0) })
+    test_table([], ["tint", "Theme"], [TestPackage {
+        id: 0x7f, name: APP,
+        types: [TestType { id: COLOR_TYPE, sdk: 0, entries: colors }, TestType { id: STYLE_TYPE, sdk: 0, entries: styles }],
+    }])
+}
+
+test "chains of references and parents end, however long" {
+    provide { std.tasks.PoolTasks } {
+        for count in [900u32, 65000] {
+            let a = Arsc.of(ResTable.parse(long_chain(count))?, [])?
+            let works = count == 900
+            assert (try detailed_resource(a, 0x7f020000, false)).is_ok() == works
+            assert (try detailed_resource(a, 0x7f030000, true)).is_ok() == works
+            assert (try string_values(a, 0x7f020000)).is_ok() == works
+            assert (try search_values(a, "#ff102030", .None, true)).is_ok() == works
+        }
+    }
+}
+
 test "damaged tables fail without a crash" {
     provide { std.tasks.PoolTasks } {
         let good = app_and_feature()

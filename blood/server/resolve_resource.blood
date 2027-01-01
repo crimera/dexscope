@@ -356,6 +356,7 @@ priv fn follow_reference(a: Arsc, first: u32, config: [u8]) -> Rendered fails { 
     let seen: Vec<u32> = []
     let id = first
     while !seen.contains(id) {
+        if seen.len() == MAX_CHAIN { fail layout_error() }
         seen.push(id)
         out.status = "missing"
         if !a.exists(id) {
@@ -428,9 +429,13 @@ priv fn push_strings(a: Arsc, e: ConfigEntry, mut out: Vec<str>, depth: u32) -> 
     for target in targets { push_strings(a, target, mut out, depth + 1)? }
 }
 
+/// The most resources one can lead through. Android follows 20 references, so only a damaged table has more.
+priv const MAX_CHAIN: u64 = 1000
+
 /// The entries `id` leads to through plain references.
 priv fn push_targets(a: Arsc, id: u32, mut seen: Vec<u32>, mut out: Vec<ConfigEntry>) -> () fails { ResBad } {
     if id == 0 || seen.contains(id) { return }
+    if seen.len() == MAX_CHAIN { fail layout_error() }
     seen.push(id)
     if !a.exists(id) { return }
     for e in a.entries(id)? {
@@ -849,6 +854,7 @@ priv fn push_style_items(
     a: Arsc, style: ConfigEntry, inherited: bool, config: [u8], flatten: bool, mut seen: Vec<u32>, mut out: Vec<StyleSlot>,
 ) -> () fails { ResBad } {
     if seen.contains(style.id) { return }
+    if seen.len() == MAX_CHAIN { fail layout_error() }
     seen.push(style.id)
     if !style.entry.complex { fail layout_error() }
     let parent = style.entry.parent
