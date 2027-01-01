@@ -33,7 +33,7 @@ pub struct MapPools {
 
 /// A method a class defines. `key` is its name, if kept, with its signature; `hash` adds its code.
 @derive(Copy)
-pub struct MapMethod { id: u32, code: u32, key: u64, hash: u64 }
+pub struct MapMethod { id: u32, proto: u32, code: u32, key: u64, hash: u64 }
 
 /// One of the two versions. Classes are numbered by descriptor, and only the first definition of each counts.
 pub struct Side {
@@ -89,6 +89,26 @@ priv fn is_kept_member(name: [u8]) -> bool { name.len() > 3 }
 pub fn Side.len(s: Side) -> u64 { s.classes.len() }
 
 pub fn Side.class_methods(s: Side, c: u32) -> [MapMethod] { s.methods.view_of()[s.first[c.to_u64()].to_u64()..s.first[c.to_u64() + 1].to_u64()] }
+
+/// The classes of the app in the signature of a method, by its position in its class.
+pub fn Side.named_classes(s: Side, class: u32, method: u32) -> [u32] {
+    let p: view MapPools = s.pools[s.classes[class.to_u64()].entry.to_u64()]
+    let proto = s.class_methods(class)[method.to_u64()].proto.to_u64()
+    if proto >= p.protos.len() { return p.named.view_of()[0..0] }
+    p.named.view_of()[p.first[proto].to_u64()..p.first[proto + 1].to_u64()]
+}
+
+/// The class that defines the method at a position in `methods`, and the method's position in that class.
+pub fn Side.owner_of(s: Side, method: u32) -> (u32, u32) {
+    let lo: u64 = 0
+    let hi = s.classes.len()
+    // The last class that starts at or before the method. Classes without methods share a start.
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if s.first[mid] <= method { lo = mid } else { hi = mid }
+    }
+    (lo.to_u32(), method - s.first[lo])
+}
 
 /// The number of a class.
 pub fn Side.number(s: Side, a: Apk, descriptor: [u8]) -> Option<u32> {
@@ -333,7 +353,7 @@ priv fn scan_part(a: Apk, s: Side, from: u64, to: u64, blind: Blind, resources: 
             h = plus(h, mix(hash, 3))
             family = plus(family, mix(loose, 3))
             weight = weight + 1
-            out.methods.push(MapMethod { id: m.id, code: if quiet { 0 } else { m.code }, key, hash })
+            out.methods.push(MapMethod { id: m.id, proto: id.proto, code: if quiet { 0 } else { m.code }, key, hash })
         }
         out.shapes.push(h)
         out.families.push(family)

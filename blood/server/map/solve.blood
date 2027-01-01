@@ -268,7 +268,7 @@ pub struct Matched {
     pub log: str,
 }
 
-/// The old classes of the pairs that refer to each old class and its partner in the same place.
+/// The old classes of the pairs that refer to each old class where the new version refers to some class too.
 pub struct Users { first: Vec<u32>, pairs: Vec<u32> }
 
 pub fn Users.of(u: Users, class: u32) -> [u32] { u.pairs.view_of()[u.first[class.to_u64()].to_u64()..u.first[class.to_u64() + 1].to_u64()] }
@@ -394,8 +394,8 @@ pub fn Solver.judge(s: Solver, a: Apk, b: Apk) -> (Vec<Option<PairFacts>>, Users
         }
         for v in part.votes {
             let (x, y) = (v.from.to_u64(), v.to.to_u64())
+            uses.push((v.from, v.by))
             if p.forth[x] == v.to {
-                uses.push((v.from, v.by))
                 if out[x] is .Some(f) { out[x] = .Some(if v.strong { PairFacts { strong: f.strong + 1, ..f } } else { PairFacts { weak: f.weak + 1, ..f } }) }
                 continue
             }

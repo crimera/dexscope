@@ -2,7 +2,7 @@ namespace maprt
 
 /// Measures how well classes of two versions are matched. Nothing of this is in the release.
 ///
-/// `maprt members OLD_APK NEW_APK [HIDE]` prints a line for each field and method of one in ten pairs: old, new, how sure,
+/// `maprt members OLD_APK NEW_APK [HIDE [STEP]]` prints a line for each field and method of one in STEP (10) pairs: old, new, how sure,
 /// and the original names of both fields if they are known. With `HIDE`, these are not used.
 ///
 /// `maprt OLD_APK NEW_APK [HIDE]` prints a line for each pair with what speaks for it, and the time of each step on
@@ -16,10 +16,11 @@ pub fn main() -> u8 {
         }
         let members = args[0] == "members"
         if members { args = args.slice(1, args.len()) }
+        let step = if args.len() > 3 { std.num.parse_u64(args[3]) ?? 10 } else { 10 }
         let quiet = (std.sys.Env.var("QUIET") ?? "") != ""
         let repo = server.Repository.new(2, server.configured_limits())
         let blind = server.Blind { percent: if args.len() > 2 { std.num.parse_u64(args[2]) ?? 0 } else { 0 } }
-        let done = try repo.with_apk(args[0]) { a => try repo.with_apk(args[1]) { b => if members { try member_lines(a, b, blind) } else { try pairs(a, b, blind, quiet) } } }
+        let done = try repo.with_apk(args[0]) { a => try repo.with_apk(args[1]) { b => if members { try member_lines(a, b, blind, step) } else { try pairs(a, b, blind, quiet) } } }
         repo.close()
         match done {
             .Ok(text) => { let _ = try std.sys.Stdio.write_out(text); 0 }
@@ -51,12 +52,12 @@ needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { serv
     out
 }
 
-priv fn member_lines(a: server.Apk, b: server.Apk, blind: server.Blind) -> str
+priv fn member_lines(a: server.Apk, b: server.Apk, blind: server.Blind, step: u64) -> str
 needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { server.Failure } {
     let limit = server.Deadline.after(600000)
     let m = server.match_versions(a, b, server.resource_names(a, b), blind, limit) catch { server.TimedOut { stage } => fail server.internal_error(stage) }
     let picked: Vec<u32> = []
-    for x in 0..m.facts.len() { if m.facts[x] is .Some(f) { if x % 10 == 0 && f.level() != .Unsure { picked.push(x.to_u32()) } } }
+    for x in 0..m.facts.len() { if m.facts[x] is .Some(f) { if x % step == 0 && f.level() != .Unsure { picked.push(x.to_u32()) } } }
     let lines = std.tasks.for_n_bounded(picked.len(), 8) { i => lines_of(a, b, m, picked[i], limit) }
     std.text.join(lines, "")
 }
@@ -81,7 +82,7 @@ priv fn lines_of(a: server.Apk, b: server.Apk, m: server.Matched, x: u32, limit:
     }
     for f in found.methods {
         out.push("M\t${a.dex(cx).method_text(m.p.old.class_methods(x)[f.old.to_u64()].id)}\t")
-        out.push(if f.new is .Some(k) { b.dex(cy).method_text(m.p.new.class_methods(y)[k.to_u64()].id) } else { "-" })
+        out.push(if f.moved is .Some((c, k)) { m.p.new_method(b, c, k) } else if f.new is .Some(k) { m.p.new_method(b, y, k) } else { "-" })
         out.push("\t${f.level.wire()}\t-\t-\t${f.reason}\n")
     }
     out

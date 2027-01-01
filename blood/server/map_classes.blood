@@ -147,15 +147,12 @@ priv fn answer_map(a: Apk, b: Apk, m: Matched, targets: [MapTarget], members: bo
         }
         o.json("candidates", array(options))
         if members || t.member != "" {
-            if c.new is .Some(y) {
-                let found = m.p.members(a, b, x, y, m.users.of(x), c.level == .Certain, stop) catch { TimedOut { stage } => fail map_timeout(stage) }
-                let (listed, all) = list_members(a, b, m, x, y, t, found, mut lines)
-                if !all { complete = false }
-                o.json("members", array(listed))
-            } else {
-                if t.member != "" { lines.push("${t.class}->${t.member} -> ?  not sure: its class is not mapped") }
-                o.json("members", "[]")
-            }
+            let y = c.new ?? NONE
+            let found = m.p.members(a, b, x, y, m.users.of(x), c.level == .Certain, stop) catch { TimedOut { stage } => fail map_timeout(stage) }
+            let (listed, all) = list_members(a, b, m, x, y, t, found, mut lines)
+            // Of a method that moved, the class need not be known.
+            if t.member != "" { complete = all }
+            o.json("members", array(listed))
         }
         if complete { mapped = mapped + 1 }
         items.push(o.done())
@@ -173,12 +170,13 @@ priv fn answer_map(a: Apk, b: Apk, m: Matched, targets: [MapTarget], members: bo
 priv fn list_members(
     a: Apk, b: Apk, m: Matched, x: u32, y: u32, t: MapTarget, found: MemberMatches, mut lines: Vec<str>,
 ) -> (Vec<str>, bool) {
-    let (cx, cy) = (m.p.old.classes[x.to_u64()], m.p.new.classes[y.to_u64()])
-    let (vx, vy): (view view.Dex, view view.Dex) = (a.dex(cx), b.dex(cy))
-    let (fx, fy) = (map_fields(vx, a.class(cx)), map_fields(vy, b.class(cy)))
-    let (mx, my) = (m.p.old.class_methods(x), m.p.new.class_methods(y))
+    let cx = m.p.old.classes[x.to_u64()]
+    let vx = a.dex(cx)
+    let fx = map_fields(vx, a.class(cx))
+    let mx = m.p.old.class_methods(x)
     let names = a.class_names(cx)
-    let target = b.descriptor(cy)
+    // What a member of the new class is called, with its class.
+    let fy: Vec<view.Member> = if y == NONE { [] } else { map_fields(b.dex(m.p.new.classes[y.to_u64()]), b.class(m.p.new.classes[y.to_u64()])) }
     let out: Vec<str> = []
     let hits: u64 = 0
     let all = true
@@ -193,14 +191,15 @@ priv fn list_members(
             }
             hits = hits + 1
             let others: Vec<str> = []
-            for o in f.others { others.push(if method { vy.signature(my[o.to_u64()].id) } else { field_signature(vy, fy[o.to_u64()].id) }) }
+            for o in f.others { others.push(if method { m.p.new_method(b, y, o) } else { new_field(m.p, b, y, fy[o.to_u64()].id) }) }
             let new: Option<str> = .None
-            if f.new is .Some(k) { new = .Some(if method { vy.signature(my[k.to_u64()].id) } else { field_signature(vy, fy[k.to_u64()].id) }) }
+            if f.new is .Some(k) { new = .Some(if method { m.p.new_method(b, y, k) } else { new_field(m.p, b, y, fy[k.to_u64()].id) }) }
+            if f.moved is .Some((class, k)) { new = .Some(m.p.new_method(b, class, k)) }
             let label: Option<str> = .None
             if !method { if names.field(id) is .Some(l) { label = .Some(l.label.clone()) } }
             let o = Obj.new()
             o.text("kind", kind)
-            o.text("old", old)
+            o.text("old", "${t.class}->$old")
             o.opt_text("new", new)
             o.opt_text("name", label)
             o.text("confidence", f.level.wire())
@@ -209,20 +208,27 @@ priv fn list_members(
             out.push(o.done())
             // A line that does not start with a space says whether what was asked for is mapped.
             let line = if t.member != "" { "${t.class}->$old" } else { "  $old" }
-            line.push(if new is .Some(n) { " -> $target->$n" } else { " -> ?" })
+            line.push(if new is .Some(n) { " -> $n" } else { " -> ?" })
             if label is .Some(l) { line.push("  ~$l") }
             line.push("  ${f.level.shown()}: ${f.reason}")
             if others.len() > 0 { line.push(": ${std.text.join(others, ", ")}") }
             lines.push(line)
-            if f.new.is_none() { all = false }
+            if new.is_none() { all = false }
         }
     }
     if t.member != "" && hits == 0 {
-        lines.push("${t.class}->${t.member} -> ?  not found: the old class has no such member")
+        lines.push("${t.class}->${t.member} -> ?  ${if y == NONE { "not sure: its class is not mapped" } else { "not found: the old class has no such member" }}")
         all = false
     }
     (out, all || t.member == "")
 }
+
+/// A method of the new version, with its class.
+pub fn Pairing.new_method(p: Pairing, b: Apk, class: u32, at: u32) -> str {
+    b.dex(p.new.classes[class.to_u64()]).method_text(p.new.class_methods(class)[at.to_u64()].id)
+}
+
+priv fn new_field(p: Pairing, b: Apk, class: u32, id: u32) -> str { b.dex(p.new.classes[class.to_u64()]).field_text(id) }
 
 priv fn field_signature(v: view.Dex, id: u32) -> str {
     let f = v.field(id)
